@@ -183,6 +183,15 @@ fn sjlj_end() void {
     op(0x00);
 }
 
+threadlocal let mut stack_limit_sym: u32 = 0;
+threadlocal let mut has_stack_limit_sym: bool = false;
+
+fn limit_global() void {
+    op(0x23);
+    reloc(wo.R_GLOBAL_INDEX_LEB, stack_limit_sym, 0);
+    CB.uleb5(0);
+}
+
 fn gen_function(f: *mut ir.Func, wf: *mut wo.Func) void {
     F = f;
     CB = bn.new_bytes();
@@ -230,13 +239,44 @@ fn gen_function(f: *mut ir.Func, wf: *mut wo.Func) void {
     alloc_locals(f, order);
     WEVS.clear();
     WV = ir.dbg_on and (tg.g_debug == tg.DEBUG_FULL);
+    let mut has_stack_check = false;
+    let mut ei = order.get(0).first;
+    while u.notnil(ei) {
+        if (ei.op == ir.OP_INTR) and (ir.intr_id(ei) == ir.IN_GET_SP) and (ei.xs.len > 0) {
+            has_stack_check = true;
+            break;
+        }
+        ei = ei.next;
+    }
     // prologue
     if frame_size > 0 {
-        sp_global(0x23);
-        pconst(frame_size);
-        padd_sub(true);
-        local_tee(fp_local);
-        sp_global(0x24);
+        if not has_stack_check and has_stack_limit_sym {
+            let old_sp = new_local(ptr_vt());
+            let lt_u = u.pick(W64, "\x54", "\x49")[0];
+            sp_global(0x23);
+            local_tee(old_sp);
+            pconst(frame_size);
+            op(lt_u);
+            local_get(old_sp);
+            pconst(frame_size);
+            padd_sub(true);
+            local_tee(fp_local);
+            limit_global();
+            op(lt_u);
+            op(0x72);
+            op(0x04);
+            op(0x40);
+            op(0x00);
+            op(0x0b);
+            local_get(fp_local);
+            sp_global(0x24);
+        } else {
+            sp_global(0x23);
+            pconst(frame_size);
+            padd_sub(true);
+            local_tee(fp_local);
+            sp_global(0x24);
+        }
     }
     let sjlj = f.returns_twice and tg.has(tg.W_EXCEPTION_HANDLING) and (frame_size > 0);
     if sjlj {
@@ -305,10 +345,22 @@ fn init_priority(g: *ir.Global) i64 {
         return -1;
     }
     let rest = g.section[11..];
-    if (rest.len > 1) and (rest[0] == '.') {
-        return @min(u.atol(rest[1..]), 65535);
+    if rest.len == 0 {
+        return 65535;
     }
-    return 65535;
+    if (rest.len > 1) and (rest[0] == '.') {
+        let mut prio: i64 = 0;
+        for c in rest[1..] {
+            if not u.is_digit(c) {
+                return -1;
+            }
+            if prio <= 65535 {
+                prio = (prio * 10) + @as(i64, c - '0');
+            }
+        }
+        return @min(prio, 65535);
+    }
+    return -1;
 }
 
 fn sym_flags_for(linkage: i32, defined: bool) u32 {
@@ -370,6 +422,8 @@ pub fn compile(m: *mut ir.Module, wasm64: bool) *mut wo.Unit {
     UN = wo.new_unit(wasm64);
     fsyms.clear();
     gsyms.clear();
+    stack_limit_sym = 0;
+    has_stack_limit_sym = false;
     // __stack_pointer (always global import 0)
     UN.gimports.push(wo.Import.{ module: "env", name: "__stack_pointer", ty: @as(u32, ptr_vt()), mutable: true });
     sp_sym = wo.add_sym(UN, wo.Sym.{ kind: wo.SYM_GLOBAL, flags: wo.F_UNDEFINED, name: "__stack_pointer", index: 0,
@@ -396,14 +450,34 @@ pub fn compile(m: *mut ir.Module, wasm64: bool) *mut wo.Unit {
     for i in 0..m.globals.len {
         gsyms.push(0);
     }
+    let mut has_stack_limit = false;
+    let mut stack_limit_idx: usize = 0;
     for i in 0..m.globals.len {
         let g = m.globals.get(i);
+        if g.wasm_global and u.str_eq(g.name, "axiom.stack_limit") {
+            has_stack_limit = true;
+            stack_limit_idx = i;
+        }
         if g.wasm_global and u.isnil(g.init) {
             let gi = @int_cast(u32, UN.gimports.len);
             UN.gimports.push(wo.Import.{ module: "env", name: g.name, ty: @as(u32, vt(g.ty)), mutable: true });
             gsyms.set(i, wo.add_sym(UN, wo.Sym.{ kind: wo.SYM_GLOBAL, flags: wo.F_UNDEFINED, name: g.name, index: gi,
                                                  seg: 0, off: 0, size: 0 }));
         }
+    }
+    let mut any_body = false;
+    for i in 0..m.funcs.len {
+        if u.notnil(m.funcs.get(i).first) {
+            any_body = true;
+            break;
+        }
+    }
+    if not has_stack_limit and any_body {
+        let gi = @int_cast(u32, UN.gimports.len);
+        UN.gimports.push(wo.Import.{ module: "env", name: "axiom.stack_limit", ty: @as(u32, ptr_vt()), mutable: true });
+        stack_limit_sym = wo.add_sym(UN, wo.Sym.{ kind: wo.SYM_GLOBAL, flags: wo.F_UNDEFINED | wo.F_WEAK,
+                                                  name: "axiom.stack_limit", index: gi, seg: 0, off: 0, size: 0 });
+        has_stack_limit_sym = true;
     }
     for i in 0..m.globals.len {
         let g = m.globals.get(i);
@@ -438,6 +512,10 @@ pub fn compile(m: *mut ir.Module, wasm64: bool) *mut wo.Unit {
                                                      off: 0, size: g.ty.size }));
             }
         }
+    }
+    if has_stack_limit {
+        stack_limit_sym = gsyms.get(stack_limit_idx);
+        has_stack_limit_sym = true;
     }
     // functions: imports, then definitions (file-scope asm's after the IR's)
     for i in 0..m.funcs.len {
