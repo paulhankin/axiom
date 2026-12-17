@@ -1399,6 +1399,69 @@ function cDriverCases() {
       }
       return null;
     },
+    'C: Windows: undefined capitalized symbol fails to link': async () => {
+      write({ 'badwin.c': 'extern void TotallyFakeCapitalizedSym(void);\nint main(void) { TotallyFakeCapitalizedSym(); return 0; }\n' });
+      const out = path.join(dir, 'badwin.exe');
+      const c = await ax(['build', 'badwin.c', '--target=x86_64-windows', '--pdb=off', '-o', out]);
+      return c.status !== 0 ? null : 'unexpectedly linked executable referencing undefined capitalized symbol';
+    },
+    'C: Linux ELF: PT_GNU_RELRO, BIND_NOW, bucketed .hash, and linear glob_match': async () => {
+      if (!native || execWrap.length || process.env.AXIOM_NATIVE_TARGET || process.platform !== 'linux') {
+        return { skip: true, reason: 'run on this Linux machine only' };
+      }
+      write({
+        'dyn.c': '#include <stdio.h>\nint main(void) { puts("relro-ok"); return 0; }\n',
+        'evil.ver': 'VER_1 {\n  global:\n    *a*a*a*a*a*a*a*a*a*a*a*a*a*a*b;\n    exp_one;\n    exp_two;\n    exp_three;\n  local: *;\n};\n',
+        'lib.c': 'int aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa(void) { return 1; }\nint exp_one(void) { return 1; }\n' +
+          'int exp_two(void) { return 2; }\nint exp_three(void) { return 3; }\n',
+      });
+      const checkElf = (file, checkHashBuckets) => {
+        const b = fs.readFileSync(file);
+        if (b.readUInt32BE(0) !== 0x7f454c46) return `${file}: not ELF`;
+        const phoff = Number(b.readBigUInt64LE(32)), phent = b.readUInt16LE(54), phnum = b.readUInt16LE(56);
+        let hasRelro = false;
+        for (let k = 0; k < phnum; k++) {
+          const p = phoff + phent * k;
+          if (b.readUInt32LE(p) === 0x6474e552 && b.readBigUInt64LE(p + 40) > 0n) hasRelro = true;
+        }
+        if (!hasRelro) return `${file}: missing PT_GNU_RELRO`;
+        const shoff = Number(b.readBigUInt64LE(40)), shent = b.readUInt16LE(58), shnum = b.readUInt16LE(60);
+        let bindNow = false, nbucket = 0, nchain = 0;
+        for (let k = 0; k < shnum; k++) {
+          const s = shoff + shent * k, ty = b.readUInt32LE(s + 4);
+          const off = Number(b.readBigUInt64LE(s + 24)), size = Number(b.readBigUInt64LE(s + 32));
+          if (ty === 6) {
+            for (let q = off; q + 16 <= off + size; q += 16) {
+              const tag = b.readBigUInt64LE(q), val = b.readBigUInt64LE(q + 8);
+              if (tag === 0n) break;
+              if ((tag === 30n && (val & 8n) !== 0n) || (tag === 0x6ffffffbn && (val & 1n) !== 0n)) bindNow = true;
+            }
+          } else if (ty === 5 && size >= 8) {
+            nbucket = b.readUInt32LE(off);
+            nchain = b.readUInt32LE(off + 4);
+          }
+        }
+        if (!bindNow) return `${file}: missing DF_BIND_NOW / DF_1_NOW`;
+        if (checkHashBuckets && nchain > 2 && nbucket <= 1) return `${file}: degenerate .hash (nbucket=${nbucket}, nchain=${nchain})`;
+        return null;
+      };
+      const exe = path.join(dir, 'dyn');
+      let c = await ax(['build', 'dyn.c', '--c-lib=system', nativeTarget, '-o', exe]);
+      if (c.status !== 0) return `dyn.c: ${c.stdout}${c.stderr}`;
+      const r = spawnSync(exe, [], { encoding: 'utf8' });
+      if (r.status !== 0 || r.stdout.trim() !== 'relro-ok') return `dyn run: ${r.status} ${r.stdout}${r.stderr}`;
+      const e1 = checkElf(exe, false);
+      if (e1) return e1;
+      const so = path.join(dir, 'libevil.so');
+      const t0 = process.hrtime.bigint();
+      c = await ax(['build', 'lib.c', '--emit=shared', '--c-freestanding', nativeTarget, '--version-script=evil.ver', '-o', so]);
+      const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+      if (c.status !== 0) return `libevil.so: ${c.stdout}${c.stderr}`;
+      if (ms > 10000) return `version script glob_match took too long: ${ms.toFixed(0)} ms`;
+      const e2 = checkElf(so, true);
+      if (e2) return e2;
+      return null;
+    },
     'C: native stack traces through C functions': async () => {
       if (!native || execWrap.length || process.env.AXIOM_NATIVE_TARGET || (process.platform !== 'linux' && process.platform !== 'darwin')) return { skip: true, reason: 'run on this Linux or macOS machine only' };
       write({ 'crash.c': 'static int deref(int *p) {\n    return *p;\n}\nstatic int middle(int *p) {\n    return deref(p) + 1;\n}\n' +
@@ -4646,13 +4709,14 @@ if (!skipPlatform && !native) {
 {
   const pk = path.join(root, 'cmd/axiom/internal/tests/packages');
   const env = { ...process.env, AXIOM_CACHE: path.join(tmp, 'cache') };
-  const ph = (args, cwd) => spawnSync(compiler, [...args, ...extraFlags], { encoding: 'utf8', cwd: cwd || root, env });
+  const ph = (args, cwd, extraEnv) => spawnSync(compiler, [...args, ...extraFlags], {
+    encoding: 'utf8', cwd: cwd || root, env: extraEnv ? { ...env, ...extraEnv } : env });
   const git = (args, cwd) => spawnSync('git', args, { encoding: 'utf8', cwd,
     env: { ...env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } });
   const tgt = native ? [nativeTarget] : [];
-  async function buildRun(dir, cwd) {
+  async function buildRun(dir, cwd, extraEnv) {
     const out = path.join(tmp, 'pkg-' + path.basename(dir) + (native ? '' : '.wasm'));
-    const c = ph(['build', dir, '--format=agent-json', '-o', out, ...tgt], cwd);
+    const c = ph(['build', dir, '--format=agent-json', '-o', out, ...tgt], cwd, extraEnv);
     if (c.status !== 0) return { problem: `compilation failed:\n${c.stdout}${c.stderr}` };
     const r = native ? await runNative(out) : await runWasm(out);
     if (r.stderr) process.stderr.write(r.stderr);
@@ -4662,8 +4726,8 @@ if (!skipPlatform && !native) {
     const c = ph(['test', dir, '--format=agent-json', ...tgt], cwd);
     try { return JSON.parse(c.stdout); } catch { return { status: 'bad', output: c.stdout + c.stderr, tests: [] }; }
   }
-  function errorCodes(dir) {
-    const c = ph(['check', dir, '--format=agent-json']);
+  function errorCodes(dir, extraEnv) {
+    const c = ph(['check', dir, '--format=agent-json'], root, extraEnv);
     try { return JSON.parse(c.stdout).diagnostics.map((x) => x.code); } catch { return [`bad output: ${c.stdout}${c.stderr}`]; }
   }
   const names = (j) => j.tests.map((t) => t.name).sort().join(',');
@@ -4712,21 +4776,37 @@ if (!skipPlatform && !native) {
       const rev = git(['rev-parse', 'HEAD'], repo).stdout.trim();
       const app = path.join(tmp, 'gitapp');
       fs.mkdirSync(path.join(app, 'src'), { recursive: true });
-      const manifest = (r) => `[package]\nname = "gitapp"\n\n[dependencies]\nutil = { git = "${repo}", rev = "${r}" }\n`;
-      fs.writeFileSync(path.join(app, 'axiom.toml'), manifest(rev));
+      const manifestWithUrl = (u, r) => `[package]\nname = "gitapp"\n\n[dependencies]\nutil = { git = "${u}", rev = "${r}" }\n`;
+      const manifest = (r) => manifestWithUrl(repo, r);
       fs.writeFileSync(path.join(app, 'src/main.ax'),
         'import "pkg:util" as util;\nimport "std/io" as io;\n\nexport fn main() i32 {\n' +
         '    io.stdout().print_i64(util.clamp(42, 0, 7)) catch return 1;\n    return 0;\n}\n');
+      // Without AXIOM_ALLOW_LOCAL_GIT, non-https URLs must be rejected cleanly with E0215.
+      for (const badUrl of [repo, `file://${repo}`, 'ssh://example.invalid/x.git', 'ext::sh -c id']) {
+        fs.writeFileSync(path.join(app, 'axiom.toml'), manifestWithUrl(badUrl, rev));
+        const badCodes = errorCodes(app);
+        if (!badCodes.includes('E0215')) return `non-https url ${badUrl}: ${badCodes.join()}`;
+      }
+      // `axiom check` must not fetch uncached https:// dependencies automatically (E0216).
+      fs.writeFileSync(path.join(app, 'axiom.toml'), manifestWithUrl('https://example.invalid/x.git', rev));
+      const noFetchCodes = errorCodes(app);
+      if (!noFetchCodes.includes('E0216')) return `check offline no-fetch: ${noFetchCodes.join()}`;
+      // With AXIOM_ALLOW_LOCAL_GIT=1, local git repo builds and populates the cache.
+      const allowLocal = { AXIOM_ALLOW_LOCAL_GIT: '1' };
+      fs.writeFileSync(path.join(app, 'axiom.toml'), manifest(rev));
       for (let i = 0; i < 2; i++) {  // the second build uses the cache
-        const r = await buildRun(app);
+        const r = await buildRun(app, root, allowLocal);
         if (r.problem || r.out !== '7') return r.problem || `output: ${r.out}`;
       }
+      // Once cached, even `axiom check` with no-fetch succeeds against the cache hit.
+      const cachedCheck = errorCodes(app, allowLocal);
+      if (cachedCheck.length !== 0) return `cached check: ${cachedCheck.join()}`;
       fs.writeFileSync(path.join(app, 'axiom.toml'), manifest('0'.repeat(40)));
-      const codes = errorCodes(app);
+      const codes = errorCodes(app, allowLocal);
       if (!codes.includes('E0216')) return `bad rev: ${codes.join()}`;
       // a revision that is not a full hash names a path in the cache (':/text' picks a commit by its message)
       fs.writeFileSync(path.join(app, 'axiom.toml'), manifest(':/../../escape'));
-      const short = errorCodes(app);
+      const short = errorCodes(app, allowLocal);
       return short.length === 1 && short[0] === 'E0215' ? null : `rev ':/...': ${short.join()}`;
     },
     'no manifest from a directory anyone may write to': async () => {
