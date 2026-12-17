@@ -86,7 +86,10 @@ fn find_library_roots() void {
 // Whether real path p is under directory root (a real path, "" for none).
 fn under_root(p: []u8, root: []u8) bool {
     let m = root.len;
-    return (m > 0) and (p.len > m) and u.starts(p, root) and (p[m] == '/');
+    if (m == 0) or (p.len <= m) or not u.same_path(p[0..m], root) {
+        return false;
+    }
+    return (root[m - 1] == '/') or (p[m] == '/');
 }
 
 fn display_path(real: []u8) []u8 {
@@ -96,14 +99,25 @@ fn display_path(real: []u8) []u8 {
     // the same from any directory
     find_library_roots();
     if under_root(real, std_real) {
-        return u.f1("std/%s", real[std_real.len + 1..]);
+        let mut off = std_real.len + 1;
+        if std_real[std_real.len - 1] == '/' {
+            off = std_real.len;
+        }
+        return u.f1("std/%s", real[off..]);
     }
     if under_root(real, lib_real) {
-        return u.f1("lib/%s", real[lib_real.len + 1..]);
+        let mut off = lib_real.len + 1;
+        if lib_real[lib_real.len - 1] == '/' {
+            off = lib_real.len;
+        }
+        return u.f1("lib/%s", real[off..]);
     }
-    let n = g_cwd.len;
-    if (n > 0) and (real.len > n) and u.starts(real, g_cwd) and (real[n] == '/') {
-        let rel = real[n + 1..];
+    if under_root(real, g_cwd) {
+        let mut off = g_cwd.len + 1;
+        if g_cwd[g_cwd.len - 1] == '/' {
+            off = g_cwd.len;
+        }
+        let rel = real[off..];
         // std/ and lib/ name the library's own modules (and prefix their
         // symbols): another copy in the working directory must not pass for
         // them
@@ -120,6 +134,9 @@ fn display_path(real: []u8) []u8 {
 // A directory as display_path shows the files in it: "." for the working
 // directory, "std" for the library's.
 fn display_dir(real: []u8) []u8 {
+    if (real.len == 0) or u.str_eq(real, "/") {
+        return "/";
+    }
     let shown = display_path(u.cat2(real, "/"));
     if shown.len <= 1 {
         return ".";
@@ -157,31 +174,36 @@ fn library_import(sub: []u8) bool {
 // tree rooted at that directory's parent (as in Go): std/internal/... only
 // from std, and from lib/, which is released with it (spec §4.1). Returns the
 // length of the parent's path in `target` when `importer` is outside it, else
-// 0.
-fn internal_violation(importer: []u8, target: []u8) usize {
+// -1.
+fn internal_violation(importer: []u8, target: []u8) i64 {
     find_library_roots();
-    if under_root(importer, lib_real) and under_root(target, std_real) and
-       u.starts(target[std_real.len..], "/internal/") {
-        return 0;
-    }
     let pat = "/internal/";
-    let mut k: usize = 0;
+    let mut ku: usize = 0;
     let mut found = false;
     let mut i: usize = 0;
     while i + pat.len <= target.len {
         if u.str_eq(target[i..i + pat.len], pat) {
-            k = i;
+            ku = i;
             found = true;
         }
         i += 1;
     }
     if not found {
-        return 0;
+        return -1;
     }
-    if (importer.len > k) and u.str_eq(importer[..k], target[..k]) and (importer[k] == '/') {
-        return 0;
+    if (std_real.len > 0) and under_root(importer, lib_real) and under_root(target, std_real) {
+        let mut std_k = std_real.len;
+        if std_real[std_real.len - 1] == '/' {
+            std_k -= 1;
+        }
+        if ku == std_k {
+            return -1;
+        }
     }
-    return k;
+    if (importer.len > ku) and u.same_path(importer[..ku], target[..ku]) and (importer[ku] == '/') {
+        return -1;
+    }
+    return @int_cast(i64, ku);
 }
 
 /// Returns the `D_IMPORT` declaration for `alias` in `file_id` (falling back
@@ -251,15 +273,25 @@ pub fn module_add_import(m: *mut ast.Module, file_id: i32, alias: []u8, d: *mut 
 fn load_part_decl(m: *mut ast.Module, d: *mut ast.Decl, dir: []u8) void {
     let ip = d.import_path;
     let ext = u.pick(has_ext(ip), "", ".ax");
-    if not relative_import(ip) {
-        _ = dg.err(d.import_path_span, "E0218", u.f1("import path '%s' must be relative, with '/' between its parts",
-                                                     ip));
+    if (u.find(ip, 0) >= 0) or not library_import(ip) {
+        _ = dg.err(d.import_path_span, "E0218", u.f1("part file '%s' must be inside the module's directory", ip));
         return;
     }
     let path = u.f3("%s/%s%s", dir, ip, ext);
     let prp = real_path_of(path);
     if u.isnos(prp) {
         _ = dg.err(d.import_path_span, "E0211", u.f1("cannot find module '%s'", path));
+        return;
+    }
+    let mut dir_q = dir;
+    if dir_q.len == 0 {
+        dir_q = "/";
+    } else if (dir_q.len == 2) and (dir_q[1] == ':') {
+        dir_q = u.cat2(dir_q, "/");
+    }
+    let dir_real = real_path_of(dir_q);
+    if u.isnos(dir_real) or not under_root(prp, dir_real) {
+        _ = dg.err(d.import_path_span, "E0218", u.f1("part file '%s' must be inside the module's directory", ip));
         return;
     }
     let pkey = u.intern(prp);
@@ -382,9 +414,15 @@ fn load_regular_import(m: *mut ast.Module, importer_rp: []u8, d: *mut ast.Decl) 
     let tp = real_path_of(path);
     if not u.isnos(tp) {
         let k = internal_violation(importer_rp, tp);
-        if k > 0 {
-            let mut who = u.f1("'%s'", display_dir(tp[..k]));
-            if u.str_eq(tp[..k], std_real) and (lib_real.len > 0) {
+        if k >= 0 {
+            let ku = @int_cast(usize, k);
+            let mut who = "'/'";
+            if ku > 0 {
+                who = u.f1("'%s'", display_dir(tp[..ku]));
+                if (std_real.len > 0) and u.same_path(tp[..ku], std_real) and (lib_real.len > 0) {
+                    who = "'std' or 'lib'";
+                }
+            } else if (std_real.len > 0) and u.str_eq(std_real, "/") and (lib_real.len > 0) {
                 who = "'std' or 'lib'";
             }
             _ = dg.err(d.import_path_span, "E0219", u.f2("'%s' is internal: only modules under %s may import it",
@@ -542,25 +580,56 @@ pub fn kept_module(path: []u8) *mut ast.Module {
     return base_by_path.get(path) ?? u.nil.[ast.Module]();
 }
 
-// Whether error `name` is declared in m or a module it imports.
-fn declares_error(m: *mut ast.Module, name: []u8, seen: *mut u.SymMap.[bool]) bool {
-    if seen.get(m.path) {
-        return false;
+struct ErrSet {
+    names: u.SymMap.[bool],
+    list: u.List.[[]u8],
+}
+
+fn empty_err_set() *mut ErrSet {
+    let s = u.new.[ErrSet]();
+    s.names = u.SymMap.[bool].{ keys: u.nil.[usize](), vals: u.nil.[bool](), cap: 0, len: 0 };
+    s.list = u.List.[[]u8].empty();
+    return s;
+}
+
+fn err_set_add(s: *mut ErrSet, name: []u8) void {
+    if not s.names.get(name) {
+        s.names.put(name, true);
+        s.list.push(name);
     }
-    seen.put(m.path, true);
+}
+
+// Errors declared in m or any module it transitively imports.
+fn module_errors(m: *mut ast.Module, cache: *mut u.SymMap.[*mut ErrSet], active: *mut u.SymMap.[bool],
+                 all: *mut u.List.[*mut ErrSet]) *mut ErrSet {
+    let cached = cache.get(m.path);
+    if u.notnil(cached) {
+        return cached;
+    }
+    if active.get(m.path) {
+        return u.nil.[ErrSet]();
+    }
+    active.put(m.path, true);
+    let s = empty_err_set();
     for i in 0..m.decls.len {
         let d = m.decls.get(i);
         if d.kind == ast.D_ERROR {
             for j in 0..d.error_names.len {
-                if u.same(d.error_names.get(j), name) {
-                    return true;
+                err_set_add(s, d.error_names.get(j));
+            }
+        } else if (d.kind == ast.D_IMPORT) and not d.is_part and u.notnil(d.imported) {
+            let sub = module_errors(d.imported, cache, active, all);
+            if u.notnil(sub) {
+                for j in 0..sub.list.len {
+                    err_set_add(s, sub.list.get(j));
                 }
             }
-        } else if (d.kind == ast.D_IMPORT) and u.notnil(d.imported) and declares_error(d.imported, name, seen) {
-            return true;
         }
     }
-    return false;
+    active.put(m.path, false);
+    cache.put(m.path, s);
+    all.push(s);
+    return s;
 }
 
 fn overlay_matches_disk(path: []u8) bool {
@@ -614,6 +683,11 @@ pub fn clean() u.List.[*mut ast.Module] {
             return out;
         }
     }
+    let oom = u.intern("OutOfMemory");
+    let ovf = u.intern("Overflow");
+    let mut err_cache = u.SymMap.[*mut ErrSet].{ keys: u.nil.[usize](), vals: u.nil.[*mut ErrSet](), cap: 0, len: 0 };
+    let mut err_active = u.SymMap.[bool].{ keys: u.nil.[usize](), vals: u.nil.[bool](), cap: 0, len: 0 };
+    let mut err_sets = u.List.[*mut ErrSet].empty();
     for mi in 0..g_prog.modules.len {
         let m = g_prog.modules.get(mi);
         if m.base {
@@ -634,21 +708,40 @@ pub fn clean() u.List.[*mut ast.Module] {
             let d = m.decls.get(i);
             if (d.kind == ast.D_IMPORT) and not d.is_part and (u.isnil(d.imported) or not ok.get(d.imported.path)) {
                 good = false;
+                break;
             }
         }
-        for i in 0..m.error_uses.len {
-            let n = m.error_uses.get(i);
-            if not good or u.same(n, u.intern("OutOfMemory")) or u.same(n, u.intern("Overflow")) {
-                continue;
+        if good and (m.error_uses.len > 0) {
+            let es = module_errors(m, &mut err_cache, &mut err_active, &mut err_sets);
+            for i in 0..m.error_uses.len {
+                let n = m.error_uses.get(i);
+                if u.same(n, oom) or u.same(n, ovf) {
+                    continue;
+                }
+                if u.isnil(es) or not es.names.get(n) {
+                    good = false;
+                    break;
+                }
             }
-            let mut seen = u.SymMap.[bool].{ keys: u.nil.[usize](), vals: u.nil.[bool](), cap: 0, len: 0 };
-            good = declares_error(m, n, &mut seen);
         }
         if good {
             ok.put(m.path, true);
             out.push(m);
         }
     }
+    for i in 0..err_sets.len {
+        let s = err_sets.get(i);
+        u.free(@ptr_cast(*mut void, s.names.keys));
+        u.free(@ptr_cast(*mut void, s.names.vals));
+        s.list.deinit();
+    }
+    err_sets.deinit();
+    u.free(@ptr_cast(*mut void, err_cache.keys));
+    u.free(@ptr_cast(*mut void, err_cache.vals));
+    u.free(@ptr_cast(*mut void, err_active.keys));
+    u.free(@ptr_cast(*mut void, err_active.vals));
+    u.free(@ptr_cast(*mut void, ok.keys));
+    u.free(@ptr_cast(*mut void, ok.vals));
     return out;
 }
 

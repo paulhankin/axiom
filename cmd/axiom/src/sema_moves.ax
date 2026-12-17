@@ -215,6 +215,56 @@ fn check_loop_backedge(lm: *mut LoopMove, err_sp: u.Span, has_sp: bool) void {
     }
 }
 
+struct LoopContNode {
+    snap: MoveSnap,
+    has_cont: bool,
+    prev: *mut LoopContNode,
+}
+
+threadlocal let mut loop_cont_head: *mut LoopContNode = @ptr_from_int(*mut LoopContNode, 0);
+
+fn loop_cont_push(nloc: usize) void {
+    let node = u.new.[LoopContNode]();
+    node.snap = MoveSnap.{
+        moved: u.newn.[bool](nloc),
+        spans: u.newn.[u.Span](nloc),
+        origins: u.newn.[*mut ast.Local](nloc),
+        origin_fields: u.newn.[u64](nloc),
+        n: nloc,
+    };
+    node.has_cont = false;
+    if C.loop_depth <= 1 {
+        node.prev = u.nil.[LoopContNode]();
+    } else {
+        node.prev = loop_cont_head;
+    }
+    loop_cont_head = node;
+}
+
+fn loop_cont_record(d: i32, base: usize) void {
+    let mut cur = loop_cont_head;
+    let mut k = d;
+    while (k > 0) and u.notnil(cur) {
+        cur = cur.prev;
+        k -= 1;
+    }
+    if u.notnil(cur) {
+        or_moves_into(&mut cur.snap, base);
+        cur.has_cont = true;
+    }
+}
+
+fn loop_cont_pop(dst: *mut MoveSnap) void {
+    let cur = loop_cont_head;
+    if u.isnil(cur) {
+        return;
+    }
+    loop_cont_head = cur.prev;
+    if cur.has_cont {
+        or_snap_into(dst, cur.snap);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Places
 // ---------------------------------------------------------------------------
@@ -497,10 +547,10 @@ fn expr_local_origin_mask(e: *mut ast.Expr, mask_out: *mut u64) *mut ast.Local {
             if u.notnil(d) {
                 idx = find_field(d, fi.name);
             }
-            if (idx >= 0) and (idx < 64) {
+            if (idx >= 0) and (idx < 63) {
                 mask = mask | (@as(u64, 1) << @int_cast(u32, idx));
             } else {
-                mask = ~@as(u64, 0);
+                mask = mask | (@as(u64, 1) << 63);
             }
         }
         mask_out.* = mask;
@@ -530,6 +580,12 @@ fn expr_local_origin_mask(e: *mut ast.Expr, mask_out: *mut u64) *mut ast.Local {
         }
         return l2;
     }
+    if k == ast.E_BUILTIN {
+        if (ast.builtin_of(e) == ast.BI_BLACK_BOX) and (ast.more_ro(e).bargs.len >= 1) and
+           u.notnil(ast.more_ro(e).bargs.at(0).e) {
+            return expr_local_origin_mask(barg(e, 0), mask_out);
+        }
+    }
     let l = expr_local_origin(e);
     if u.notnil(l) {
         mask_out.* = ~@as(u64, 0);
@@ -537,6 +593,43 @@ fn expr_local_origin_mask(e: *mut ast.Expr, mask_out: *mut u64) *mut ast.Local {
         mask_out.* = 0;
     }
     return l;
+}
+
+fn int_ptr_origin(e0: *mut ast.Expr) *mut ast.Local {
+    let mut e = e0;
+    while u.notnil(e) and (e.kind == ast.E_CONV) {
+        e = e.a;
+    }
+    if u.isnil(e) {
+        return u.nil.[ast.Local]();
+    }
+    if e.kind == ast.E_BUILTIN {
+        let id = ast.builtin_of(e);
+        let n = ast.more_ro(e).bargs.len;
+        if (id == ast.BI_INT_FROM_PTR) and (n >= 1) and u.notnil(ast.more_ro(e).bargs.at(0).e) {
+            return expr_local_origin(barg(e, 0));
+        }
+        if (id == ast.BI_BLACK_BOX) and (n >= 1) and u.notnil(ast.more_ro(e).bargs.at(0).e) {
+            return int_ptr_origin(barg(e, 0));
+        }
+        if ((id == ast.BI_BIT_CAST) or (id == ast.BI_INT_CAST) or (id == ast.BI_TRUNCATE) or (id == ast.BI_AS)) and
+           (n >= 2) and u.notnil(ast.more_ro(e).bargs.at(1).e) {
+            let a = barg(e, 1);
+            if u.notnil(a.ty) and type_can_hold_ptr(a.ty) {
+                return expr_local_origin(a);
+            }
+            return int_ptr_origin(a);
+        }
+        return u.nil.[ast.Local]();
+    }
+    if e.kind == ast.E_BINARY {
+        let l = int_ptr_origin(e.a);
+        if u.notnil(l) {
+            return l;
+        }
+        return int_ptr_origin(ast.b_of(e));
+    }
+    return u.nil.[ast.Local]();
 }
 
 fn expr_local_origin(e: *mut ast.Expr) *mut ast.Local {
@@ -581,8 +674,14 @@ fn expr_local_origin(e: *mut ast.Expr) *mut ast.Local {
                 return u.nil.[ast.Local]();
             }
             let idx = ast.index_of(e);
-            if (idx >= 0) and (idx < 64) and ((m & (@as(u64, 1) << @int_cast(u32, idx))) == 0) {
-                return u.nil.[ast.Local]();
+            if idx >= 0 {
+                let mut b: u32 = 63;
+                if idx < 63 {
+                    b = @int_cast(u32, idx);
+                }
+                if (m & (@as(u64, 1) << b)) == 0 {
+                    return u.nil.[ast.Local]();
+                }
             }
             return l;
         }
@@ -635,6 +734,30 @@ fn expr_local_origin(e: *mut ast.Expr) *mut ast.Local {
         match ast.more_ro(e).handler {
             .Value(h) => { return expr_local_origin(h); }
             else => {}
+        }
+        return u.nil.[ast.Local]();
+    }
+    if k == ast.E_BUILTIN {
+        let id = ast.builtin_of(e);
+        let n = ast.more_ro(e).bargs.len;
+        if ((id == ast.BI_PTR_CAST) or (id == ast.BI_CAST_SLICE)) and (n >= 2) and
+           u.notnil(ast.more_ro(e).bargs.at(1).e) {
+            return expr_local_origin(barg(e, 1));
+        }
+        if (id == ast.BI_BIT_CAST) and (n >= 2) and u.notnil(ast.more_ro(e).bargs.at(1).e) {
+            let a = barg(e, 1);
+            let o = expr_local_origin(a);
+            if u.notnil(o) {
+                return o;
+            }
+            return int_ptr_origin(a);
+        }
+        if ((id == ast.BI_SLICE_FROM_PTR) or (id == ast.BI_PTR_ADD) or (id == ast.BI_PTR_SUB) or
+            (id == ast.BI_BLACK_BOX)) and (n >= 1) and u.notnil(ast.more_ro(e).bargs.at(0).e) {
+            return expr_local_origin(barg(e, 0));
+        }
+        if (id == ast.BI_PTR_FROM_INT) and (n >= 2) and u.notnil(ast.more_ro(e).bargs.at(1).e) {
+            return int_ptr_origin(barg(e, 1));
         }
         return u.nil.[ast.Local]();
     }
