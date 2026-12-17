@@ -69,6 +69,9 @@ fn drop(s: []mut u8) void {
 let mut inbuf: u.List.[u8] = u.List.[u8].{ data: @ptr_from_int(*mut u8, 0), len: 0, cap: 0 };
 let mut inpos: usize = 0;  // where the next message starts
 
+const MAX_MSG: usize = 64 * 1024 * 1024;
+const MAX_HDR: usize = 65536;
+
 // Reads more input; false at the end.
 fn fill() bool {
     let mut chunk: [65536]u8 = [0; 65536];
@@ -76,9 +79,9 @@ fn fill() bool {
     if n <= 0 {
         return false;
     }
-    for i in 0..@int_cast(usize, n) {
-        inbuf.push(chunk[i]);
-    }
+    let m = @int_cast(usize, n);
+    let dst = inbuf.extend(m);
+    @mem_copy(dst, chunk[0..m]);
     return true;
 }
 
@@ -91,61 +94,93 @@ fn lower(c: u8) u8 {
 
 struct Frame {
     ok: bool,      // a whole message is buffered
+    err: bool,     // malformed / oversized header: stop
     start: usize,  // its body
     len: usize,
 }
 
 // The next whole message in the buffer, if there is one.
 fn frame() Frame {
-    let none = Frame.{ ok: false, start: 0, len: 0 };
+    let none = Frame.{ ok: false, err: false, start: 0, len: 0 };
     let b = inbuf.items();
-    let mut i = inpos;
-    while (i + 3) < b.len {
-        if (b[i] == '\r') and (b[i + 1] == '\n') and (b[i + 2] == '\r') and (b[i + 3] == '\n') {
-            break;
-        }
-        i += 1;
-    }
-    if (i + 3) >= b.len {
-        return none;
-    }
-    // Content-Length, among the headers
-    let key = "content-length:";
-    let mut len: usize = 0;
-    let mut found = false;
-    let mut h = inpos;
-    while (h + key.len) <= i {
-        let mut same = true;
-        for k in 0..key.len {
-            if lower(b[h + k]) != key[k] {
-                same = false;
+    loop {
+        let mut i = inpos;
+        while (i + 3) < b.len {
+            if (b[i] == '\r') and (b[i + 1] == '\n') and (b[i + 2] == '\r') and (b[i + 3] == '\n') {
                 break;
             }
+            i += 1;
         }
-        if same {
-            let mut j = h + key.len;
-            while (j < i) and (b[j] == ' ') {
-                j += 1;
+        if (i + 3) >= b.len {
+            if (b.len - inpos) > MAX_HDR {
+                return Frame.{ ok: false, err: true, start: 0, len: 0 };
             }
-            while (j < i) and u.is_digit(b[j]) {
-                len = (len * 10) + @as(usize, b[j] - '0');
-                j += 1;
-            }
-            found = true;
-            break;
+            return none;
         }
-        h += 1;
+        // Content-Length, among the headers (only at header field start)
+        let key = "content-length:";
+        let mut len: usize = 0;
+        let mut found = false;
+        let mut bad = false;
+        let mut h = inpos;
+        while (h + key.len) <= i {
+            if (h == inpos) or (b[h - 1] == '\n') {
+                let mut same = true;
+                for k in 0..key.len {
+                    if lower(b[h + k]) != key[k] {
+                        same = false;
+                        break;
+                    }
+                }
+                if same {
+                    if found {
+                        bad = true;
+                        break;
+                    }
+                    let mut j = h + key.len;
+                    while (j < i) and ((b[j] == ' ') or (b[j] == '\t')) {
+                        j += 1;
+                    }
+                    let mut have_digits = false;
+                    while (j < i) and u.is_digit(b[j]) {
+                        have_digits = true;
+                        let d = @as(usize, b[j] - '0');
+                        if len > ((MAX_MSG - d) / 10) {
+                            bad = true;
+                            break;
+                        }
+                        len = (len * 10) + d;
+                        j += 1;
+                    }
+                    if not have_digits {
+                        bad = true;
+                    }
+                    while not bad and (j < i) and ((b[j] == ' ') or (b[j] == '\t')) {
+                        j += 1;
+                    }
+                    if not bad and (j < i) and (b[j] != '\n') and
+                       not ((b[j] == '\r') and ((j + 1) < i) and (b[j + 1] == '\n')) {
+                        bad = true;
+                    }
+                    if bad {
+                        break;
+                    }
+                    found = true;
+                }
+            }
+            h += 1;
+        }
+        let start = i + 4;
+        if bad or not found {
+            // not a message we can read: skip the header
+            inpos = start;
+            continue;
+        }
+        if len > (b.len - start) {
+            return none;
+        }
+        return Frame.{ ok: true, err: false, start: start, len: len };
     }
-    let start = i + 4;
-    if not found {
-        // not a message we can read: skip the header
-        inpos = start;
-        return none;
-    }
-    if len > (b.len - start) {
-        return none;
-    }
-    return Frame.{ ok: true, start: start, len: len };
 }
 
 fn have_message() bool {
@@ -159,8 +194,8 @@ fn next_message() []u8 {
     if inpos > 0 {
         let b = inbuf.items_mut();
         let rest = b.len - inpos;
-        for i in 0..rest {
-            b[i] = b[inpos + i];
+        if rest > 0 {
+            @mem_copy(b[0..rest], b[inpos..inpos + rest]);
         }
         inbuf.len = rest;
         inpos = 0;
@@ -170,6 +205,9 @@ fn next_message() []u8 {
         if f.ok {
             inpos = f.start + f.len;
             return inbuf.items()[f.start..f.start + f.len];
+        }
+        if f.err {
+            return u.nosym();
         }
         if not fill() {
             return u.nosym();
@@ -283,6 +321,7 @@ fn find_doc(uri: []u8) *mut Doc {
 fn set_text(d: *mut Doc, text: []u8) void {
     if not u.str_eq(d.text, text) {
         d.edited = true;
+        clear_not_kept();
     }
     drop(d.text);
     d.text = keep(text);
@@ -295,6 +334,7 @@ fn open_doc(uri: []u8, text: []u8) void {
         set_text(old, text);
         return;
     }
+    clear_not_kept();
     let d = @ptr_cast(*mut Doc, u.calloc(1, @size_of(Doc)));
     d.uri = keep(uri);
     d.path = keep(path_of(uri));
@@ -312,6 +352,7 @@ fn close_doc(uri: []u8) void {
         if not u.str_eq(d.uri, uri) {
             continue;
         }
+        clear_not_kept();
         drop(d.uri);
         drop(d.path);
         drop(d.real);
@@ -331,6 +372,7 @@ fn close_doc(uri: []u8) void {
 struct Kept {
     m: *mut ast.Module,
     stamp: [2]i64,  // its file's size and time when it was kept
+    part_stamps: []mut [2]i64,
 }
 
 let mut kept: u.List.[Kept] = u.List.[Kept].{ data: @ptr_from_int(*mut Kept, 0), len: 0, cap: 0 };
@@ -338,6 +380,13 @@ let mut kept: u.List.[Kept] = u.List.[Kept].{ data: @ptr_from_int(*mut Kept, 0),
 // those that were to be kept but were not, not tried again.
 let mut to_keep: u.List.[[]mut u8] = u.List.[[]mut u8].{ data: @ptr_from_int(*mut []mut u8, 0), len: 0, cap: 0 };
 let mut not_kept: u.List.[[]mut u8] = u.List.[[]mut u8].{ data: @ptr_from_int(*mut []mut u8, 0), len: 0, cap: 0 };
+
+fn clear_not_kept() void {
+    for i in 0..not_kept.len {
+        drop(not_kept.get(i));
+    }
+    not_kept.len = 0;
+}
 
 fn listed(xs: *u.List.[[]mut u8], p: []u8) bool {
     for i in 0..xs.len {
@@ -368,6 +417,17 @@ fn sync() void {
         if not u.isnos(ov) and not u.str_eq(ov, m.file.text) {
             good = false;
         }
+        for j in 0..m.parts.len {
+            let pf = m.parts.at(j);
+            let pst = u.file_stamp(pf.path);
+            if (pst[0] != k.part_stamps[j][0]) or (pst[1] != k.part_stamps[j][1]) {
+                good = false;
+            }
+            let pov = u.overlay_text(pf.path);
+            if not u.isnos(pov) and not u.str_eq(pov, pf.file.text) {
+                good = false;
+            }
+        }
         for j in 0..m.decls.len {
             let d = m.decls.get(j);
             if (d.kind == ast.D_IMPORT) and u.notnil(d.imported) and (modl.kept_module(d.imported.path) != d.imported) {
@@ -377,6 +437,7 @@ fn sync() void {
         if not good {
             modl.evict(m.path);
             ide.drop_index(m.path);
+            u.free_slice(k.part_stamps);
             continue;
         }
         ks[n] = k;
@@ -408,7 +469,14 @@ fn keep_checked() void {
             let m = cs.get(i);
             modl.admit(m);
             ide.index_kept(m);
-            kept.push(Kept.{ m: m, stamp: u.file_stamp(m.path) });
+            let mut ps = u.nil_slice.[[2]i64]();
+            if m.parts.len > 0 {
+                ps = u.calloc_slice.[[2]i64](m.parts.len);
+                for j in 0..m.parts.len {
+                    ps[j] = u.file_stamp(m.parts.at(j).path);
+                }
+            }
+            kept.push(Kept.{ m: m, stamp: u.file_stamp(m.path), part_stamps: ps });
         }
         dg.clear();
         for i in 0..paths.len {
@@ -591,6 +659,7 @@ fn handle(body: []u8) bool {
         return true;
     }
     if u.str_eq(method, "textDocument/didSave") {
+        clear_not_kept();
         for i in 0..docs.len {
             let d = docs.get(i);
             d.dirty = true;
