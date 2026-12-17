@@ -1013,16 +1013,19 @@ fn prologue(sub: i64) void {
         uw_step(UW_PUSH, r, 0);
         cfi(dw.X64_RBP, 2, (@as(u64, 1) << @int_cast(u32, k + 2)) - 1);
     }
-    if (sub > 4096) and xc.O.win {
-        // Windows: touch each page of a large frame in order (the stack's
-        // guard page) without moving rsp, so that the unwind information's
-        // single allocation code is right throughout (an exception, a stack
-        // overflow on the guard page, can arrive in the middle; the codes'
-        // offsets are bytes: the loop keeps the prologue short):
+    if sub > 0x7fff_f000 {
+        fail("stack frame exceeds 2 GiB");
+        return;
+    }
+    if (sub >= 4096) and (xc.O.win or (sub > 16384)) {
+        // Touch each page of a large frame in order (the stack's guard page)
+        // without moving rsp, so that the unwind information's single
+        // allocation code is right throughout and the prologue stays compact:
         //   mov r11, -4096; L: or qword [rsp + r11], 0; sub r11, 4096;
         //   cmp r11, -4096 * (pages + 1); jne L
-        // (r11 is free at the entry: Windows has no shrink-wrapping)
-        let pages = (sub - 1) / 4096;
+        // (r11 is free at the entry: Windows and frames > 16384 have no
+        // shrink-wrapping)
+        let pages = sub / 4096;
         S.e.b.put("\x49\xc7\xc3\x00\xf0\xff\xff");
         S.e.b.put("\x4a\x83\x0c\x1c\x00");
         S.e.b.put("\x49\x81\xeb\x00\x10\x00\x00");
@@ -1037,7 +1040,7 @@ fn prologue(sub: i64) void {
     } else if sub > 0 {
         // touch each page of a large frame in order (stack guard)
         let mut rem = sub;
-        while rem > 4096 {
+        while rem >= 4096 {
             b8(0x48);
             b8(0x81);
             b8(0xec);
@@ -1050,10 +1053,12 @@ fn prologue(sub: i64) void {
             b8(0x00);
             rem -= 4096;
         }
-        b8(0x48);
-        b8(0x81);
-        b8(0xec);
-        S.e.b.u32_(@bit_cast(u64, rem));
+        if rem > 0 {
+            b8(0x48);
+            b8(0x81);
+            b8(0xec);
+            S.e.b.u32_(@bit_cast(u64, rem));
+        }
         uw_step(UW_ALLOC, 0, @bit_cast(u64, sub));
     }
     for k in 0..S.nxsaved {
@@ -1599,17 +1604,22 @@ fn enc_dynstack(i: *mut mc.MInst) void {
     b8(0x83);
     b8(0xc0 | tl);
     b8(0x0f);
+    // trap on unsigned overflow in t + 15
+    b8(0x73);
+    b8(0x02);  // jnc +2
+    b8(0x0f);
+    b8(0x0b);  // ud2
     rex_wrb(0, t);
     b8(0x83);
     b8(0xe0 | tl);
     b8(0xf0);
-    // while t > 4096: one page more, touched (as the prologue does)
+    // while t >= 4096: one page more, touched (as the prologue does)
     rex_wrb(0, t);
     b8(0x81);
     b8(0xf8 | tl);
     S.e.b.u32_(4096);  // cmp t, 4096
-    b8(0x76);
-    b8(21);  // jbe (past the loop)
+    b8(0x72);
+    b8(21);  // jb (past the loop)
     b8(0x48);
     b8(0x81);
     b8(0xec);
@@ -3546,8 +3556,8 @@ fn frame_layout() i64 {
 
 // The block that sets up the frame when shrink-wrapping (SW), or -1: the
 // entry does, or there is no frame.
-fn wrap_block() i32 {
-    if S.frameless or xc.O.win or (xc.FN.sw < 0) {
+fn wrap_block(sub: i64) i32 {
+    if S.frameless or xc.O.win or (xc.FN.sw < 0) or (sub > 16384) {
         return -1;
     }
     for bi in 0..xc.FN.mf.blocks.len {
@@ -3748,7 +3758,7 @@ pub fn encode_func(f: *mut ir.Func) void {
     find_saved();
     let sub = frame_layout() - (8 * S.nsaved);
     S.frameless = not needs_frame();
-    let sw = wrap_block();
+    let sw = wrap_block(sub);
     xc.FN.sw = sw;
     // (shrink-wrapped: where each run of frameless blocks starts and ends)
     let mut noframe = u.List.[u64].empty();

@@ -8,6 +8,7 @@ import "combine.ax" as cb;
 import "dbginfo.ax" as dbi;
 import "ir.ax" as ir;
 import "switches.ax" as swl;
+import "target.ax" as tg;
 import "util.ax" as u;
 
 fn vnil() *mut ir.Value {
@@ -1164,6 +1165,53 @@ fn fold_float_bin(i: *mut ir.Value) *mut ir.Value {
 // -----------------------------------------------------------------------------
 /// The value of object size intrinsic i at the builder bd's place, or nil
 /// (last: the end, where nil is never the answer).
+fn subobj_remaining(ty0: *mut ir.Ty, off0: u64, out: *mut u64) bool {
+    let mut ty = ty0;
+    let mut off = off0;
+    loop {
+        if ty.kind == ir.T_STRUCT {
+            let s = ir.ty_str(ty);
+            if u.starts(s, "%union.") {
+                return false;
+            }
+            if u.starts(s, "{ ") and
+               ((ty.fields.len != 1) or (ty.fields[0].kind != ir.T_ARRAY) or (ty.fields[0].size != ty.size)) {
+                return false;
+            }
+            let mut found = false;
+            for k in 0..ty.fields.len {
+                let fo = ty.offs[k];
+                let f = ty.fields[k];
+                if (off >= fo) and (off < (fo + f.size)) {
+                    ty = f;
+                    off = off - fo;
+                    found = true;
+                    break;
+                }
+            }
+            if not found {
+                return false;
+            }
+            continue;
+        }
+        if ty.kind == ir.T_ARRAY {
+            if ty.elem.kind == ir.T_STRUCT {
+                let es = ty.elem.size;
+                if es == 0 {
+                    return false;
+                }
+                off = off % es;
+                ty = ty.elem;
+                continue;
+            }
+            out.* = ty.size - off;
+            return true;
+        }
+        out.* = ty.size - off;
+        return true;
+    }
+}
+
 pub fn objsize(bd: *mut ir.Builder, i: *mut ir.Value, last: bool) *mut ir.Value {
     let t = i.ty;
     let kind = ir.cint_val(i.xs.get(1));
@@ -1175,19 +1223,42 @@ pub fn objsize(bd: *mut ir.Builder, i: *mut ir.Value, last: bool) *mut ir.Value 
     }
     let mut p = i.xs.get(0);
     let mut off: i64 = 0;
+    let mut off_ovf = false;
     let mut n: i32 = 0;
     while ir.is_op(p, ir.OP_PTRADD) and ir.is_cint(p.b) and (n < 64) {
-        off = off +% ir.sval(p.b);
+        let d = ir.sval(p.b);
+        if ((d > 0) and (off > (0x7fff_ffff_ffff_ffff - d))) or
+           ((d < 0) and (off < ((-0x7fff_ffff_ffff_ffff - 1) - d))) {
+            off_ovf = true;
+        }
+        off = off +% d;
         p = p.a;
         n += 1;
     }
+    let mut dyn_ok = vnil();
     let mut size = vnil();  // the object's bytes, as size_t
-    if kind != 3 {
-        if ir.is_op(p, ir.OP_ALLOCA) {
-            size = ir.cint(t, ir.aty_of(p).size);
-        } else if (p.kind == ir.V_GLOBAL) and u.notnil(ir.init_of(ir.gv_of(p))) and
-                  ((ir.gv_of(p).linkage == ir.LINK_INTERNAL) or (ir.gv_of(p).linkage == ir.LINK_EXTERNAL)) {
-            size = ir.cint(t, ir.gv_of(p).ty.size);
+    if not off_ovf and (kind != 3) {
+        if ir.is_op(p, ir.OP_ALLOCA) or
+           ((p.kind == ir.V_GLOBAL) and u.notnil(ir.init_of(ir.gv_of(p))) and
+            ((ir.gv_of(p).linkage == ir.LINK_INTERNAL) or
+             ((ir.gv_of(p).linkage == ir.LINK_EXTERNAL) and not tg.g_pic))) {
+            let mut obj_ty = u.nil.[ir.Ty]();
+            if ir.is_op(p, ir.OP_ALLOCA) {
+                obj_ty = ir.aty_of(p);
+            } else {
+                obj_ty = ir.gv_of(p).ty;
+            }
+            if kind == 1 {
+                if (off < 0) or (@bit_cast(u64, off) >= obj_ty.size) {
+                    return ir.cint(t, 0);
+                }
+                let mut rem: u64 = 0;
+                if subobj_remaining(obj_ty, @bit_cast(u64, off), &mut rem) {
+                    return ir.cint(t, rem);
+                }
+            } else {
+                size = ir.cint(t, obj_ty.size);
+            }
         } else if ir.is_op(p, ir.OP_INTR) and (ir.intr_id(p) == ir.IN_STACK_ALLOC) {
             size = p.xs.get(0);
         } else if ir.is_op(p, ir.OP_CALL) {
@@ -1200,9 +1271,23 @@ pub fn objsize(bd: *mut ir.Builder, i: *mut ir.Value, last: bool) *mut ir.Value 
                     if u.isnil(y) {
                         size = vnil();
                     } else if ir.is_cint(size) and ir.is_cint(y) {
-                        size = ir.cint(t, (ir.cint_val(size) *% ir.cint_val(y)) & ir.mask_bits(t.bits));
+                        let a = ir.cint_val(size);
+                        let b = ir.cint_val(y);
+                        let mx = ir.mask_bits(t.bits);
+                        if (b != 0) and (a > (mx / b)) {
+                            size = vnil();
+                        } else {
+                            size = ir.cint(t, (a *% b) & mx);
+                        }
                     } else if dynamic {
-                        size = ir.mul(bd, size, y);
+                        let prod = ir.mul(bd, size, y);
+                        let zero = ir.cint(t, 0);
+                        let one = ir.cint(t, 1);
+                        let y_zero = ir.icmp(bd, ir.IntEQ, y, zero);
+                        let safe_y = ir.select(bd, y_zero, one, y);
+                        let q = ir.binop(bd, ir.OP_UDIV, prod, safe_y);
+                        dyn_ok = ir.or_(bd, y_zero, ir.icmp(bd, ir.IntEQ, q, size));
+                        size = prod;
                     } else {
                         size = vnil();
                     }
@@ -1224,10 +1309,17 @@ pub fn objsize(bd: *mut ir.Builder, i: *mut ir.Value, last: bool) *mut ir.Value 
         return ir.cint(t, s - @bit_cast(u64, off));
     }
     if off < 0 {
+        if u.notnil(dyn_ok) {
+            return ir.select(bd, dyn_ok, ir.cint(t, 0), unknown);
+        }
         return ir.cint(t, 0);
     }
     let k = ir.cint(t, @bit_cast(u64, off));
-    return ir.select(bd, ir.icmp(bd, ir.IntUGE, size, k), ir.sub(bd, size, k), ir.cint(t, 0));
+    let mut res = ir.select(bd, ir.icmp(bd, ir.IntUGE, size, k), ir.sub(bd, size, k), ir.cint(t, 0));
+    if u.notnil(dyn_ok) {
+        res = ir.select(bd, dyn_ok, res, unknown);
+    }
+    return res;
 }
 
 threadlocal let mut make_insts: bool = false;

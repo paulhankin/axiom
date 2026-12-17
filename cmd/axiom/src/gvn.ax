@@ -308,6 +308,7 @@ struct Range {
 }
 
 const RLIM: i64 = 0x4000_0000;
+const I64_MAX: i64 = 0x7fff_ffff_ffff_ffff;
 
 fn rng(lo: i64, hi: i64) Range {
     if (lo < -RLIM) or (hi > RLIM) or (lo > hi) {
@@ -393,6 +394,9 @@ fn min_offset(p0: *mut ir.Value) Range {
             return Range.{ ok: false, lo: 0, hi: 0 };
         }
         lo = lo + m.lo;
+        if (ir.ptr_bytes == 4) and ((lo < -RLIM) or (lo > RLIM)) {
+            return Range.{ ok: false, lo: 0, hi: 0 };
+        }
         p = p.a;
         n += 1;
     }
@@ -475,8 +479,8 @@ fn lmin_of(r: Range) i32 {
 
 // A lower bound moved by d (still one, or none past the range).
 fn lmin_add(m: i32, d: i64) i32 {
-    if m == LMIN_NONE {
-        return m;
+    if (m == LMIN_NONE) or (d < -RLIM) or (d > RLIM) {
+        return LMIN_NONE;
     }
     let x = @as(i64, m) + d;
     if (x < -RLIM) or (x > RLIM) {
@@ -488,12 +492,23 @@ fn lmin_add(m: i32, d: i64) i32 {
 pub fn loc_of(p0: *mut ir.Value, size: i64) Loc {
     let mut p = p0;
     let mut off: i64 = 0;
+    let mut off_ovf = false;
     while ir.is_op(p, ir.OP_PTRADD) and ir.is_cint(p.b) {
-        off = off +% ir.sval(p.b);
+        let d = ir.sval(p.b);
+        if (d < -RLIM) or (d > RLIM) or (off < -RLIM) or (off > RLIM) {
+            off_ovf = true;
+        }
+        off = off +% d;
+        if ir.ptr_bytes == 4 {
+            off = @as(i64, @bit_cast(i32, @truncate(u32, @bit_cast(u64, off))));
+        }
         p = p.a;
     }
     let base = p;
     let mut r = rng(off, off);
+    if off_ovf or ((ir.ptr_bytes == 4) and ((off < -RLIM) or (off > RLIM))) {
+        r.ok = false;
+    }
     while ir.is_op(p, ir.OP_PTRADD) {
         if r.ok {
             let x = range_of(p.b, 0);
@@ -525,7 +540,7 @@ pub fn loc_of(p0: *mut ir.Value, size: i64) Loc {
 
 // Where in the shadow stack record: 0 the depth, 2 the call site slots.
 pub fn ss_field(l: *mut Loc) i32 {
-    if not noalias_global(l.obj) or not l.rok or (l.size < 0) {
+    if not noalias_global(l.obj) or not l.rok or (l.size < 0) or (l.size > RLIM) {
         return -1;
     }
     let t = ir.gv_of(l.obj).ty;
@@ -553,7 +568,12 @@ pub fn private_obj(o: *ir.Value) bool {
 }
 
 fn overlap(a: i64, an: i64, b: i64, bn: i64) bool {
-    if (an < 0) or (bn < 0) {
+    if (an < 0) or (bn < 0) or (a > (I64_MAX - an)) or (b > (I64_MAX - bn)) {
+        return true;
+    }
+    if (ir.ptr_bytes == 4) and
+       ((a < -0x8000_0000) or (b < -0x8000_0000) or (an > 0x7fff_ffff) or (bn > 0x7fff_ffff) or
+        (a > (0x7fff_ffff - an)) or (b > (0x7fff_ffff - bn))) {
         return true;
     }
     return (a < (b + bn)) and (b < (a + an));
@@ -576,7 +596,12 @@ pub fn may_alias(x: *mut Loc, w: *mut Write) bool {
         return false;
     }
     if u.notnil(x.obj) and (x.obj == w.obj) and x.rok and w.rok and (x.size >= 0) and (w.size >= 0) {
-        return overlap(x.rlo, (x.rhi - x.rlo) + x.size, w.rlo, (w.rhi - w.rlo) + w.size);
+        let xr = x.rhi - x.rlo;
+        let wr = w.rhi - w.rlo;
+        if (x.size > (I64_MAX - xr)) or (w.size > (I64_MAX - wr)) {
+            return true;
+        }
+        return overlap(x.rlo, xr + x.size, w.rlo, wr + w.size);
     }
     if u.notnil(x.obj) and u.notnil(w.obj) and (x.obj != w.obj) {
         return false;
@@ -584,11 +609,13 @@ pub fn may_alias(x: *mut Loc, w: *mut Write) bool {
     // (one access's offsets bounded above, the other's below them: a field
     // before an array indexed from 0 by a counter that only grows)
     if (((u.notnil(x.obj) and (x.obj == w.obj)) or (u.isnil(x.obj) and (x.base == w.base))) and (x.size >= 0) and
-        (w.size >= 0)) {
-        if x.rok and (w.lmin != LMIN_NONE) and (@as(i64, w.lmin) >= (x.rhi + x.size)) {
+        (w.size >= 0) and ((ir.ptr_bytes != 4) or ((x.size <= 0x7fff_ffff) and (w.size <= 0x7fff_ffff)))) {
+        if x.rok and (w.lmin != LMIN_NONE) and ((x.rhi <= 0) or (x.size <= (I64_MAX - x.rhi))) and
+           (@as(i64, w.lmin) >= (x.rhi + x.size)) {
             return false;
         }
-        if w.rok and (x.lmin != LMIN_NONE) and (@as(i64, x.lmin) >= (w.rhi + w.size)) {
+        if w.rok and (x.lmin != LMIN_NONE) and ((w.rhi <= 0) or (w.size <= (I64_MAX - w.rhi))) and
+           (@as(i64, x.lmin) >= (w.rhi + w.size)) {
             return false;
         }
     }
@@ -816,6 +843,8 @@ fn strided_form(p0: *mut ir.Value, depth: i32) Strided {
     return Strided.{ root: p, off: off, m: m };
 }
 
+const OFF_HALF: i64 = 0x1fff_ffff_ffff_ffff;
+
 // Can x and w be told apart as offsets from one root modulo a stride?
 fn apart_mod(x: *mut Loc, w: *mut Write) bool {
     if u.isnil(x.base) or u.isnil(w.base) {
@@ -831,10 +860,22 @@ fn apart_mod(x: *mut Loc, w: *mut Write) bool {
         return false;
     }
     let m = gcd(a.m, b.m);
+    if (x.off < -OFF_HALF) or (x.off > OFF_HALF) or (w.off < -OFF_HALF) or (w.off > OFF_HALF) or (x.size > OFF_HALF) or
+       (w.size > OFF_HALF) or (m < 0) {
+        return false;
+    }
     let xo = a.off + x.off;
     let wo = b.off + w.off;
+    if (ir.ptr_bytes == 4) and
+       ((xo < -0x8000_0000) or (xo > 0x7fff_ffff) or (wo < -0x8000_0000) or (wo > 0x7fff_ffff) or
+        (x.size > 0x7fff_ffff) or (w.size > 0x7fff_ffff)) {
+        return false;
+    }
     if m == 0 {
         return not overlap(xo, x.size, wo, w.size);
+    }
+    if (ir.ptr_bytes == 4) and ((@as(u64, 0x1_0000_0000) % @bit_cast(u64, m)) != 0) {
+        return false;
     }
     if (x.size + w.size) > m {
         return false;
@@ -843,7 +884,7 @@ fn apart_mod(x: *mut Loc, w: *mut Write) bool {
     if d < 0 {
         d += m;
     }
-    return (d >= x.size) and ((d + w.size) <= m);
+    return (d >= x.size) and (w.size <= (m - d));
 }
 
 // Is p a parameter, or computed from one by offsets?
@@ -1189,17 +1230,20 @@ fn find_fill(l: *mut Loc) *mut ir.Value {
     let mut e = bk.get(@truncate(usize, fill_hash(l.base)) & (nb - 1));
     while e >= 0 {
         let x = ents.at_mut(@int_cast(usize, e));
-        if (x.kind == K_FILL) and (x.key == l.base) and (x.off <= l.off) and
-           ((l.off + l.size) <= (x.off + size_of(x.val.c))) {
-            if (writes.len - x.height) > 256 {
-                return vnil();
-            }
-            for w in x.height..writes.len {
-                if may_alias(l, writes.at_mut(w)) {
+        if (x.kind == K_FILL) and (x.key == l.base) and (x.off <= l.off) and (l.size >= 0) and
+           (l.off <= (I64_MAX - l.size)) {
+            let fsz = size_of(x.val.c);
+            if (fsz >= 0) and (x.off <= (I64_MAX - fsz)) and ((l.off + l.size) <= (x.off + fsz)) {
+                if (writes.len - x.height) > 256 {
                     return vnil();
                 }
+                for w in x.height..writes.len {
+                    if may_alias(l, writes.at_mut(w)) {
+                        return vnil();
+                    }
+                }
+                return x.val.b;
             }
-            return x.val.b;
         }
         e = x.next;
     }
@@ -1426,15 +1470,34 @@ fn quiet_since(h: usize, l: *mut Loc) bool {
 }
 
 fn sub_loc(l: *mut Loc, off: i64, size: i64) Loc {
-    return Loc.{ base: l.base, obj: l.obj, off: l.off + off, size: size, rok: l.rok, lmin: lmin_add(l.lmin, off),
-                 rlo: l.rlo + off, rhi: l.rhi + off, tag: l.tag };
+    let mut o = l.off;
+    let mut rlo = l.rlo;
+    let mut rhi = l.rhi;
+    let mut rok = l.rok;
+    if ((off > 0) and (o > (I64_MAX - off))) or ((off < 0) and (o < ((-0x7fff_ffff_ffff_ffff - 1) - off))) {
+        rok = false;
+    } else {
+        o = l.off + off;
+    }
+    if not rok or (off < -RLIM) or (off > RLIM) {
+        rok = false;
+    } else {
+        rlo = l.rlo + off;
+        rhi = l.rhi + off;
+        if (rlo < -RLIM) or (rhi > RLIM) {
+            rok = false;
+        }
+    }
+    return Loc.{ base: l.base, obj: l.obj, off: o, size: size, rok: rok, lmin: lmin_add(l.lmin, off), rlo: rlo,
+                 rhi: rhi, tag: l.tag };
 }
 
 // The value of load i (at l) from its copy's source, or nil.
 fn forward_copy(i: *mut ir.Value, l: *mut Loc) *mut ir.Value {
     let t = i.ty;
     let size = l.size;
-    if (size <= 0) or ((t.kind != ir.T_INT) and (t.kind != ir.T_FLOAT) and (t.kind != ir.T_VEC)) {
+    if (size <= 0) or ((t.kind != ir.T_INT) and (t.kind != ir.T_FLOAT) and (t.kind != ir.T_VEC)) or
+       (l.off > (I64_MAX - size)) {
         return vnil();
     }
     let mut e = bk.get(@truncate(usize, copy_hash(l.base)) & (nb - 1));
@@ -1446,8 +1509,11 @@ fn forward_copy(i: *mut ir.Value, l: *mut Loc) *mut ir.Value {
         }
         let c = x.val;
         let n = size_of(c.c);
+        if (n < size) or (x.off > (I64_MAX - n)) or (l.off < x.off) {
+            continue;
+        }
         let end = x.off + n;
-        if (l.off < x.off) or (l.off >= end) or (n < size) {
+        if l.off >= end {
             continue;
         }
         let head = @min(l.off + size, end) - l.off;  // bytes from the copy
@@ -1466,6 +1532,9 @@ fn forward_copy(i: *mut ir.Value, l: *mut Loc) *mut ir.Value {
             }
         }
         let mut src = loc_of(c.b, n);
+        if (from < 0) or (src.off > (I64_MAX - from)) {
+            return vnil();
+        }
         let mut sl = sub_loc(&mut src, from, size);
         let mut dw = Write.{ kind: W_LOC, base: l.base, obj: l.obj, off: x.off, size: n, rok: false, lmin: LMIN_NONE,
                              rlo: 0, rhi: 0, tag: vnil() };
@@ -3115,7 +3184,12 @@ fn table_cmp(i: *mut ir.Value) *mut ir.Value {
     while ir.is_op(p, ir.OP_PTRADD) and (n < 8) {
         n += 1;
         if ir.is_cint(p.b) {
-            off = off +% ir.cint_val(p.b);
+            let d = ir.cint_val(p.b);
+            let next = off +% d;
+            if (next < off) or ((ir.ptr_bytes == 4) and (next > 0x7fff_ffff)) {
+                return vnil();
+            }
+            off = next;
         } else {
             if u.notnil(x) {
                 return vnil();
@@ -4154,7 +4228,8 @@ fn value_at_end(p0: *mut ir.Block, l: *mut Loc, t: *mut ir.Ty, depth: i32) *mut 
                 // a lane of a vector stored over it
                 let vt = x.a.ty;
                 if (sl.base == l.base) and (vt.kind == ir.T_VEC) and (vt.elem == t) and
-                   (@as(u64, @bit_cast(u32, t.bits)) == (t.size * 8)) and (l.off >= sl.off) and
+                   (@as(u64, @bit_cast(u32, t.bits)) == (t.size * 8)) and (l.off >= sl.off) and (l.size > 0) and
+                   (sl.size >= 0) and (l.off <= (I64_MAX - l.size)) and (sl.off <= (I64_MAX - sl.size)) and
                    ((l.off + l.size) <= (sl.off + sl.size)) and (((l.off - sl.off) % l.size) == 0) {
                     ir.at_before(B, x.next);
                     return ir.extract_elem(B, x.a, @bit_cast(u64, (l.off - sl.off) / l.size));
