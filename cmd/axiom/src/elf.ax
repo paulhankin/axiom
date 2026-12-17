@@ -726,6 +726,9 @@ fn finish(w: *mut Writer, machine: u32) void {
 // Reading
 // -----------------------------------------------------------------------------
 pub fn cstr_at(d: []u8, off: usize) []u8 {
+    if off >= d.len {
+        return "";
+    }
     let mut e = off;
     while (e < d.len) and (d[e] != 0) {
         e += 1;
@@ -747,7 +750,7 @@ fn shtab(d: []u8) Shtab {
     let off = @truncate(usize, bn.rd64(d, 40));
     let mut num = @truncate(usize, bn.rd16(d, 60));
     let mut strndx = @truncate(usize, bn.rd16(d, 62));
-    if (off != 0) and (off + 64 <= d.len) {
+    if (off != 0) and (d.len >= 64) and (off <= (d.len - 64)) {
         if num == 0 {
             num = @truncate(usize, bn.rd64(d, off + 32));
         }
@@ -788,10 +791,15 @@ pub fn read(d: []u8) *mut Obj {
     let st = shtab(d);
     let shoff = st.off;
     let shnum = st.num;
-    if (shoff == 0) or ((shoff + (shnum * 64)) > d.len) or (st.strndx >= shnum) {
+    if (shnum == 0) or (shnum > (d.len / 64)) or (shoff == 0) or (shoff > (d.len - (shnum * 64))) or
+       (st.strndx >= shnum) {
         return u.nil.[Obj]();
     }
-    let stroff = @truncate(usize, bn.rd64(d, sh(shoff, st.strndx) + 24));
+    let stroff64 = bn.rd64(d, sh(shoff, st.strndx) + 24);
+    if stroff64 > @as(u64, d.len) {
+        return u.nil.[Obj]();
+    }
+    let stroff = @truncate(usize, stroff64);
     // content sections -> our sections
     let secmap = u.newn.[i32](shnum + 1);
     let mut symtab_sh: usize = 0;
@@ -801,11 +809,19 @@ pub fn read(d: []u8) *mut Obj {
         let h = sh(shoff, i);
         let ty = bn.rd32(d, h + 4);
         let flags = bn.rd64(d, h + 8);
-        let name = cstr_at(d, stroff + @truncate(usize, bn.rd32(d, h)));
+        let noff = @as(u64, stroff) + bn.rd32(d, h);
+        let mut name: []u8 = "";
+        if noff < @as(u64, d.len) {
+            name = cstr_at(d, @truncate(usize, noff));
+        }
         if ty == 2 {
             symtab_sh = i;
         } else if ty == 18 {
-            xindex_off = @truncate(usize, bn.rd64(d, h + 24));
+            let xo = bn.rd64(d, h + 24);
+            if xo > @as(u64, d.len) {
+                return u.nil.[Obj]();
+            }
+            xindex_off = @truncate(usize, xo);
         }
         let debug = (ty == 1) and ((flags & 2) == 0) and
                     ((u.str_eq(name, ".axiom.lines") or u.str_eq(name, ".axiom.cv")) or u.starts(name, ".debug_"));
@@ -824,11 +840,12 @@ pub fn read(d: []u8) *mut Obj {
         }
         let si = add_sec(o, u.dup(name), kind, al);
         let s = o.secs.get(@int_cast(usize, si));
-        let off = @truncate(usize, bn.rd64(d, h + 24));
+        let off64 = bn.rd64(d, h + 24);
         let size = bn.rd64(d, h + 32);
         if ty == 8 {
             s.size = size;
-        } else if (off + @truncate(usize, size)) <= d.len {
+        } else if (off64 <= @as(u64, d.len)) and (size <= (@as(u64, d.len) - off64)) {
+            let off = @truncate(usize, off64);
             s.data.put(d[off..off + @truncate(usize, size)]);
         } else {
             return u.nil.[Obj]();
@@ -848,10 +865,20 @@ pub fn read(d: []u8) *mut Obj {
     let mut elf2us = u.List.[u32].empty();
     if symtab_sh != 0 {
         let h = sh(shoff, symtab_sh);
-        let off = @truncate(usize, bn.rd64(d, h + 24));
-        let size = @truncate(usize, bn.rd64(d, h + 32));
-        let strsh = sh(shoff, @truncate(usize, bn.rd32(d, h + 40)));
-        let soff = @truncate(usize, bn.rd64(d, strsh + 24));
+        let off64 = bn.rd64(d, h + 24);
+        let size64 = bn.rd64(d, h + 32);
+        let strsh_idx = @truncate(usize, bn.rd32(d, h + 40));
+        if (strsh_idx >= shnum) or (off64 > @as(u64, d.len)) or (size64 > (@as(u64, d.len) - off64)) {
+            return u.nil.[Obj]();
+        }
+        let off = @truncate(usize, off64);
+        let size = @truncate(usize, size64);
+        let strsh = sh(shoff, strsh_idx);
+        let soff64 = bn.rd64(d, strsh + 24);
+        if (soff64 >= @as(u64, d.len)) or (xindex_off > d.len) {
+            return u.nil.[Obj]();
+        }
+        let soff = @truncate(usize, soff64);
         let n = size / 24;
         for i in 0..n {
             let e = off + (i * 24);
@@ -859,11 +886,18 @@ pub fn read(d: []u8) *mut Obj {
                 elf2us.push(0);
                 continue;
             }
-            let name = cstr_at(d, soff + @truncate(usize, bn.rd32(d, e)));
+            let sym_name_off = @as(u64, soff) + bn.rd32(d, e);
+            if sym_name_off >= @as(u64, d.len) {
+                return u.nil.[Obj]();
+            }
+            let name = cstr_at(d, @truncate(usize, sym_name_off));
             let info = d[e + 4];
             let other = d[e + 5];
             let mut shndx = @truncate(usize, bn.rd16(d, e + 6));
-            if (shndx == 0xffff) and (xindex_off != 0) {
+            if shndx == 0xffff {
+                if (xindex_off == 0) or (i >= ((d.len - xindex_off) / 4)) {
+                    return u.nil.[Obj]();
+                }
                 shndx = @truncate(usize, bn.rd32(d, xindex_off + (i * 4)));
             }
             let mut sec: i32 = -1;
@@ -910,8 +944,13 @@ pub fn read(d: []u8) *mut Obj {
         if bn.rd32(d, h + 4) != 17 {
             continue;
         }
-        let off = @truncate(usize, bn.rd64(d, h + 24));
-        let size = @truncate(usize, bn.rd64(d, h + 32));
+        let off64 = bn.rd64(d, h + 24);
+        let size64 = bn.rd64(d, h + 32);
+        if (off64 > @as(u64, d.len)) or (size64 > (@as(u64, d.len) - off64)) {
+            return u.nil.[Obj]();
+        }
+        let off = @truncate(usize, off64);
+        let size = @truncate(usize, size64);
         if (size < 4) or ((bn.rd32(d, off) & 1) == 0) {
             continue;  // (not GRP_COMDAT: nothing to choose)
         }
@@ -946,8 +985,13 @@ pub fn read(d: []u8) *mut Obj {
             continue;
         }
         let s = o.secs.get(@int_cast(usize, secmap[target]));
-        let off = @truncate(usize, bn.rd64(d, h + 24));
-        let n = @truncate(usize, bn.rd64(d, h + 32)) / 24;
+        let off64 = bn.rd64(d, h + 24);
+        let rela_size64 = bn.rd64(d, h + 32);
+        if (off64 > @as(u64, d.len)) or (rela_size64 > (@as(u64, d.len) - off64)) {
+            return u.nil.[Obj]();
+        }
+        let off = @truncate(usize, off64);
+        let n = @truncate(usize, rela_size64 / 24);
         for j in 0..n {
             let e = off + (j * 24);
             let info = bn.rd64(d, e + 8);

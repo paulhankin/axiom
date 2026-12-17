@@ -199,6 +199,20 @@ let SOCKET_FNS: [22][]u8 = ["accept", "bind", "closesocket", "connect", "freeadd
                             "getpeername", "getsockname", "getsockopt", "htonl", "htons", "inet_ntop", "inet_pton",
                             "ioctlsocket", "listen", "recv", "recvfrom", "select", "send", "sendto", "setsockopt"];
 
+let KERNEL32_FNS: [29][]u8 = ["AddVectoredExceptionHandler", "CloseHandle", "DebugBreak", "ExitProcess",
+                              "GetCurrentProcess", "GetCurrentThreadStackLimits", "GetDynamicTimeZoneInformation",
+                              "GetLastError", "GetModuleFileNameW", "GetModuleHandleW", "GetProcAddress",
+                              "GetStdHandle", "GetTimeZoneInformationForYear", "LoadLibraryA", "LocalFree",
+                              "QueryPerformanceCounter", "QueryPerformanceFrequency", "RaiseException", "ReadFile",
+                              "SetConsoleCtrlHandler", "SetEnvironmentVariableW", "SetLastError",
+                              "SetUnhandledExceptionFilter", "Sleep", "SwitchToThread",
+                              "SystemTimeToTzSpecificLocalTime", "VirtualAlloc", "VirtualFree", "WriteFile"];
+
+let NTDLL_FNS: [8][]u8 = ["NlsAnsiCodePage", "NlsMbCodePageTag", "RtlCaptureContext", "RtlCaptureStackBackTrace",
+                          "RtlLookupFunctionEntry", "RtlRestoreContext", "RtlUnwindEx", "RtlVirtualUnwind"];
+
+let WS2_FNS: [4][]u8 = ["WSAStartup", "WSAGetLastError", "WSASocketW", "WSAPoll"];
+
 // The DLLs that extern blocks named (the functions of macOS frameworks and
 // dylibs are the runtime's ax_unavailable: nl.use_unavailable).
 fn collect_dll_names() void {
@@ -222,6 +236,9 @@ fn import_of(name: []u8) *mut coff.Import {
     let mut n = name;
     if u.starts(n, "__imp_") {
         n = n[6..];
+        if (n.len == 0) or u.starts(n, "__imp_") {
+            return u.nil.[coff.Import]();
+        }
     }
     let k = imp_map.get(u.intern(n));
     if k == 0 {
@@ -237,40 +254,44 @@ fn dll_of(name: []u8) []u8 {
     if u.notnil(im) {
         return im.dll;
     }
-    if u.starts(name, "__imp_") {
-        return dll_of(name[6..]);
+    let mut sym = name;
+    if u.starts(sym, "__imp_") {
+        sym = sym[6..];
+        if (sym.len == 0) or u.starts(sym, "__imp_") {
+            return "";
+        }
     }
-    let k = import_map.get(u.intern(name));
+    let k = import_map.get(u.intern(sym));
     if k != 0 {
         return import_dlls.get(@as(usize, k - 1));
     }
+    for f in KERNEL32_FNS {
+        if u.str_eq(f, sym) {
+            return "kernel32.dll";
+        }
+    }
+    for f in NTDLL_FNS {
+        if u.str_eq(f, sym) {
+            return "ntdll.dll";
+        }
+    }
     for f in SOCKET_FNS {
-        if u.str_eq(f, name) {
+        if u.str_eq(f, sym) {
             return "ws2_32.dll";
         }
     }
-    if u.str_eq(name, "shutdown") {
-        return "ws2_32.dll";
-    }
-    if (name.len == 0) or (name[0] < 'A') or (name[0] > 'Z') {
-        if tg.g_system_c_library and (c_library_fns.get(u.intern(name)) != 0) {
-            return C_LIBRARY;
+    for f in WS2_FNS {
+        if u.str_eq(f, sym) {
+            return "ws2_32.dll";
         }
-        return "";
     }
-    if u.starts(name, "WSA") {
+    if u.str_eq(sym, "shutdown") {
         return "ws2_32.dll";
     }
-    if u.starts(name, "Rtl") or u.starts(name, "Nt") or u.starts(name, "Nls") {
-        return "ntdll.dll";
+    if tg.g_system_c_library and (c_library_fns.get(u.intern(sym)) != 0) {
+        return C_LIBRARY;
     }
-    if u.starts(name, "BCrypt") {
-        return "bcrypt.dll";
-    }
-    if u.starts(name, "ConvertStringSecurityDescriptor") {
-        return "advapi32.dll";  // (the runtime's files private to their owner: windows.ax)
-    }
-    return "kernel32.dll";
+    return "";
 }
 
 // -----------------------------------------------------------------------------
@@ -319,7 +340,16 @@ fn add_import(gi: u32) void {
     }
     if u.starts(g.name, "__imp_") {
         // (the slot of <name>'s import)
-        let xi = nl.gsym_index(g.name[6..]);
+        let target = g.name[6..];
+        if (target.len == 0) or u.starts(target, "__imp_") {
+            nl.err(u.f1("undefined symbol '%s'", g.name));
+            return;
+        }
+        let xi = nl.gsym_index(target);
+        if xi == gi {
+            nl.err(u.f1("undefined symbol '%s'", g.name));
+            return;
+        }
         add_import(xi);
         nl.gsyms.at_mut(@as(usize, gi)).stub = nl.gsyms.get(@as(usize, xi)).stub;
         return;
@@ -436,7 +466,11 @@ fn apply_relocs(b: []mut u8) void {
                 } else if nl.is_call_reloc(true, t) {
                     rel32(b, p, sa);
                 } else if is_rva32(t) {
-                    bn.w32(b, file_of(p), sa - BASE);
+                    if (sa < BASE) or ((sa - BASE) > 0xffff_ffff) {
+                        nl.err("RVA relocation out of range");
+                    } else {
+                        bn.w32(b, file_of(p), sa - BASE);
+                    }
                 } else if t == elf.R_X86_64_TPOFF32 {
                     // the offset in the thread's copy of the template
                     let v = @bit_cast(i64, sa -% tls_addr);
@@ -473,7 +507,11 @@ fn a64_reloc(b: []mut u8, oi: usize, si: u32, p: u64, t: u32, sa: u64) void {
     if t == elf.R_AARCH64_ABS64 {
         abs_at(b, p, sa);
     } else if is_rva32(t) {
-        bn.w32(b, fo, sa - BASE);
+        if (sa < BASE) or ((sa - BASE) > 0xffff_ffff) {
+            nl.err("RVA relocation out of range");
+        } else {
+            bn.w32(b, fo, sa - BASE);
+        }
     } else if nl.a64_reloc(b, fo, p, t, sa) {
         return;
     } else if nl.is_a64_tls(t) {
@@ -1464,7 +1502,7 @@ fn ico_valid(ico: []u8) bool {
         let e = 6 + (i * 16);
         let size = bn.rd32(ico, e + 8);
         let at = bn.rd32(ico, e + 12);
-        if (size == 0) or ((at + size) > @as(u64, ico.len)) {
+        if (size == 0) or (at > @as(u64, ico.len)) or (size > (@as(u64, ico.len) - at)) {
             return false;
         }
     }
@@ -1791,16 +1829,38 @@ fn cv_read(o: *mut elf.Obj, cv: *mut CvObj) void {
         }
         let d = sec.data.view();
         let mut at: usize = 0;
-        while (at + 13) <= d.len {
+        while (at <= d.len) and ((d.len - at) >= 13) {
             let tag = d[at];
             let nn = @truncate(usize, bn.rd32(d, at + 1));
-            let name = d[at + 5..at + 5 + nn];
-            at += 5 + nn;
+            at += 5;
+            if nn > (d.len - at) {
+                nl.err("malformed debug information");
+                break;
+            }
+            let name = d[at..at + nn];
+            at += nn;
+            if (d.len - at) < 4 {
+                nl.err("malformed debug information");
+                break;
+            }
             let nd = @truncate(usize, bn.rd32(d, at));
-            let data = d[at + 4..at + 4 + nd];
-            at += 4 + nd;
+            at += 4;
+            if nd > (d.len - at) {
+                nl.err("malformed debug information");
+                break;
+            }
+            let data = d[at..at + nd];
+            at += nd;
+            if (d.len - at) < 4 {
+                nl.err("malformed debug information");
+                break;
+            }
             let nfx = @truncate(usize, bn.rd32(d, at));
             at += 4;
+            if nfx > ((d.len - at) / 9) {
+                nl.err("malformed debug information");
+                break;
+            }
             let fx = u.newn.[CvFix](nfx + 1);
             for j in 0..nfx {
                 let b = at + (j * 9);
@@ -1841,13 +1901,26 @@ fn merge_records(bl: *CvBlob, cv: *mut CvObj, ids: bool, out: *mut u.List.[[]u8]
     let d = bl.data;
     let mut at: usize = 0;
     let mut j: usize = 0;
-    while (at + 4) <= d.len {
+    while (at <= d.len) and ((d.len - at) >= 4) {
         let n = @truncate(usize, bn.rd16(d, at)) + 2;
+        if (n < 4) or (n > (d.len - at)) {
+            nl.err("malformed debug record");
+            break;
+        }
         let r = u.newn.[u8](n);
         @mem_copy(r, d[at..at + n]);
         while (j < bl.fx.len) and (@as(usize, bl.fx[j].off) < (at + n)) {
             let x = bl.fx[j];
+            if @as(usize, x.off) < at {
+                j += 1;
+                continue;
+            }
             let o = @as(usize, x.off) - at;
+            if (o > n) or ((n - o) < 4) {
+                nl.err("malformed debug fixup");
+                j += 1;
+                continue;
+            }
             bn.w32(r, @as(u64, o), remap(cv, x.kind, bn.rd32(r, o)));
             j += 1;
         }
@@ -1884,11 +1957,16 @@ fn patch_syms(bl: *CvBlob, cv: *CvObj, off: u32) Patched {
     // the records, and which are kept
     let mut starts = u.List.[usize].empty();
     let mut at: usize = 0;
-    while (at + 4) <= d.len {
+    while (at <= d.len) and ((d.len - at) >= 4) {
+        let rec_len = @truncate(usize, bn.rd16(d, at)) + 2;
+        if (rec_len < 4) or (rec_len > (d.len - at)) {
+            nl.err("malformed debug symbol record");
+            break;
+        }
         starts.push(at);
-        at += @truncate(usize, bn.rd16(d, at)) + 2;
+        at += rec_len;
     }
-    starts.push(d.len);
+    starts.push(at);
     let keep = u.newn.[bool](starts.len + 1);
     let addr = u.newn.[u64](bl.fx.len + 1);
     for k in 0..starts.len {
@@ -1935,6 +2013,15 @@ fn patch_syms(bl: *CvBlob, cv: *CvObj, off: u32) Patched {
         while (j < bl.fx.len) and (@as(usize, bl.fx[j].off) < e) {
             let x = bl.fx[j];
             let o = @as(usize, x.off) - a;
+            let mut need: usize = 4;
+            if (x.kind == cvw.FK_CODE) or (x.kind == cvw.FK_DATA) {
+                need = 6;
+            }
+            if (o > r.len) or ((r.len - o) < need) {
+                nl.err("malformed debug symbol fixup");
+                j += 1;
+                continue;
+            }
             let v = bn.rd32(r, o);
             if (x.kind == cvw.FK_TYPE) or (x.kind == cvw.FK_ID) {
                 bn.w32(r, @as(u64, o), remap(cv, x.kind, v));
@@ -1942,6 +2029,11 @@ fn patch_syms(bl: *CvBlob, cv: *CvObj, off: u32) Patched {
                 bn.w32(r, @as(u64, o), v + @as(u64, off));
                 bn.w16(r, @as(u64, o + 4), 1);
             } else if x.kind == cvw.FK_DATA {
+                if addr[j] < BASE {
+                    nl.err("malformed debug datum address");
+                    j += 1;
+                    continue;
+                }
                 let so = sec_off(addr[j] - BASE);
                 bn.w32(r, @as(u64, o), so & 0xffff_ffff);
                 bn.w16(r, @as(u64, o + 4), so >> 32);
@@ -1950,6 +2042,11 @@ fn patch_syms(bl: *CvBlob, cv: *CvObj, off: u32) Patched {
                 let mut t: usize = 0;
                 while (t < starts.len) and (starts.get(t) < @truncate(usize, v)) {
                     t += 1;
+                }
+                if t >= starts.len {
+                    nl.err("malformed debug self fixup");
+                    j += 1;
+                    continue;
                 }
                 bn.w32(r, @as(u64, o), @as(u64, newat[t]));
                 self_fix.push(@truncate(u32, at2 + o));
@@ -2010,11 +2107,16 @@ fn object_lines(o: *mut elf.Obj, files: *mut u.List.[[]u8], file_map: *mut u.Sym
         }
         let d = sec.data.view();
         let mut at: usize = 0;
-        while (at + 5) <= d.len {
+        while (at <= d.len) and ((d.len - at) >= 5) {
             let tag = d[at];
             let n = @truncate(usize, bn.rd32(d, at + 1));
-            let name = d[at + 5..at + 5 + n];
-            at += 5 + n;
+            at += 5;
+            if n > (d.len - at) {
+                nl.err("malformed line information");
+                break;
+            }
+            let name = d[at..at + n];
+            at += n;
             if tag == 'F' {
                 let key = u.intern(name);
                 let mut idx = file_map.get(key);
@@ -2026,12 +2128,24 @@ fn object_lines(o: *mut elf.Obj, files: *mut u.List.[[]u8], file_map: *mut u.Sym
                 local.push(idx - 1);
                 continue;
             }
+            if (d.len - at) < 4 {
+                nl.err("malformed line information");
+                break;
+            }
             let nrows = @truncate(usize, bn.rd32(d, at));
             at += 4;
+            if nrows > ((d.len - at) / 12) {
+                nl.err("malformed line information");
+                break;
+            }
             let ls = u.new.[u.List.[pdb.Line]]();
             for r in 0..nrows {
                 let b = at + (r * 12);
                 let f = @truncate(usize, bn.rd32(d, b + 4));
+                if f >= local.len {
+                    nl.err("malformed line file index");
+                    break;
+                }
                 ls.push(pdb.Line.{ off: @truncate(u32, bn.rd32(d, b)), line: @truncate(u32, bn.rd32(d, b + 8)),
                                    file: local.get(f) });
             }

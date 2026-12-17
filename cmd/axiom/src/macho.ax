@@ -1273,27 +1273,34 @@ pub fn read(d: []u8) *mut elf.Obj {
     let mut nsyms: usize = 0;
     let mut stroff: usize = 0;
     for _c in 0..ncmds {
-        if at + 8 > d.len {
+        if (d.len < 8) or (at > (d.len - 8)) {
             return bad("a truncated load command");
         }
         let cmd = bn.rd32(d, at);
         let size = @truncate(usize, bn.rd32(d, at + 4));
-        if (size < 8) or (at + size > d.len) {
+        if (size < 8) or (size > (d.len - at)) {
             return bad("a malformed load command");
         }
         if cmd == 0x19 {
+            if size < 72 {
+                return bad("a malformed segment");
+            }
             let ns = @truncate(usize, bn.rd32(d, at + 64));
+            if ns > ((size - 72) / 80) {
+                return bad("a malformed segment");
+            }
             for i in 0..ns {
                 let e = at + 72 + (i * 80);
-                if e + 80 > at + size {
-                    return bad("a malformed segment");
-                }
                 secs.push(ISec.{ seg: u.dup(name_at(d, e + 16)), sect: u.dup(name_at(d, e)), addr: bn.rd64(d, e + 32),
                                  size: bn.rd64(d, e + 40), reloff: bn.rd32(d, e + 56), nreloc: bn.rd32(d, e + 60),
                                  flags: bn.rd32(d, e + 64), elf: -1, secsym: 0 });
                 let x = secs.at_mut(secs.len - 1);
                 let fo = @truncate(usize, bn.rd32(d, e + 48));
-                let al = @as(u64, 1) << bn.rd32(d, e + 52);
+                let al_shift = bn.rd32(d, e + 52);
+                if al_shift >= 32 {
+                    return bad("a malformed section alignment");
+                }
+                let al = @as(u64, 1) << al_shift;
                 let mut nm: []u8 = "";
                 let kind = classify(x, &mut nm);
                 if kind < 0 {
@@ -1307,7 +1314,7 @@ pub fn read(d: []u8) *mut elf.Obj {
                 if is_zerofill(x.flags) {
                     s.size = x.size;
                 } else {
-                    if fo + @truncate(usize, x.size) > d.len {
+                    if (fo > d.len) or (x.size > @as(u64, d.len - fo)) {
                         return bad("a section beyond the file's end");
                     }
                     s.data.put(d[fo..fo + @truncate(usize, x.size)]);
@@ -1317,13 +1324,16 @@ pub fn read(d: []u8) *mut elf.Obj {
                                                     hidden: false, protected: false });
             }
         } else if cmd == 2 {
+            if size < 24 {
+                return bad("a malformed symbol table command");
+            }
             symoff = @truncate(usize, bn.rd32(d, at + 8));
             nsyms = @truncate(usize, bn.rd32(d, at + 12));
             stroff = @truncate(usize, bn.rd32(d, at + 16));
         }
         at += size;
     }
-    if symoff + (nsyms * 16) > d.len {
+    if (symoff > d.len) or (nsyms > ((d.len - symoff) / 16)) or (stroff > d.len) {
         return bad("a symbol table beyond the file's end");
     }
     // the symbols
@@ -1338,7 +1348,11 @@ pub fn read(d: []u8) *mut elf.Obj {
         let nsect = @as(usize, d[e + 5]);
         let desc = bn.rd16(d, e + 6);
         let value = bn.rd64(d, e + 8);
-        let raw = elf.cstr_at(d, stroff + @truncate(usize, bn.rd32(d, e)));
+        let noff = @as(u64, stroff) + bn.rd32(d, e);
+        let mut raw: []u8 = "";
+        if noff < @as(u64, d.len) {
+            raw = elf.cstr_at(d, @truncate(usize, noff));
+        }
         let t = ntype & N_TYPE;
         let ext = (ntype & N_EXT) != 0;
         let mut s = elf.Sym.{ name: "", sec: -1, value: 0, size: 0, bind: elf.B_LOCAL, ty: elf.T_NOTYPE,
@@ -1405,7 +1419,7 @@ pub fn read(d: []u8) *mut elf.Obj {
         }
         let ro = @truncate(usize, x.reloff);
         let n = @truncate(usize, x.nreloc);
-        if ro + (n * 8) > d.len {
+        if (ro > d.len) or (n > ((d.len - ro) / 8)) {
             return bad("relocations beyond the file's end");
         }
         let s = o.secs.get(@int_cast(usize, x.elf));
@@ -1424,7 +1438,8 @@ pub fn read(d: []u8) *mut elf.Obj {
             let ext = ((info >> 27) & 1) != 0;
             let ty = @truncate(u32, info >> 28);
             let off = @as(usize, @truncate(u32, addr));
-            if (off + (@as(usize, 1) << @truncate(u32, len))) > s.data.len() and not is_zerofill(x.flags) {
+            if is_zerofill(x.flags) or (len > 3) or (off > s.data.len()) or
+               ((@as(usize, 1) << @truncate(u32, len)) > (s.data.len() - off)) {
                 return bad("a relocation beyond its section");
             }
             if not x64 and (ty == ARM64_RELOC_ADDEND) {
@@ -1714,31 +1729,41 @@ pub fn defined_names(d: []u8, out: *mut u.List.[[]u8]) void {
     let ncmds = bn.rd32(d, 16);
     let mut at: usize = 32;
     for _c in 0..ncmds {
-        if at + 24 > d.len {
+        if (d.len < 8) or (at > (d.len - 8)) {
             return;
         }
         let cmd = bn.rd32(d, at);
+        let size = @truncate(usize, bn.rd32(d, at + 4));
+        if (size < 8) or (size > (d.len - at)) {
+            return;
+        }
         if cmd == 2 {
+            if size < 24 {
+                return;
+            }
             let symoff = @truncate(usize, bn.rd32(d, at + 8));
             let nsyms = @truncate(usize, bn.rd32(d, at + 12));
             let stroff = @truncate(usize, bn.rd32(d, at + 16));
+            if (symoff > d.len) or (nsyms > ((d.len - symoff) / 16)) or (stroff > d.len) {
+                return;
+            }
             for i in 0..nsyms {
                 let e = symoff + (i * 16);
-                if e + 16 > d.len {
-                    return;
-                }
                 let ntype = d[e + 4];
                 let t = ntype & N_TYPE;
                 if ((ntype & N_STAB) != 0) or ((ntype & N_EXT) == 0) {
                     continue;
                 }
                 if (t == N_SECT) or (t == N_ABS) or ((t == N_UNDF) and (bn.rd64(d, e + 8) != 0)) {
-                    out.push(elf.cstr_at(d, stroff + @truncate(usize, bn.rd32(d, e))));
+                    let noff = @as(u64, stroff) + bn.rd32(d, e);
+                    if noff < @as(u64, d.len) {
+                        out.push(elf.cstr_at(d, @truncate(usize, noff)));
+                    }
                 }
             }
             return;
         }
-        at += @truncate(usize, bn.rd32(d, at + 4));
+        at += size;
     }
 }
 
@@ -1767,16 +1792,13 @@ pub fn slice_for(d: []u8, x64: bool) []u8 {
         return d;
     }
     let want = u64_pick(x64, CPU_TYPE_X86_64, CPU_TYPE_ARM64);
-    let n = @truncate(usize, be32(d, 4));
+    let n = @min(@truncate(usize, be32(d, 4)), (d.len - 8) / 20);
     for i in 0..n {
         let e = 8 + (i * 20);
-        if e + 20 > d.len {
-            break;
-        }
         if be32(d, e) == want {
             let off = @truncate(usize, be32(d, e + 8));
             let size = @truncate(usize, be32(d, e + 12));
-            if off + size <= d.len {
+            if (off <= d.len) and (size <= (d.len - off)) {
                 return d[off..off + size];
             }
         }
@@ -1794,14 +1816,21 @@ pub fn is_dylib(d: []u8) bool {
 
 // The names an export trie holds (each node: its terminal information,
 // then its edges: a string and a child's offset), into *out.
-fn trie_names(t: []u8, at: usize, prefix: []u8, out: *mut u.List.[[]u8], depth: u32) void {
-    if (at >= t.len) or (depth > 128) {
+fn trie_names(t: []u8, at: usize, prefix: []u8, out: *mut u.List.[[]u8], depth: u32, steps: *mut usize) void {
+    if (at >= t.len) or (depth > 128) or (steps.* >= 100000) or (out.len >= 100000) {
         return;
     }
+    steps.* += 1;
     let mut r = bn.reader(t[at..]);
     let term = r.uleb();
+    if r.bad {
+        return;
+    }
     if term > 0 {
         out.push(prefix);
+    }
+    if term > @as(u64, t.len - (at + r.pos)) {
+        return;
     }
     let mut p = at + r.pos + @truncate(usize, term);
     if p >= t.len {
@@ -1810,12 +1839,23 @@ fn trie_names(t: []u8, at: usize, prefix: []u8, out: *mut u.List.[[]u8], depth: 
     let nkids = @as(usize, t[p]);
     p += 1;
     for _k in 0..nkids {
+        if (p >= t.len) or (steps.* >= 100000) or (out.len >= 100000) {
+            return;
+        }
         let edge = elf.cstr_at(t, p);
+        if (edge.len + 1) > (t.len - p) {
+            return;
+        }
         p += edge.len + 1;
         let mut rr = bn.reader(t[p..]);
         let child = rr.uleb();
+        if rr.bad {
+            return;
+        }
         p += rr.pos;
-        trie_names(t, @truncate(usize, child), u.cat2(prefix, edge), out, depth + 1);
+        if child < @as(u64, t.len) {
+            trie_names(t, @truncate(usize, child), u.cat2(prefix, edge), out, depth + 1, steps);
+        }
     }
 }
 
@@ -1842,36 +1882,47 @@ pub fn read_dylib(d0: []u8, x64: bool) *mut Dylib {
     let mut nsyms: usize = 0;
     let mut stroff: usize = 0;
     for _c in 0..ncmds {
-        if at + 8 > d.len {
+        if (d.len < 8) or (at > (d.len - 8)) {
             break;
         }
         let cmd = bn.rd32(d, at);
         let size = @truncate(usize, bn.rd32(d, at + 4));
-        if (size < 8) or (at + size > d.len) {
+        if (size < 8) or (size > (d.len - at)) {
             break;
         }
         if cmd == 0xd {
             // LC_ID_DYLIB
-            lib.install = u.dup(elf.cstr_at(d[0..at + size], at + @truncate(usize, bn.rd32(d, at + 8))));
-            lib.current = bn.rd32(d, at + 16);
-            lib.compat = bn.rd32(d, at + 20);
+            if size >= 24 {
+                let soff = bn.rd32(d, at + 8);
+                if soff < @as(u64, size) {
+                    lib.install = u.dup(elf.cstr_at(d[0..at + size], at + @truncate(usize, soff)));
+                }
+                lib.current = bn.rd32(d, at + 16);
+                lib.compat = bn.rd32(d, at + 20);
+            }
         } else if (cmd == 0x22) or (cmd == 0x8000_0022) {
-            let off = @truncate(usize, bn.rd32(d, at + 40));
-            let n = @truncate(usize, bn.rd32(d, at + 44));
-            if (n > 0) and (off + n <= d.len) {
-                trie = d[off..off + n];
+            if size >= 48 {
+                let off = @truncate(usize, bn.rd32(d, at + 40));
+                let n = @truncate(usize, bn.rd32(d, at + 44));
+                if (n > 0) and (off <= d.len) and (n <= (d.len - off)) {
+                    trie = d[off..off + n];
+                }
             }
         } else if cmd == 0x8000_0033 {
             // LC_DYLD_EXPORTS_TRIE
-            let off = @truncate(usize, bn.rd32(d, at + 8));
-            let n = @truncate(usize, bn.rd32(d, at + 12));
-            if (n > 0) and (off + n <= d.len) {
-                trie = d[off..off + n];
+            if size >= 16 {
+                let off = @truncate(usize, bn.rd32(d, at + 8));
+                let n = @truncate(usize, bn.rd32(d, at + 12));
+                if (n > 0) and (off <= d.len) and (n <= (d.len - off)) {
+                    trie = d[off..off + n];
+                }
             }
         } else if cmd == 2 {
-            symoff = @truncate(usize, bn.rd32(d, at + 8));
-            nsyms = @truncate(usize, bn.rd32(d, at + 12));
-            stroff = @truncate(usize, bn.rd32(d, at + 16));
+            if size >= 24 {
+                symoff = @truncate(usize, bn.rd32(d, at + 8));
+                nsyms = @truncate(usize, bn.rd32(d, at + 12));
+                stroff = @truncate(usize, bn.rd32(d, at + 16));
+            }
         }
         at += size;
     }
@@ -1881,16 +1932,18 @@ pub fn read_dylib(d0: []u8, x64: bool) *mut Dylib {
     }
     let mut raw = u.List.[[]u8].empty();
     if trie.len > 0 {
-        trie_names(trie, 0, "", &mut raw, 0);
-    } else {
-        for i in 0..nsyms {
+        let mut steps: usize = 0;
+        trie_names(trie, 0, "", &mut raw, 0, &mut steps);
+    } else if (symoff <= d.len) and (stroff <= d.len) {
+        let lim = @min(nsyms, (d.len - symoff) / 16);
+        for i in 0..lim {
             let e = symoff + (i * 16);
-            if e + 16 > d.len {
-                break;
-            }
             let ntype = d[e + 4];
             if ((ntype & N_STAB) == 0) and ((ntype & N_EXT) != 0) and ((ntype & N_TYPE) != N_UNDF) {
-                raw.push(elf.cstr_at(d, stroff + @truncate(usize, bn.rd32(d, e))));
+                let noff = @as(u64, stroff) + bn.rd32(d, e);
+                if noff < @as(u64, d.len) {
+                    raw.push(elf.cstr_at(d, @truncate(usize, noff)));
+                }
             }
         }
     }

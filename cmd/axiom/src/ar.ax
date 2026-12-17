@@ -42,15 +42,24 @@ fn trim(s: []u8) []u8 {
     return s[0..e];
 }
 
-fn dec(s: []u8) u64 {
-    let mut v: u64 = 0;
+fn dec_checked(s: []u8, out: *mut usize) bool {
+    if s.len == 0 {
+        return false;
+    }
+    let max = ~@as(usize, 0);
+    let mut v: usize = 0;
     for c in s {
         if not u.is_digit(c) {
-            break;
+            return false;
         }
-        v = (v * 10) + @as(u64, c - '0');
+        let d = @as(usize, c - '0');
+        if v > ((max - d) / 10) {
+            return false;
+        }
+        v = (v * 10) + d;
     }
-    return v;
+    out.* = v;
+    return true;
 }
 
 fn dirname(p: []u8) []u8 {
@@ -61,7 +70,39 @@ fn dirname(p: []u8) []u8 {
     if k == 0 {
         return ".";
     }
+    if k == 1 {
+        return "/";
+    }
     return p[0..k - 1];
+}
+
+fn thin_path_ok(name: []u8) bool {
+    if (name.len == 0) or (name[0] == '/') {
+        return false;
+    }
+    if (name.len >= 2) and (name[1] == ':') {
+        let l = name[0] | 0x20;
+        if (l >= 'a') and (l <= 'z') {
+            return false;
+        }
+    }
+    for c in name {
+        if (c == 0) or (c == '\\') {
+            return false;
+        }
+    }
+    let mut i: usize = 0;
+    while i < name.len {
+        let mut j = i;
+        while (j < name.len) and (name[j] != '/') {
+            j += 1;
+        }
+        if u.str_eq(name[i..j], "..") {
+            return false;
+        }
+        i = j + 1;
+    }
+    return true;
 }
 
 /// The object members of archive d (the file `path`: a thin archive's
@@ -76,20 +117,23 @@ pub fn read(d: []u8, path: []u8, ok: *mut bool) u.List.[Member] {
     let thin = u.str_eq(d[0..8], "!<thin>\n");
     let mut names: []u8 = "";
     let mut at: usize = 8;
-    while (at + 60) <= d.len {
+    while (at <= d.len) and ((d.len - at) >= 60) {
         let h = d[at..at + 60];
         if (h[58] != '`') or (h[59] != '\n') {
             return out;
         }
         let raw = trim(h[0..16]);
-        let size = @truncate(usize, dec(trim(h[48..58])));
+        let mut size: usize = 0;
+        if not dec_checked(trim(h[48..58]), &mut size) {
+            return out;
+        }
         let mut body = at + 60;
         let mut name = raw;
         let mut stored = size;  // (bytes of the member in this file)
         if u.starts(raw, "#1/") {
             // BSD: the name follows the header, inside the member's size
-            let n = @truncate(usize, dec(raw[3..]));
-            if (body + n) > d.len {
+            let mut n: usize = 0;
+            if not dec_checked(raw[3..], &mut n) or (n > size) or (n > (d.len - body)) {
                 return out;
             }
             name = d[body..body + n];
@@ -104,47 +148,66 @@ pub fn read(d: []u8, path: []u8, ok: *mut bool) u.List.[Member] {
         let special = u.str_eq(raw, "/") or u.str_eq(raw, "/SYM64/") or u.str_eq(raw, "//") or
                       u.starts(name, "__.SYMDEF");
         if u.str_eq(raw, "//") {
-            if (body + size) > d.len {
+            if size > (d.len - body) {
                 return out;
             }
             names = d[body..body + size];
         }
         if (raw.len > 1) and (raw[0] == '/') and u.is_digit(raw[1]) {
             // a long name: "/<offset>" into "//", ending in "/\n"
-            let off = @truncate(usize, dec(raw[1..]));
+            let mut off: usize = 0;
+            if not dec_checked(raw[1..], &mut off) or (off > names.len) {
+                return out;
+            }
             let mut e = off;
             while (e < names.len) and (names[e] != '\n') and
                   not ((names[e] == '/') and ((e + 1 == names.len) or (names[e + 1] == '\n'))) {
                 e += 1;
             }
-            if off <= names.len {
-                name = names[off..e];
-            }
+            name = names[off..e];
         } else if not special and (name.len > 1) and (name[name.len - 1] == '/') {
             name = name[0..name.len - 1];
         }
         if thin and not special {
             // the member is the file it names (relative to the archive)
-            let mut p = name;
-            if (p.len == 0) or (p[0] != '/') {
-                p = u.f2("%s/%s", dirname(path), name);
+            if not thin_path_ok(name) {
+                return out;
             }
-            let md = u.read_file(p);
+            let dir = dirname(path);
+            let p = u.pick(u.str_eq(dir, "/"), u.cat2("/", name), u.f2("%s/%s", dir, name));
+            let rdir = u.real_path(dir);
+            let rp = u.real_path(p);
+            if u.isnos(rdir) or u.isnos(rp) or (rdir.len == 0) {
+                return out;
+            }
+            let mut inside = false;
+            if rdir[rdir.len - 1] == '/' {
+                inside = (rp.len > rdir.len) and u.starts(rp, rdir);
+            } else {
+                inside = (rp.len > (rdir.len + 1)) and u.starts(rp, rdir) and (rp[rdir.len] == '/');
+            }
+            if not inside {
+                return out;
+            }
+            let md = u.read_file(rp);
             if u.isnos(md) {
                 return out;
             }
             out.push(Member.{ name: p, data: md });
             at = body;  // (no data here)
         } else {
-            if (body + stored) > d.len {
+            if stored > (d.len - body) {
                 return out;
             }
             if not special {
                 out.push(Member.{ name: name, data: d[body..body + stored] });
             }
+            if (body + stored) < at {
+                return out;
+            }
             at = body + stored;
         }
-        if (at & 1) != 0 {
+        if ((at & 1) != 0) and (at < d.len) {
             at += 1;  // (members start at even offsets)
         }
     }
@@ -336,6 +399,20 @@ struct SymRef {
     member: usize,
 }
 
+fn cmp_symref(a: SymRef, b: SymRef) i32 {
+    let c = u.str_cmp(a.name, b.name);
+    if c != 0 {
+        return c;
+    }
+    if a.member < b.member {
+        return -1;
+    }
+    if a.member > b.member {
+        return 1;
+    }
+    return 0;
+}
+
 fn sorted_syms(n: usize, syms: [][][]u8) u.List.[SymRef] {
     let mut out = u.List.[SymRef].empty();
     for i in 0..n {
@@ -343,17 +420,7 @@ fn sorted_syms(n: usize, syms: [][][]u8) u.List.[SymRef] {
             out.push(SymRef.{ name: s, member: i });
         }
     }
-    // (insertion sort by name, bytewise: stable for equal names)
-    let a = out.items_mut();
-    for i in 1..a.len {
-        let x = a[i];
-        let mut j = i;
-        while (j > 0) and (u.str_cmp(a[j - 1].name, x.name) > 0) {
-            a[j] = a[j - 1];
-            j -= 1;
-        }
-        a[j] = x;
-    }
+    u.sort.[SymRef](out.items_mut(), cmp_symref);
     return out;
 }
 

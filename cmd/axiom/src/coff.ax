@@ -1054,8 +1054,12 @@ pub struct Import {
 pub fn read_import(d: []u8) Import {
     g_error = "";
     let mut im = Import.{ sym: "", dll: "", name: "", ordinal: -1, data: false };
+    if d.len < 20 {
+        g_error = "a truncated import record";
+        return im;
+    }
     let size = @truncate(usize, bn.rd32(d, 12));
-    if (20 + size) > d.len {
+    if size > (d.len - 20) {
         g_error = "a truncated import record";
         return im;
     }
@@ -1064,7 +1068,15 @@ pub fn read_import(d: []u8) Import {
     let ty = tb & 3;
     let nt = (tb >> 2) & 7;
     let sym = elf.cstr_at(d, 20);
+    if sym.len >= (d.len - 20) {
+        g_error = "a truncated import record";
+        return im;
+    }
     let dll = elf.cstr_at(d, 21 + sym.len);
+    if dll.len >= (d.len - (21 + sym.len)) {
+        g_error = "a truncated import record";
+        return im;
+    }
     if (ty == 2) or (nt > 4) {
         g_error = "an import record of a kind the linker does not support (IMPORT_OBJECT_CONST)";
         return im;
@@ -1241,17 +1253,23 @@ pub fn read(d: []u8) *mut elf.Obj {
     }
     let a64 = mach == MACHINE_ARM64;
     let o = elf.new_obj(pick32(a64, elf.EM_AARCH64, elf.EM_X86_64));
-    let stroff = symoff + (nsyms * symsize);
-    if (shoff + (nsec * 40) > d.len) or (stroff > d.len) {
+    if (shoff > d.len) or (nsec > ((d.len - shoff) / 40)) or (symoff > d.len) or
+       (nsyms > ((d.len - symoff) / symsize)) {
         return bad("a truncated object");
     }
+    let stroff = symoff + (nsyms * symsize);
     // the sections
     let mut secs = u.List.[ISec].empty();
     for i in 0..nsec {
         let h = shoff + (i * 40);
         let mut nm = elf.cstr_at(d[0..h + 8], h);
         if (nm.len > 1) and (nm[0] == '/') and u.is_digit(nm[1]) {
-            nm = elf.cstr_at(d, stroff + @truncate(usize, @bit_cast(u64, u.atol(nm[1..]))));
+            let noff = @as(u64, stroff) + @bit_cast(u64, u.atol(nm[1..]));
+            if noff < @as(u64, d.len) {
+                nm = elf.cstr_at(d, @truncate(usize, noff));
+            } else {
+                nm = "";
+            }
         }
         let mut x = ISec.{ name: u.dup(nm), flags: bn.rd32(d, h + 36), va: bn.rd32(d, h + 12),
                            rawsize: bn.rd32(d, h + 16), rawoff: bn.rd32(d, h + 20), reloff: bn.rd32(d, h + 24),
@@ -1276,10 +1294,11 @@ pub fn read(d: []u8) *mut elf.Obj {
                 }
             } else if x.rawsize > 0 {
                 let off = @truncate(usize, x.rawoff);
-                if off + @truncate(usize, x.rawsize) > d.len {
+                let rsz = @truncate(usize, x.rawsize);
+                if (off > d.len) or (rsz > (d.len - off)) {
                     return bad("a section beyond the file's end");
                 }
-                s.data.put(d[off..off + @truncate(usize, x.rawsize)]);
+                s.data.put(d[off..off + rsz]);
             }
             x.elf = si;
             x.secsym = elf.add_sym(o, elf.Sym.{ name: "", sec: si, value: 0, size: 0, bind: elf.B_LOCAL, ty: 3,
@@ -1299,7 +1318,12 @@ pub fn read(d: []u8) *mut elf.Obj {
         }
         let mut name = elf.cstr_at(d[0..e + 8], e);
         if bn.rd32(d, e) == 0 {
-            name = elf.cstr_at(d, stroff + @truncate(usize, bn.rd32(d, e + 4)));
+            let noff = @as(u64, stroff) + bn.rd32(d, e + 4);
+            if noff < @as(u64, d.len) {
+                name = elf.cstr_at(d, @truncate(usize, noff));
+            } else {
+                name = "";
+            }
         }
         let value = bn.rd32(d, e + 8);
         let mut secn: i64 = 0;
@@ -1316,6 +1340,9 @@ pub fn read(d: []u8) *mut elf.Obj {
             ty = bn.rd16(d, e + 14);
             class = d[e + 16];
             naux = @as(usize, d[e + 17]);
+        }
+        if naux > (nsyms - 1 - i) {
+            return bad("a truncated symbol table");
         }
         let aux = e + symsize;
         for k in 1..naux + 1 {
@@ -1493,15 +1520,26 @@ pub fn read(d: []u8) *mut elf.Obj {
         let mut ro = @truncate(usize, x.reloff);
         let mut n = @truncate(usize, x.nreloc);
         if ((x.flags & SCN_LNK_NRELOC_OVFL) != 0) and (n == 0xffff) {
-            n = @truncate(usize, bn.rd32(d, ro)) - 1;
+            if (ro > d.len) or ((d.len - ro) < 10) {
+                return bad("relocations beyond the file's end");
+            }
+            let raw_n = bn.rd32(d, ro);
+            if raw_n == 0 {
+                return bad("a malformed relocation count");
+            }
+            n = @truncate(usize, raw_n - 1);
             ro += 10;
         }
-        if ro + (n * 10) > d.len {
+        if (ro > d.len) or (n > ((d.len - ro) / 10)) {
             return bad("relocations beyond the file's end");
         }
         for j in 0..n {
             let e = ro + (j * 10);
-            let off = @truncate(usize, bn.rd32(d, e) - x.va);
+            let r_va = bn.rd32(d, e);
+            if r_va < x.va {
+                return bad("a relocation before its section");
+            }
+            let off = @truncate(usize, r_va - x.va);
             let si = @truncate(usize, bn.rd32(d, e + 4));
             let t = @truncate(u32, bn.rd16(d, e + 8));
             if (a64 and (t == ARM64_ABSOLUTE)) or (not a64 and (t == AMD64_ABSOLUTE)) {
@@ -1510,7 +1548,7 @@ pub fn read(d: []u8) *mut elf.Obj {
             if (si >= nsyms) or (ymap[si] < 0) {
                 return bad("a relocation to a symbol that is not there");
             }
-            if off + 4 > s.data.len() {
+            if (off > s.data.len()) or ((s.data.len() - off) < 4) {
                 return bad("a relocation beyond its section");
             }
             let sym = @bit_cast(u32, ymap[si]);
@@ -1521,7 +1559,7 @@ pub fn read(d: []u8) *mut elf.Obj {
             if not a64 {
                 let c32 = @as(i64, @bit_cast(i32, @truncate(u32, bn.rd32(dv, off))));
                 if t == AMD64_ADDR64 {
-                    if off + 8 > dv.len {
+                    if (dv.len - off) < 8 {
                         return bad("a relocation beyond its section");
                     }
                     r.ty = elf.R_X86_64_64;
@@ -1547,7 +1585,7 @@ pub fn read(d: []u8) *mut elf.Obj {
             }
             let insn = bn.rd32(dv, off);
             if t == ARM64_ADDR64 {
-                if off + 8 > dv.len {
+                if (dv.len - off) < 8 {
                     return bad("a relocation beyond its section");
                 }
                 r.ty = elf.R_AARCH64_ABS64;
@@ -1748,19 +1786,30 @@ pub fn is_image(d: []u8) bool {
 
 // The file offset of an RVA of image d (through its section table), or 0.
 fn rva_off(d: []u8, rva: u64) usize {
+    if d.len < 0x40 {
+        return 0;
+    }
     let pe = @truncate(usize, bn.rd32(d, 0x3c));
+    if (pe > d.len) or ((d.len - pe) < 24) {
+        return 0;
+    }
     let nsec = @truncate(usize, bn.rd16(d, pe + 6));
     let opt = @truncate(usize, bn.rd16(d, pe + 20));
+    if opt > (d.len - pe - 24) {
+        return 0;
+    }
     let sh = pe + 24 + opt;
-    for i in 0..nsec {
+    let lim = @min(nsec, (d.len - sh) / 40);
+    for i in 0..lim {
         let h = sh + (i * 40);
-        if h + 40 > d.len {
-            return 0;
-        }
         let va = bn.rd32(d, h + 12);
         let size = @max(bn.rd32(d, h + 8), bn.rd32(d, h + 16));
-        if (rva >= va) and (rva < va + size) {
-            return @truncate(usize, bn.rd32(d, h + 20) + (rva - va));
+        if (rva >= va) and ((rva - va) < size) {
+            let foff = bn.rd32(d, h + 20) + (rva - va);
+            if foff < @as(u64, d.len) {
+                return @truncate(usize, foff);
+            }
+            return 0;
         }
     }
     return 0;
@@ -1792,16 +1841,21 @@ pub fn pe_exports(d: []u8, file: []u8, machine: u64) u.List.[Import] {
         return out;
     }
     let eo = rva_off(d, ert);
-    if (eo == 0) or (eo + 40 > d.len) {
+    if (eo == 0) or (eo > d.len) or ((d.len - eo) < 40) {
         g_error = "a malformed export directory";
         return out;
     }
-    let nnames = @truncate(usize, bn.rd32(d, eo + 24));
+    let raw_nnames = @truncate(usize, bn.rd32(d, eo + 24));
+    if raw_nnames == 0 {
+        return out;
+    }
     let names = rva_off(d, bn.rd32(d, eo + 32));
+    if (names == 0) or (names > d.len) {
+        g_error = "a malformed export directory";
+        return out;
+    }
+    let nnames = @min(raw_nnames, (d.len - names) / 4);
     for i in 0..nnames {
-        if names + (i * 4) + 4 > d.len {
-            break;
-        }
         let no = rva_off(d, bn.rd32(d, names + (i * 4)));
         if no == 0 {
             continue;

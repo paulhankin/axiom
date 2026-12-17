@@ -396,50 +396,81 @@ fn is_glob(p: []u8) bool {
 
 // Does name match glob pattern p (* and ?, [set] and [a-z]; [!set])?
 fn glob_match(p: []u8, name: []u8) bool {
-    if p.len == 0 {
-        return name.len == 0;
-    }
-    if p[0] == '*' {
-        for k in 0..name.len + 1 {
-            if glob_match(p[1..], name[k..]) {
-                return true;
-            }
+    let mut pi: usize = 0;
+    let mut ni: usize = 0;
+    let mut has_star = false;
+    let mut star_p: usize = 0;
+    let mut star_n: usize = 0;
+    let mut no_close_from: usize = p.len;
+    while ni < name.len {
+        if (pi < p.len) and (p[pi] == '*') {
+            has_star = true;
+            star_p = pi;
+            star_n = ni;
+            pi += 1;
+            continue;
         }
-        return false;
-    }
-    if name.len == 0 {
-        return false;
-    }
-    if p[0] == '[' {
-        let mut j: usize = 1;
-        let neg = (j < p.len) and (p[j] == '!');
-        if neg {
-            j += 1;
+        if (pi < p.len) and (p[pi] != '[') and ((p[pi] == '?') or (p[pi] == name[ni])) {
+            pi += 1;
+            ni += 1;
+            continue;
         }
-        let mut hit = false;
-        let first = j;
-        while (j < p.len) and ((p[j] != ']') or (j == first)) {
-            if ((j + 2) < p.len) and (p[j + 1] == '-') and (p[j + 2] != ']') {
-                if (name[0] >= p[j]) and (name[0] <= p[j + 2]) {
-                    hit = true;
+        if (pi < p.len) and (p[pi] == '[') {
+            if pi >= no_close_from {
+                if name[ni] == '[' {
+                    pi += 1;
+                    ni += 1;
+                    continue;
                 }
-                j += 3;
             } else {
-                if name[0] == p[j] {
-                    hit = true;
+                let mut j: usize = pi + 1;
+                let neg = (j < p.len) and (p[j] == '!');
+                if neg {
+                    j += 1;
                 }
-                j += 1;
+                let mut hit = false;
+                let first = j;
+                while (j < p.len) and ((p[j] != ']') or (j == first)) {
+                    if ((j + 2) < p.len) and (p[j + 1] == '-') and (p[j + 2] != ']') {
+                        if (name[ni] >= p[j]) and (name[ni] <= p[j + 2]) {
+                            hit = true;
+                        }
+                        j += 3;
+                    } else {
+                        if name[ni] == p[j] {
+                            hit = true;
+                        }
+                        j += 1;
+                    }
+                }
+                if j >= p.len {
+                    if pi < no_close_from {
+                        no_close_from = pi;
+                    }
+                    if name[ni] == '[' {
+                        pi += 1;
+                        ni += 1;
+                        continue;
+                    }
+                } else if hit != neg {
+                    pi = j + 1;
+                    ni += 1;
+                    continue;
+                }
             }
         }
-        if j >= p.len {
-            return (p[0] == name[0]) and glob_match(p[1..], name[1..]);  // (no ']': a '[' of its own)
+        if has_star {
+            star_n += 1;
+            pi = star_p + 1;
+            ni = star_n;
+        } else {
+            return false;
         }
-        return (hit != neg) and glob_match(p[j + 1..], name[1..]);
     }
-    if (p[0] == '?') or (p[0] == name[0]) {
-        return glob_match(p[1..], name[1..]);
+    while (pi < p.len) and (p[pi] == '*') {
+        pi += 1;
     }
-    return false;
+    return pi == p.len;
 }
 
 // What the version script says of a definition `name`.
@@ -687,33 +718,62 @@ fn read_lib(l: *mut Lib, path: []u8) bool {
     if (bn.rd16(d, 16) != 3) or (bn.rd16(d, 18) != @as(u64, M)) {
         return false;
     }
-    let shoff = @truncate(usize, bn.rd64(d, 40));
+    let shoff64 = bn.rd64(d, 40);
     let shnum = @truncate(usize, bn.rd16(d, 60));
+    if (shnum > (d.len / 64)) or (shoff64 > @as(u64, d.len - (shnum * 64))) {
+        return false;
+    }
+    let shoff = @truncate(usize, shoff64);
     // .gnu.version (per symbol) and .gnu.version_d (index -> name)
     let mut versym_off: usize = 0;
+    let mut versym_size: usize = 0;
     let mut vnames = u.newn.[[]u8](64);
     for i in 0..shnum {
         let h = shoff + (i * 64);
         let ty = bn.rd32(d, h + 4);
-        let off = @truncate(usize, bn.rd64(d, h + 24));
+        let off64 = bn.rd64(d, h + 24);
+        let size64 = bn.rd64(d, h + 32);
+        if (off64 > @as(u64, d.len)) or (size64 > @as(u64, d.len - @truncate(usize, off64))) {
+            continue;
+        }
+        let off = @truncate(usize, off64);
+        let size = @truncate(usize, size64);
         if ty == 0x6fff_ffff {
             versym_off = off;
+            versym_size = size;
         } else if ty == 0x6fff_fffd {
-            let strh = shoff + (@truncate(usize, bn.rd32(d, h + 40)) * 64);
-            let stroff = @truncate(usize, bn.rd64(d, strh + 24));
-            let n = @truncate(usize, bn.rd32(d, h + 44));  // sh_info: number of entries
+            let stridx = @truncate(usize, bn.rd32(d, h + 40));
+            if stridx >= shnum {
+                continue;
+            }
+            let strh = shoff + (stridx * 64);
+            let stroff64 = bn.rd64(d, strh + 24);
+            if stroff64 > @as(u64, d.len) {
+                continue;
+            }
+            let stroff = @truncate(usize, stroff64);
+            let vend = off + size;
+            let n = @min(@truncate(usize, bn.rd32(d, h + 44)), size / 20);  // sh_info: number of entries
             if (n + 2) > vnames.len {
                 vnames = u.newn.[[]u8](n + 2);
             }
             let mut e = off;
             for k in 0..n {
+                if (e > vend) or ((vend - e) < 20) {
+                    break;
+                }
                 let ndx = @truncate(usize, bn.rd16(d, e + 4));
-                let aux = e + @truncate(usize, bn.rd32(d, e + 12));
-                if ndx < vnames.len {
-                    vnames[ndx] = u.intern(elf.cstr_at(d, stroff + @truncate(usize, bn.rd32(d, aux))));
+                let aux64 = bn.rd32(d, e + 12);
+                if aux64 > @as(u64, vend - e - 4) {
+                    break;
+                }
+                let aux = e + @truncate(usize, aux64);
+                let noff = bn.rd32(d, aux);
+                if (ndx < vnames.len) and (noff < @as(u64, d.len - stroff)) {
+                    vnames[ndx] = u.intern(elf.cstr_at(d, stroff + @truncate(usize, noff)));
                 }
                 let next = @truncate(usize, bn.rd32(d, e + 16));
-                if (next == 0) or (k + 1 == n) {
+                if (next == 0) or (k + 1 == n) or (next > (vend - e)) {
                     break;
                 }
                 e += next;
@@ -726,15 +786,28 @@ fn read_lib(l: *mut Lib, path: []u8) bool {
         if (ty != 11) and (ty != 6) {  // SHT_DYNSYM, SHT_DYNAMIC
             continue;
         }
-        let off = @truncate(usize, bn.rd64(d, h + 24));
-        let size = @truncate(usize, bn.rd64(d, h + 32));
-        let strh = shoff + (@truncate(usize, bn.rd32(d, h + 40)) * 64);
-        let stroff = @truncate(usize, bn.rd64(d, strh + 24));
+        let off64 = bn.rd64(d, h + 24);
+        let size64 = bn.rd64(d, h + 32);
+        let stridx = @truncate(usize, bn.rd32(d, h + 40));
+        if (stridx >= shnum) or (off64 > @as(u64, d.len)) or (size64 > @as(u64, d.len - @truncate(usize, off64))) {
+            continue;
+        }
+        let off = @truncate(usize, off64);
+        let size = @truncate(usize, size64);
+        let strh = shoff + (stridx * 64);
+        let stroff64 = bn.rd64(d, strh + 24);
+        if stroff64 > @as(u64, d.len) {
+            continue;
+        }
+        let stroff = @truncate(usize, stroff64);
         if ty == 6 {
             let mut k: usize = 0;
             while (k + 16) <= size {
                 if bn.rd64(d, off + k) == 14 {  // DT_SONAME
-                    l.soname = u.dup(elf.cstr_at(d, stroff + @truncate(usize, bn.rd64(d, off + k + 8))));
+                    let noff = bn.rd64(d, off + k + 8);
+                    if noff < @as(u64, d.len - stroff) {
+                        l.soname = u.dup(elf.cstr_at(d, stroff + @truncate(usize, noff)));
+                    }
                 }
                 k += 16;
             }
@@ -745,8 +818,12 @@ fn read_lib(l: *mut Lib, path: []u8) bool {
             let e = off + (j * 24);
             let shndx = bn.rd16(d, e + 6);
             let bind = d[e + 4] >> 4;
+            let name_off = bn.rd32(d, e);
+            if name_off >= @as(u64, d.len - stroff) {
+                continue;
+            }
             if (shndx == 0) and (bind != elf.B_LOCAL) {
-                let un = elf.cstr_at(d, stroff + @truncate(usize, bn.rd32(d, e)));
+                let un = elf.cstr_at(d, stroff + @truncate(usize, name_off));
                 if un.len > 0 {
                     let k = u.intern(un);
                     if not l.undefs.has(k) {
@@ -760,10 +837,10 @@ fn read_lib(l: *mut Lib, path: []u8) bool {
                 continue;
             }
             let mut vs: u64 = 1;
-            if versym_off != 0 {
+            if (versym_off != 0) and (((j * 2) + 2) <= versym_size) {
                 vs = bn.rd16(d, versym_off + (j * 2));
             }
-            let name = u.intern(elf.cstr_at(d, stroff + @truncate(usize, bn.rd32(d, e))));
+            let name = u.intern(elf.cstr_at(d, stroff + @truncate(usize, name_off)));
             let mut kind: u8 = 1;
             if (d[e + 4] & 15) == elf.T_OBJECT {
                 kind = 2;
@@ -2862,6 +2939,19 @@ fn versions_of(vn_lib: *u.List.[u32], i: usize) u64 {
 // Layout and the executable
 // -----------------------------------------------------------------------------
 
+fn pick_nbuckets(nsyms: u64) u64 {
+    if nsyms <= 1 {
+        return 1;
+    }
+    let primes: [15]u64 = [3, 7, 17, 37, 67, 131, 257, 521, 1031, 2053, 4099, 8209, 16411, 32771, 65537];
+    for p in primes {
+        if p >= nsyms {
+            return p;
+        }
+    }
+    return nsyms | 1;
+}
+
 // Where the link puts things (beyond segs, plt_addr, got_addr and the TLS
 // template, which relocation uses too).
 struct Layout {
@@ -2869,6 +2959,7 @@ struct Layout {
     has_tls: bool,
     phnum: u64,
     nsyms: u64,  // .dynsym's entries (with the null symbol)
+    nbucket: u64,
     interp_off: u64,
     dynsym_off: u64,
     dynstr_off: u64,
@@ -2886,6 +2977,7 @@ struct Layout {
     dyn_addr: u64,  // .dynamic
     dyn_off: u64,
     n_dyn: u64,  // its entries
+    relro_end: u64,
     tdata_end: u64,
     main_tls: u64,  // a static program's main thread: its TLS block
     main_tp: u64,   // and thread pointer
@@ -2907,6 +2999,9 @@ fn lay_out(ds: *DynStr) Layout {
     } else if shared {
         phnum = 6;  // no PT_INTERP
     }
+    if not static_link {
+        phnum += 1;  // PT_GNU_RELRO
+    }
     if has_tls {
         phnum += 1;
     }
@@ -2917,6 +3012,7 @@ fn lay_out(ds: *DynStr) Layout {
         ehh_size = 12 + (ehh_max * 8);
     }
     let nsyms = @as(u64, dyn_syms.len) + 1;
+    let nbucket = pick_nbuckets(nsyms);
     let n_rela = @as(u64, n_abs_dyn) + @as(u64, copies.len);
     let mut n_got_dyn: u64 = 0;
     for i in 0..nl.got_dyn.len {
@@ -2930,7 +3026,7 @@ fn lay_out(ds: *DynStr) Layout {
     let dynsym_off = nl.align_up(interp_off + @as(u64, interp.len) + 1, 8);
     let dynstr_off = dynsym_off + (nsyms * 24);
     let hash_off = nl.align_up(dynstr_off + @as(u64, ds.b.len()), 8);
-    let versym_off = nl.align_up(hash_off + (4 * (2 + 1 + nsyms)), 2);
+    let versym_off = nl.align_up(hash_off + (4 * (2 + nbucket + nsyms)), 2);
     let verdef_off = nl.align_up(versym_off + (2 * nsyms), 8);
     let verdef_size = verdef_bytes(ds);
     let verneed_off = nl.align_up(verdef_off + verdef_size, 8);
@@ -2972,7 +3068,14 @@ fn lay_out(ds: *DynStr) Layout {
         n_dyn += 1;  // DT_RUNPATH
     }
     got_addr = nl.align_up(dyn_addr + (n_dyn * 16), 8);
-    let data_end = nl.place(nl.C_DATA, got_addr + (@as(u64, nl.got_dyn.len) * 8));
+    let got_end = got_addr + (@as(u64, nl.got_dyn.len) * 8);
+    let mut relro_end: u64 = 0;
+    let mut data_start = got_end;
+    if not static_link {
+        relro_end = nl.align_up(got_end, PAGE);
+        data_start = relro_end;
+    }
+    let data_end = nl.place(nl.C_DATA, data_start);
     tls_align = nl.class_align(nl.C_TDATA);
     if nl.class_align(nl.C_TBSS) > tls_align {
         tls_align = nl.class_align(nl.C_TBSS);
@@ -3007,11 +3110,12 @@ fn lay_out(ds: *DynStr) Layout {
     let bss_end = nl.place(nl.C_BSS, file_end3);
     segs[2].filesz = file_end3 - segs[2].vaddr;
     segs[2].memsz = bss_end - segs[2].vaddr;
-    return Layout.{ interp: interp, has_tls: has_tls, phnum: phnum, nsyms: nsyms, interp_off: interp_off,
-                    dynsym_off: dynsym_off, dynstr_off: dynstr_off, dynstr_size: @as(u64, ds.b.len()),
-                    hash_off: hash_off, versym_off: versym_off, verdef_off: verdef_off, verdef_size: verdef_size,
-                    verneed_off: verneed_off, verneed_size: verneed_size, n_vd: ds.n_vd, n_vlibs: ds.n_vlibs,
-                    rela_off: rela_off, start: start, dyn_addr: dyn_addr, dyn_off: file_of(dyn_addr), n_dyn: n_dyn,
+    return Layout.{ interp: interp, has_tls: has_tls, phnum: phnum, nsyms: nsyms, nbucket: nbucket,
+                    interp_off: interp_off, dynsym_off: dynsym_off, dynstr_off: dynstr_off,
+                    dynstr_size: @as(u64, ds.b.len()), hash_off: hash_off, versym_off: versym_off,
+                    verdef_off: verdef_off, verdef_size: verdef_size, verneed_off: verneed_off,
+                    verneed_size: verneed_size, n_vd: ds.n_vd, n_vlibs: ds.n_vlibs, rela_off: rela_off, start: start,
+                    dyn_addr: dyn_addr, dyn_off: file_of(dyn_addr), n_dyn: n_dyn, relro_end: relro_end,
                     tdata_end: tdata_end, main_tls: main_tls, main_tp: main_tp, ehh_addr: ehh_addr, ehh_max: ehh_max };
 }
 
@@ -3200,16 +3304,20 @@ fn write_dynamic_tables(b: []mut u8, ly: *Layout, ds: *DynStr, rels: *u.List.[Dy
         }
     }
     bn.put_at(b, ly.dynstr_off, ds.b.view());
-    bn.w32(b, ly.hash_off, 1);             // nbucket
+    bn.w32(b, ly.hash_off, ly.nbucket);    // nbucket
     bn.w32(b, ly.hash_off + 4, ly.nsyms);  // nchain
-    // one bucket, whose chain is every symbol (the dynamic linker finds the
-    // copies of copy relocations there; it passes over undefined ones)
-    if ly.nsyms > 1 {
-        bn.w32(b, ly.hash_off + 8, 1);
-        for i in @as(u64, 1)..ly.nsyms - 1 {
-            bn.w32(b, ly.hash_off + 12 + (i * 4), i + 1);
-        }
+    let buckets = u.calloc_slice.[u32](@truncate(usize, ly.nbucket));
+    for i in 0..dyn_syms.len {
+        let sym_idx = @truncate(u32, i + 1);
+        let name = lib_name(nl.gsyms.at(@as(usize, dyn_syms.get(i))).name);
+        let bi = @truncate(usize, elf_hash(name) % ly.nbucket);
+        bn.w32(b, ly.hash_off + 8 + ((ly.nbucket + @as(u64, sym_idx)) * 4), @as(u64, buckets[bi]));
+        buckets[bi] = sym_idx;
     }
+    for k in 0..@truncate(usize, ly.nbucket) {
+        bn.w32(b, ly.hash_off + 8 + (@as(u64, k) * 4), @as(u64, buckets[k]));
+    }
+    u.free_slice.[u32](buckets);
     for i in 0..dyn_syms.len {
         bn.w16(b, ly.versym_off + ((@as(u64, i) + 1) * 2), @as(u64, nl.gsyms.at(@as(usize, dyn_syms.get(i))).vidx));
     }
@@ -3441,6 +3549,10 @@ fn write_headers(b: []mut u8, ly: *Layout) void {
         phdr(&mut h, 0x6474_e550, 4, file_of(ly.ehh_addr), ly.ehh_addr, n, n, 4);  // PT_GNU_EH_FRAME
     }
     phdr(&mut h, 0x6474_e551, 6, 0, 0, 0, 0, 16);  // PT_GNU_STACK
+    if not static_link {
+        phdr(&mut h, 0x6474_e552, 4, segs[2].off, segs[2].vaddr, ly.relro_end - segs[2].vaddr,
+             ly.relro_end - segs[2].vaddr, 1);  // PT_GNU_RELRO
+    }
     bn.put_at(b, 0, h.view());
 }
 

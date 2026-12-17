@@ -21,6 +21,7 @@ struct D {
     subs: u.List.[[]u8],   // the substitution candidates (S_, S0_, ...)
     targs: u.List.[[]u8],  // the template arguments of the encoding's name (T_, T0_, ...)
     depth: i32,            // > 0 in a type (whose names' template arguments are not targs)
+    rec: i32,              // recursion depth guard across demangler entry points
 }
 
 // What a name is: a template's (its last part has template arguments), a
@@ -37,10 +38,14 @@ pub fn demangle(n: []u8) []u8 {
     if not u.starts(n, "_Z") {
         return "";
     }
-    let mut d = D.{ s: n, i: 2, ok: true, subs: u.List.[[]u8].empty(), targs: u.List.[[]u8].empty(), depth: 0 };
+    let mut d = D.{ s: n, i: 2, ok: true, subs: u.List.[[]u8].empty(), targs: u.List.[[]u8].empty(), depth: 0, rec: 0 };
     let mut r = encoding(&mut d);
     if d.ok and (d.i < n.len) and (n[d.i] == '.') {
-        r = u.f2("%s [clone %s]", r, n[d.i..]);  // (a clone of the function: .cold, .constprop.0 ...)
+        let suffix = n[d.i..];
+        if (r.len + suffix.len + 9) > 65536 {
+            return "";
+        }
+        r = u.f2("%s [clone %s]", r, suffix);  // (a clone of the function: .cold, .constprop.0 ...)
         d.i = n.len;
     }
     if not d.ok or (d.i != n.len) {
@@ -68,6 +73,17 @@ fn bad(d: *mut D) []u8 {
     return "";
 }
 
+fn record_sub(d: *mut D, s: []u8) void {
+    if not d.ok {
+        return;
+    }
+    if (d.subs.len >= 4096) or (s.len > 65536) {
+        d.ok = false;
+        return;
+    }
+    d.subs.push(s);
+}
+
 fn at_end(d: *D) bool {
     return (d.i >= d.s.len) or (d.s[d.i] == '.') or (d.s[d.i] == 'E');
 }
@@ -89,12 +105,20 @@ fn encoding(d: *mut D) []u8 {
             return bad(d);  // (thunks, ...)
         }
         d.i += 2;
-        return u.cat2(label, ty(d));
+        let t = ty(d);
+        if not d.ok or ((label.len + t.len) > 65536) {
+            return bad(d);
+        }
+        return u.cat2(label, t);
     }
     if (peek(d) == 'G') and (peek2(d) == 'V') {
         d.i += 2;
         let mut gi = NameInfo.{ tmpl: false, special: false, quals: "" };
-        return u.cat2("guard variable for ", name_of(d, &mut gi));
+        let gn = name_of(d, &mut gi);
+        if not d.ok or ((19 + gn.len) > 65536) {
+            return bad(d);
+        }
+        return u.cat2("guard variable for ", gn);
     }
     if peek(d) == 'G' {
         return bad(d);
@@ -111,6 +135,13 @@ fn encoding(d: *mut D) []u8 {
     if ni.tmpl and not ni.special {
         ret = ty(d);  // (a function template's return type comes first)
     }
+    if not d.ok {
+        return "";
+    }
+    let mut total: usize = ret.len + nm.len + ni.quals.len + 3;
+    if total > 65536 {
+        return bad(d);
+    }
     let mut b = u.Buf.init();
     if ret.len > 0 {
         b.s(ret);
@@ -121,13 +152,21 @@ fn encoding(d: *mut D) []u8 {
     let mut n: usize = 0;
     while d.ok and not at_end(d) {
         let t = ty(d);
+        if not d.ok {
+            return "";
+        }
         if (n == 0) and u.str_eq(t, "void") and at_end(d) {
             break;  // (no parameters)
         }
+        if (n >= 4096) or (t.len > 65536) or ((total + t.len + 2) > 65536) {
+            return bad(d);
+        }
         if n > 0 {
             b.s(", ");
+            total += 2;
         }
         b.s(t);
+        total += t.len;
         n += 1;
     }
     b.s(")");
@@ -137,6 +176,16 @@ fn encoding(d: *mut D) []u8 {
 
 // <name> ::= <nested-name> | <unscoped-name> | <unscoped-template-name> <template-args>
 fn name_of(d: *mut D, ni: *mut NameInfo) []u8 {
+    if not d.ok or (d.rec > 64) {
+        return bad(d);
+    }
+    d.rec += 1;
+    let res = name_of_inner(d, ni);
+    d.rec -= 1;
+    return res;
+}
+
+fn name_of_inner(d: *mut D, ni: *mut NameInfo) []u8 {
     let c = peek(d);
     if c == 'N' {
         return nested(d, ni);
@@ -148,7 +197,11 @@ fn name_of(d: *mut D, ni: *mut NameInfo) []u8 {
     let mut sub = false;
     if (c == 'S') and (peek2(d) == 't') {
         d.i += 2;
-        nm = u.cat2("std::", unqualified(d, "", ni));
+        let uq = unqualified(d, "", ni);
+        if not d.ok or ((5 + uq.len) > 65536) {
+            return bad(d);
+        }
+        nm = u.cat2("std::", uq);
     } else if c == 'S' {
         nm = substitution(d);
         sub = true;
@@ -160,16 +213,19 @@ fn name_of(d: *mut D, ni: *mut NameInfo) []u8 {
     }
     if d.ok and (peek(d) == 'I') {
         if not sub {
-            d.subs.push(nm);  // (the template's name)
+            record_sub(d, nm);  // (the template's name)
         }
-        nm = with_args(nm, template_args(d));
+        nm = with_args(d, nm, template_args(d));
         ni.tmpl = true;
     }
     return nm;
 }
 
 // A template's name and its arguments (`operator< <int>`: no `<<`).
-fn with_args(nm: []u8, args: []u8) []u8 {
+fn with_args(d: *mut D, nm: []u8, args: []u8) []u8 {
+    if not d.ok or ((nm.len + args.len + 1) > 65536) {
+        return bad(d);
+    }
     if u.ends(nm, "<") {
         return u.f2("%s %s", nm, args);
     }
@@ -179,6 +235,16 @@ fn with_args(nm: []u8, args: []u8) []u8 {
 // <nested-name> ::= N [<CV-qualifiers>] [<ref-qualifier>] <prefix> <unqualified-name> E;
 // each prefix (but a substitution, std) is a substitution candidate.
 fn nested(d: *mut D, ni: *mut NameInfo) []u8 {
+    if not d.ok or (d.rec > 64) {
+        return bad(d);
+    }
+    d.rec += 1;
+    let res = nested_inner(d, ni);
+    d.rec -= 1;
+    return res;
+}
+
+fn nested_inner(d: *mut D, ni: *mut NameInfo) []u8 {
     d.i += 1;  // (N)
     let mut k = false;
     let mut v = false;
@@ -219,7 +285,7 @@ fn nested(d: *mut D, ni: *mut NameInfo) []u8 {
             if pre.len == 0 {
                 return bad(d);
             }
-            pre = with_args(pre, template_args(d));
+            pre = with_args(d, pre, template_args(d));
             ni.tmpl = true;
         } else {
             ni.tmpl = false;
@@ -238,15 +304,21 @@ fn nested(d: *mut D, ni: *mut NameInfo) []u8 {
             } else {
                 comp = unqualified(d, last, ni);
             }
+            if not d.ok {
+                return "";
+            }
             last = base_name(comp);
             if pre.len == 0 {
                 pre = comp;
             } else {
+                if (pre.len + 2 + comp.len) > 65536 {
+                    return bad(d);
+                }
                 pre = u.f2("%s::%s", pre, comp);
             }
         }
         if cand and d.ok and (peek(d) != 'E') {
-            d.subs.push(pre);
+            record_sub(d, pre);
         }
     }
     if not d.ok or (peek(d) != 'E') or (pre.len == 0) {
@@ -287,6 +359,16 @@ fn base_name(s: []u8) []u8 {
 // then its ABI tags (B <source-name>). `last`: the name of the class whose
 // constructor or destructor it may be.
 fn unqualified(d: *mut D, last: []u8, ni: *mut NameInfo) []u8 {
+    if not d.ok or (d.rec > 64) {
+        return bad(d);
+    }
+    d.rec += 1;
+    let res = unqualified_inner(d, last, ni);
+    d.rec -= 1;
+    return res;
+}
+
+fn unqualified_inner(d: *mut D, last: []u8, ni: *mut NameInfo) []u8 {
     if peek(d) == 'L' {
         d.i += 1;  // (internal linkage)
     }
@@ -307,11 +389,18 @@ fn unqualified(d: *mut D, last: []u8, ni: *mut NameInfo) []u8 {
             return bad(d);
         }
         d.i += 2;
+        if (last.len + 1) > 65536 {
+            return bad(d);
+        }
         nm = u.cat2("~", last);
         ni.special = true;
     } else if (c == 'c') and (c2 == 'v') {
         d.i += 2;
-        nm = u.cat2("operator ", ty(d));
+        let ct = ty(d);
+        if not d.ok or ((9 + ct.len) > 65536) {
+            return bad(d);
+        }
+        nm = u.cat2("operator ", ct);
         ni.special = true;
     } else if (c >= 'a') and (c <= 'z') {
         nm = operator_name(d);
@@ -320,7 +409,11 @@ fn unqualified(d: *mut D, last: []u8, ni: *mut NameInfo) []u8 {
     }
     while d.ok and (peek(d) == 'B') {
         d.i += 1;
-        nm = u.f2("%s[abi:%s]", nm, source_name(d));
+        let tag = source_name(d);
+        if not d.ok or ((nm.len + 6 + tag.len) > 65536) {
+            return bad(d);
+        }
+        nm = u.f2("%s[abi:%s]", nm, tag);
     }
     return nm;
 }
@@ -329,14 +422,18 @@ fn unqualified(d: *mut D, last: []u8, ni: *mut NameInfo) []u8 {
 fn source_name(d: *mut D) []u8 {
     let mut n: usize = 0;
     let st = d.i;
+    let limit = (~@as(usize, 0) - 9) / 10;
     while u.is_digit(peek(d)) {
+        if n > limit {
+            return bad(d);
+        }
         n = (n * 10) + @as(usize, peek(d) - '0');
         d.i += 1;
         if n > d.s.len {
             return bad(d);
         }
     }
-    if (d.i == st) or (n == 0) or ((d.i + n) > d.s.len) {
+    if (d.i >= d.s.len) or (d.i == st) or (n == 0) or (n > (d.s.len - d.i)) {
         return bad(d);
     }
     let nm = d.s[d.i..d.i + n];
@@ -354,7 +451,7 @@ fn operator_name(d: *mut D) []u8 {
     let names = [" new", " new[]", " delete", " delete[]", "+", "-", "&", "*", "~", "+", "-", "*", "/", "%", "&", "|",
                  "^", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "<<=", ">>=", "==", "!=", "<",
                  ">", "<=", ">=", "<=>", "!", "&&", "||", "++", "--", ",", "->*", "->", "()", "[]", "?"];
-    if (d.i + 2) > d.s.len {
+    if (d.i >= d.s.len) or ((d.s.len - d.i) < 2) {
         return bad(d);
     }
     let code = d.s[d.i..d.i + 2];
@@ -370,21 +467,41 @@ fn operator_name(d: *mut D) []u8 {
 // <template-args> ::= I <template-arg>+ E, written `<a, b>` (`<a<b> >`: no
 // `>>`); the encoding's name's are what its template parameters name.
 fn template_args(d: *mut D) []u8 {
+    if not d.ok or (d.rec > 64) {
+        return bad(d);
+    }
+    d.rec += 1;
+    let res = template_args_inner(d);
+    d.rec -= 1;
+    return res;
+}
+
+fn template_args_inner(d: *mut D) []u8 {
     d.i += 1;  // (I)
     let mut args = u.List.[[]u8].empty();
     let top = d.depth == 0;
     d.depth += 1;
+    let mut total: usize = 3;
     while d.ok and (peek(d) != 'E') {
-        if d.i >= d.s.len {
+        if (d.i >= d.s.len) or (args.len >= 4096) {
+            d.depth -= 1;
             return bad(d);
         }
+        let mut arg: []u8 = "";
         if peek(d) == 'L' {
-            args.push(literal(d));
+            arg = literal(d);
         } else if (peek(d) == 'X') or (peek(d) == 'J') {
+            d.depth -= 1;
             return bad(d);  // (expressions, packs)
         } else {
-            args.push(ty(d));
+            arg = ty(d);
         }
+        if not d.ok or (arg.len > 65536) or ((total + arg.len + 2) > 65536) {
+            d.depth -= 1;
+            return bad(d);
+        }
+        total += arg.len + 2;
+        args.push(arg);
     }
     d.depth -= 1;
     if not d.ok or (args.len == 0) {
@@ -411,12 +528,25 @@ fn template_args(d: *mut D) []u8 {
 
 // <expr-primary> ::= L <type> [n] <number> E, of an integer type or bool
 fn literal(d: *mut D) []u8 {
+    if not d.ok or (d.rec > 64) {
+        return bad(d);
+    }
+    d.rec += 1;
+    let res = literal_inner(d);
+    d.rec -= 1;
+    return res;
+}
+
+fn literal_inner(d: *mut D) []u8 {
     d.i += 1;  // (L)
     let c = peek(d);
     if u.find("bijlmsthcaxy", c) < 0 {
         return bad(d);
     }
     let t = ty(d);
+    if not d.ok {
+        return "";
+    }
     let mut neg = false;
     if peek(d) == 'n' {
         neg = true;
@@ -431,6 +561,9 @@ fn literal(d: *mut D) []u8 {
     }
     let v = d.s[st..d.i];
     d.i += 1;
+    if v.len > 65535 {
+        return bad(d);
+    }
     let num = u.cat2(u.pick(neg, "-", ""), v);
     if (c == 'b') and u.str_eq(v, "0") {
         return "false";
@@ -449,6 +582,9 @@ fn literal(d: *mut D) []u8 {
     }
     if c == 'm' {
         return u.cat2(num, "ul");
+    }
+    if (t.len + num.len + 2) > 65536 {
+        return bad(d);
     }
     return u.f2("(%s)%s", t, num);
 }
@@ -475,17 +611,24 @@ fn substitution(d: *mut D) []u8 {
 fn seq_id(d: *mut D, base: usize) usize {
     let mut n: usize = 0;
     let st = d.i;
+    let limit = (~@as(usize, 0) - 36) / base;
     while true {
         let c = peek(d);
+        let mut digit: usize = 0;
         if u.is_digit(c) {
-            n = (n * base) + @as(usize, c - '0');
+            digit = @as(usize, c - '0');
         } else if (base == 36) and (c >= 'A') and (c <= 'Z') {
-            n = (n * base) + @as(usize, c - 'A') + 10;
+            digit = @as(usize, c - 'A') + 10;
         } else {
             break;
         }
+        if n > limit {
+            d.ok = false;
+            return 0;
+        }
+        n = (n * base) + digit;
         d.i += 1;
-        if n > d.s.len {
+        if (n >= 4096) or (n > d.s.len) {
             d.ok = false;
             return 0;
         }
@@ -525,17 +668,19 @@ fn builtin(c: u8) []u8 {
 // <type>, written as C++ does (`char const*`); what is not a builtin type
 // is a substitution candidate.
 fn ty(d: *mut D) []u8 {
-    if not d.ok {
-        return "";
+    if not d.ok or (d.rec > 64) {
+        return bad(d);
     }
     let b = builtin(peek(d));
     if b.len > 0 {
         d.i += 1;
         return b;
     }
+    d.rec += 1;
     d.depth += 1;
     let t = ty_inner(d);
     d.depth -= 1;
+    d.rec -= 1;
     return t;
 }
 
@@ -555,8 +700,12 @@ fn ty_inner(d: *mut D) []u8 {
             }
             d.i += 1;
         }
+        let inner = ty(d);
+        if not d.ok or ((inner.len + 24) > 65536) {
+            return bad(d);
+        }
         let mut q = u.Buf.init();
-        q.s(ty(d));
+        q.s(inner);
         if k {
             q.s(" const");
         }
@@ -567,35 +716,39 @@ fn ty_inner(d: *mut D) []u8 {
             q.s(" restrict");
         }
         let t = q.done();
-        d.subs.push(t);
+        record_sub(d, t);
         return t;
     }
     if (c == 'P') or (c == 'R') or (c == 'O') {
         d.i += 1;
-        let t = u.cat2(ty(d), u.pick(c == 'P', "*", u.pick(c == 'R', "&", "&&")));
-        d.subs.push(t);
+        let inner = ty(d);
+        if not d.ok or ((inner.len + 2) > 65536) {
+            return bad(d);
+        }
+        let t = u.cat2(inner, u.pick(c == 'P', "*", u.pick(c == 'R', "&", "&&")));
+        record_sub(d, t);
         return t;
     }
     let mut ni = NameInfo.{ tmpl: false, special: false, quals: "" };
     if (c == 'S') and (peek2(d) == 't') {
         let t = name_of(d, &mut ni);
-        d.subs.push(t);
+        record_sub(d, t);
         return t;
     }
     if c == 'S' {
         let mut t = substitution(d);
         if d.ok and (peek(d) == 'I') {
-            t = with_args(t, template_args(d));
-            d.subs.push(t);
+            t = with_args(d, t, template_args(d));
+            record_sub(d, t);
         }
         return t;
     }
     if c == 'T' {
         let mut t = template_param(d);
-        d.subs.push(t);
+        record_sub(d, t);
         if d.ok and (peek(d) == 'I') {
-            t = with_args(t, template_args(d));
-            d.subs.push(t);
+            t = with_args(d, t, template_args(d));
+            record_sub(d, t);
         }
         return t;
     }
@@ -610,7 +763,7 @@ fn ty_inner(d: *mut D) []u8 {
     }
     if (c == 'N') or u.is_digit(c) {
         let t = name_of(d, &mut ni);
-        d.subs.push(t);
+        record_sub(d, t);
         return t;
     }
     return bad(d);  // (function, array and member pointer types, vendor types ...)
