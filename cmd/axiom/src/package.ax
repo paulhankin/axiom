@@ -206,8 +206,45 @@ fn is_commit(s: []u8) bool {
     return true;
 }
 
+pub let mut g_no_fetch: bool = false;
+
+fn allow_local_git() bool {
+    let e = u.env("AXIOM_ALLOW_LOCAL_GIT");
+    return not u.isnos(e) and u.str_eq(e, "1");
+}
+
+fn git_url_ok(url: []u8) bool {
+    if u.isnos(url) or (url.len == 0) or (url[0] == '-') {
+        return false;
+    }
+    for c in url {
+        if (c <= 0x20) or (c == 0x7f) {
+            return false;
+        }
+    }
+    if u.starts(url, "https://") {
+        return (url.len > 8) and (url[8] != '/');
+    }
+    if allow_local_git() {
+        if u.starts(url, "file://") {
+            return url.len > 7;
+        }
+        if u.contains(url, "://") or u.contains(url, "::") {
+            return false;
+        }
+        let colon = u.find(url, ':');
+        if colon >= 0 {
+            let l = url[0] | 0x20;
+            return (colon == 1) and (l >= 'a') and (l <= 'z') and (url.len > 2) and
+                   ((url[2] == '/') or (url[2] == '\\')) and (u.find(url[2..], ':') < 0);
+        }
+        return true;
+    }
+    return false;
+}
+
 fn fetch_git(url: []u8, rev: []u8, sp: u.Span) []u8 {
-    if not is_commit(rev) or ((url.len > 0) and (url[0] == '-')) {
+    if not is_commit(rev) or not git_url_ok(url) {
         return u.nosym();  // (reported with the manifest)
     }
     let mut key = u.Buf.init();
@@ -225,11 +262,38 @@ fn fetch_git(url: []u8, rev: []u8, sp: u.Span) []u8 {
     if u.is_file(u.cat2(dir, "/axiom.toml")) {
         return dir;
     }
+    if g_no_fetch {
+        _ = dg.err(sp, "E0216",
+                   u.f2("git dependency %s at %s is not cached (automatic git fetch is disabled during check/lsp; run 'axiom build' to fetch it)",
+                        url, rev));
+        return u.nosym();
+    }
     u.mkdirs(u.cat2(cache_dir(), "/git"));
-    let tmp = u.f2("%s.tmp%s", dir, u.idec(u.getpid()));
-    let clone = ["git", "clone", "--quiet", "--", url, tmp];
-    let co = ["git", "-C", tmp, "-c", "advice.detachedHead=false", "checkout", "--quiet", rev];
-    if (u.run_status(clone[..], u.OUT_NULL) != 0) or (u.run_status(co[..], u.OUT_NULL) != 0) {
+    let tmp = u.f2("%s.tmp.%s", dir, u.unique_suffix());
+    let mut clone = u.List.[[]u8].empty();
+    clone.push("git");
+    clone.push("-c");
+    clone.push("core.hooksPath=/dev/null");
+    clone.push("-c");
+    clone.push("core.fsmonitor=false");
+    clone.push("-c");
+    clone.push("submodule.recurse=false");
+    clone.push("-c");
+    clone.push("protocol.allow=never");
+    clone.push("-c");
+    clone.push("protocol.https.allow=always");
+    if allow_local_git() {
+        clone.push("-c");
+        clone.push("protocol.file.allow=always");
+    }
+    clone.push("clone");
+    clone.push("--quiet");
+    clone.push("--");
+    clone.push(url);
+    clone.push(tmp);
+    let co = ["git", "-C", tmp, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c",
+              "submodule.recurse=false", "-c", "advice.detachedHead=false", "checkout", "--quiet", rev];
+    if (u.run_status(clone.items(), u.OUT_NULL) != 0) or (u.run_status(co[..], u.OUT_NULL) != 0) {
         _ = u.remove_tree(tmp);
         _ = dg.err(sp, "E0216", u.f2("cannot fetch %s at %s (is the URL reachable and the commit correct?)", url, rev));
         return u.nosym();
@@ -400,8 +464,8 @@ fn parse_dependency(P: *mut Parser, m: *mut Manifest, key: []u8, ks: usize, ke: 
         // revisions, such as ':/text', which may hold '/' and '..')
         perr(P, ks, ke, "rev must be a full commit hash: 40 or 64 lower-case hex digits");
     }
-    if not u.isnos(d.git) and (d.git.len > 0) and (d.git[0] == '-') {
-        perr(P, ks, ke, "a git URL cannot start with '-'");
+    if not u.isnos(d.git) and not git_url_ok(d.git) {
+        perr(P, ks, ke, "git dependencies must use an https:// URL");
     }
     for i in 0..m.specs.len {
         if u.same(m.specs.get(i).name, d.name) {
@@ -598,7 +662,9 @@ fn collect_ext(dir: []u8, ext: []u8, out: *mut u.List.[[]u8]) void {
         }
         let p = u.f2("%s/%s", dir, n);
         if u.is_dir(p) {
-            collect_ext(p, ext, out);
+            if u.is_real_dir(p) and u.isnos(u.readlink(p)) {
+                collect_ext(p, ext, out);
+            }
         } else if (n.len > ext.len) and u.ends(n, ext) {
             out.push(p);
         }

@@ -107,21 +107,26 @@ fn block_size(p: *mut void) usize {
     return @ptr_from_int(*mut usize, @int_from_ptr(p) - 16).*;
 }
 
+const USIZE_MAX: usize = ~@as(usize, 0);
+
 // (The compiler keeps most of what it allocates until it exits: under the
 // address sanitizer, which its own tests run with, none of it is a leak.)
 pub fn malloc(n: usize) *mut void {
     smem.leaks_ignored(true);
     defer smem.leaks_ignored(false);
+    let mut hdr: usize = 16;
     if tracking {
-        let b = smem.alloc_bytes(n + 32);
-        if b == 0 {
-            out_of_memory();
-        }
-        return track(b, n);
+        hdr = 32;
     }
-    let b = smem.alloc_bytes(n + 16);
+    if n > (USIZE_MAX - hdr) {
+        out_of_memory();
+    }
+    let b = smem.alloc_bytes(n + hdr);
     if b == 0 {
         out_of_memory();
+    }
+    if tracking {
+        return track(b, n);
     }
     return plain(b, n);
 }
@@ -131,11 +136,14 @@ pub fn malloc(n: usize) *mut void {
 pub fn calloc(n: usize, size: usize) *mut void {
     smem.leaks_ignored(true);
     defer smem.leaks_ignored(false);
-    let t = n * size;
     let mut hdr: usize = 16;
     if tracking {
         hdr = 32;
     }
+    if (size != 0) and (n > ((USIZE_MAX - hdr) / size)) {
+        out_of_memory();
+    }
+    let t = n * size;
     let s = smem.alloc_zeroed.[u8](t + hdr) catch {
         out_of_memory();
         return vnil();
@@ -154,7 +162,15 @@ pub fn realloc(p: *mut void, n: usize) *mut void {
     smem.leaks_ignored(true);
     defer smem.leaks_ignored(false);
     let old = block_size(p);
-    if is_tracked(p) {
+    let tracked = is_tracked(p);
+    let mut hdr: usize = 16;
+    if tracked {
+        hdr = 32;
+    }
+    if n > (USIZE_MAX - hdr) {
+        out_of_memory();
+    }
+    if tracked {
         let b = @int_from_ptr(p) - 32;
         untrack(b);
         let nb = smem.realloc_bytes(b, old + 32, n + 32);
@@ -786,14 +802,26 @@ pub struct List[T] {
 
     // Room for n more items, doubling the capacity as push does.
     pub fn room(self: *mut Self, n: usize) void {
-        if self.len + n <= self.cap {
+        if n <= (self.cap - self.len) {
             return;
         }
+        if n > (USIZE_MAX - self.len) {
+            die("out of memory");
+        }
+        let need = self.len + n;
         let mut ncap: usize = @max(16 / @max(@size_of(T), 1), 2);
         if self.cap != 0 {
-            ncap = self.cap * 2;
+            if self.cap > (USIZE_MAX / 2) {
+                ncap = need;
+            } else {
+                ncap = self.cap * 2;
+            }
         }
-        while ncap < self.len + n {
+        while ncap < need {
+            if ncap > (USIZE_MAX / 2) {
+                ncap = need;
+                break;
+            }
             ncap = ncap * 2;
         }
         self.set_cap(ncap);
@@ -810,6 +838,9 @@ pub struct List[T] {
 
     // Reallocates the items to hold ncap of them.
     fn set_cap(self: *mut Self, ncap: usize) void {
+        if (@size_of(T) != 0) and (ncap > (USIZE_MAX / @size_of(T))) {
+            die("out of memory");
+        }
         let p = realloc(@ptr_cast(*mut void, self.data), ncap * @size_of(T));
         if isvnil(p) {
             die("out of memory");
@@ -2045,6 +2076,20 @@ pub struct I128 {
         return I128.{ lo: (self.lo >> k) | (self.hi << (64 - k)), hi: @bit_cast(u64, shi >> k) };
     }
 
+    // logical shift right (unsigned)
+    pub fn shr(self: I128, k: u32) I128 {
+        if k == 0 {
+            return self;
+        }
+        if k >= 128 {
+            return I128.zero();
+        }
+        if k >= 64 {
+            return I128.{ lo: self.hi >> (k - 64), hi: 0 };
+        }
+        return I128.{ lo: (self.lo >> k) | (self.hi << (64 - k)), hi: self.hi >> k };
+    }
+
     pub fn eq(self: I128, b: I128) bool {
         return (self.lo == b.lo) and (self.hi == b.hi);
     }
@@ -2118,7 +2163,7 @@ pub struct I128 {
             // top bit position p >= 64: keep 53 bits, round to nearest even.
             let p = 127 - @truncate(u32, @clz(m.hi));
             let s = p - 52;
-            let mant = m.sar(s).lo;
+            let mant = m.shr(s).lo;
             let rem_mask = I128.ofu(1).shl(s).sub(I128.ofu(1));
             let rest = m.and_(rem_mask);
             let half = I128.ofu(1).shl(s - 1);
@@ -2148,12 +2193,14 @@ pub struct I128 {
             r = @float_from_int(f32, m.lo);
         } else {
             // top bit position p >= 24: keep 24 bits, round to nearest even.
-            let mut p: u32 = 63 - @truncate(u32, @clz(m.lo));
+            let mut p: u32 = 0;
             if m.hi != 0 {
                 p = 127 - @truncate(u32, @clz(m.hi));
+            } else {
+                p = 63 - @truncate(u32, @clz(m.lo));
             }
             let s = p - 23;
-            let mant = m.sar(s).lo;
+            let mant = m.shr(s).lo;
             let rem_mask = I128.ofu(1).shl(s).sub(I128.ofu(1));
             let rest = m.and_(rem_mask);
             let half = I128.ofu(1).shl(s - 1);
@@ -2263,9 +2310,16 @@ fn udivmod(a: I128, b: I128) DivMod {
 threadlocal let mut out_buf: List.[u8] = List.[u8].{ data: @ptr_from_int(*mut u8, 0), len: 0, cap: 0 };
 
 pub fn print(s: []u8) void {
-    for c in s {
-        out_buf.push(c);
+    if s.len == 0 {
+        return;
     }
+    if s.len > 65536 {
+        flush_out();
+        write_all(1, s);
+        return;
+    }
+    let d = out_buf.extend(s.len);
+    @mem_copy(d, s);
     if out_buf.len > 65536 {
         flush_out();
     }
@@ -2383,6 +2437,14 @@ pub fn file_exists(p: []u8) bool {
 
 pub fn is_dir(p: []u8) bool {
     return stat(p)[0] == 2;
+}
+
+pub fn is_real_dir(p: []u8) bool {
+    let mut out: [4]i64 = [0; 4];
+    if ax_stat(p.ptr, p.len, 0, &mut out[0]) < 0 {
+        return false;
+    }
+    return out[0] == 2;
 }
 
 /// Is p a device, a FIFO or a socket (following links): an output that is
@@ -2590,6 +2652,13 @@ pub fn tmp_dir() []u8 {
     return "/tmp";
 }
 
+let mut tmp_seq: u32 = 0;
+
+pub fn unique_suffix() []u8 {
+    let seq = @atomic_add(&mut tmp_seq, 1);
+    return f2("%s.%s", idec(getpid()), udec(@as(u64, seq)));
+}
+
 // A new directory under the temporary directory that only this user can
 // enter, for the executables and files that `axiom test` and `axiom profile`
 // write and then run: a predictable name in a shared /tmp could be taken over
@@ -2597,8 +2666,9 @@ pub fn tmp_dir() []u8 {
 // that exists, so a name someone else took is skipped. Nil if none is made.
 pub fn private_tmp_dir(prefix: []u8) []u8 {
     for k in @as(u64, 0)..100 {
+        let suf = unique_suffix();
         let tag = hex16(@bit_cast(u64, now_ns()) +% (k * 7919));
-        let dir = f3("%s/%s%s", tmp_dir(), prefix, tag);
+        let dir = f4("%s/%s%s-%s", tmp_dir(), prefix, suf, tag);
         if ax_mkdir(dir.ptr, dir.len, 0o700) == 0 {
             return dir;
         }
@@ -2711,9 +2781,12 @@ pub fn find_tool(names: [][]u8) []u8 {
         sep = ';';
     }
     for name in names {
-        if find(name, '/') >= 0 {
-            if is_executable(name) or (win and is_file(name)) {
+        if (find(name, '/') >= 0) or (win and (find(name, '\\') >= 0)) {
+            if (is_file(name) and is_executable(name)) or (win and is_file(name)) {
                 return name;
+            }
+            if win and is_file(cat2(name, ".exe")) {
+                return cat2(name, ".exe");
             }
             continue;
         }
@@ -2729,11 +2802,18 @@ pub fn find_tool(names: [][]u8) []u8 {
             if e >= 0 {
                 len = @int_cast(usize, e);
             }
+            if len == 0 {
+                if e < 0 {
+                    break;
+                }
+                p += 1;
+                continue;
+            }
             let cand = f2("%s/%s", rest[0..len], name);
             if win and is_file(cat2(cand, ".exe")) {
                 return cat2(cand, ".exe");
             }
-            if is_executable(cand) {
+            if (is_file(cand) and is_executable(cand)) or (win and is_file(cand)) {
                 return name;
             }
             if e < 0 {
@@ -2872,10 +2952,13 @@ pub fn file_of(id: i32) *mut SourceFile {
 
 // The text of the line a span starts on, without its indentation.
 pub fn source_line(sp: Span) []u8 {
+    if (sp.file < 0) or (@int_cast(usize, sp.file) >= g_files.len) {
+        return "";
+    }
     let f = file_of(sp.file);
     let t = f.text;
-    let mut a = @as(usize, sp.start);
-    let mut b = @as(usize, sp.start);
+    let mut a = @min(@as(usize, sp.start), t.len);
+    let mut b = @min(@as(usize, sp.start), t.len);
     while (a > 0) and (t[a - 1] != '\n') {
         a -= 1;
     }
@@ -3167,6 +3250,10 @@ test "i128" {
     @expect_eq(I128.ofu(0xFFFF_FFFF_FFFF_FFFF).add(I128.ofu(1)).str(), "18446744073709551616");
     @expect(I128.of(-1).lt(I128.of(0)));
     @expect_eq(I128.of(5).sub(I128.of(9)).i64v(), -4);
+    let min = I128.pow2(127);
+    @expect(min.shr(127).eq(I128.ofu(1)));
+    @expect(min.to_f64() == -170141183460469231731687303715884105728.0);
+    @expect(min.to_f32() == -170141183460469231731687303715884105728.0);
 }
 
 test "format and parse" {
@@ -3187,4 +3274,7 @@ test "format and parse" {
     m.put(intern("k"), 7);
     @expect_eq(m.get(intern("k")), 7);
     @expect_eq(m.get(intern("q")), 0);
+    @expect_eq(source_line(mkspan(-1, 0, 0)), "");
+    @expect_eq(source_line(mkspan(9999, 0, 0)), "");
+    @expect(not str_eq(unique_suffix(), unique_suffix()));
 }

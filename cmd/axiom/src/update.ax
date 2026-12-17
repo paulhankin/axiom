@@ -40,6 +40,13 @@ fn url_ok(url: []u8) bool {
     return u.starts(url, "https://") or u.starts(url, "file://") or u.starts(url, "/");
 }
 
+fn curl_proto(url: []u8) []u8 {
+    if u.starts(url, "file://") or u.starts(url, "/") {
+        return "=https,file";
+    }
+    return "=https";
+}
+
 // curl, fetching url to out (https, or a mirror's file://; a redirect only
 // to https).
 fn curl_args(curl: []u8, out: []u8, url: []u8) u.List.[[]u8] {
@@ -47,7 +54,7 @@ fn curl_args(curl: []u8, out: []u8, url: []u8) u.List.[[]u8] {
     av.push(curl);
     av.push("-fsSL");
     av.push("--proto");
-    av.push("=https,file");
+    av.push(curl_proto(url));
     av.push("--proto-redir");
     av.push("=https");
     av.push("-o");
@@ -140,7 +147,7 @@ fn rename(from: []u8, to: []u8) bool {
 
 // Removes p and, if it is a directory (not a link to one), everything in it.
 fn rm_tree(p: []u8) void {
-    if u.is_dir(p) and u.isnos(u.readlink(p)) {
+    if u.is_real_dir(p) {
         let mut es = u.List.[[]u8].empty();
         if u.list_dir(p, &mut es) {
             for k in 0..es.len {
@@ -306,12 +313,35 @@ fn update_release(json: bool, prefix: []u8, want: []u8, latest: bool) i32 {
 // directory holds the old files, and stays.
 let mut stage_kept: bool = false;
 
+fn tar_entry_ok(e: []u8) bool {
+    if (e.len == 0) or (e[0] == '/') or (e[0] == '\\') {
+        return false;
+    }
+    let lo = e[0] | 0x20;
+    if (e.len >= 2) and (lo >= 'a') and (lo <= 'z') and (e[1] == ':') {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < e.len {
+        let mut j = i;
+        while (j < e.len) and (e[j] != '/') and (e[j] != '\\') {
+            j += 1;
+        }
+        if u.str_eq(e[i..j], "..") {
+            return false;
+        }
+        i = j + 1;
+    }
+    return true;
+}
+
 fn fetch_release(json: bool, prefix: []u8, want: []u8, latest: bool, curl: []u8, tar: []u8, stage: []u8) i32 {
     let mut v = want;
     if latest {
         // /releases/latest redirects to /releases/tag/v<version>
-        let av = [curl, "-fsSLI", "--proto", "=https,file", "--proto-redir", "=https", "-o", u.cat2(stage, "/latest"),
-                  "-w", "%{url_effective}", u.cat2(repo_url(), "/releases/latest")];
+        let latest_url = u.cat2(repo_url(), "/releases/latest");
+        let av = [curl, "-fsSLI", "--proto", curl_proto(latest_url), "--proto-redir", "=https", "-o",
+                  u.cat2(stage, "/latest"), "-w", "%{url_effective}", latest_url];
         let r = u.run_capture(av[..]);
         let t = index_of(r.out, "/tag/");
         if t >= 0 {
@@ -350,11 +380,39 @@ fn fetch_release(json: bool, prefix: []u8, want: []u8, latest: bool, curl: []u8,
     if not u.str_eq(hex(digest[..]), sum) {
         return fail(json, "E9008", u.f1("%s does not match its checksum in SHA256SUMS", archive));
     }
-    let x = [tar, u.pick(win, "-xf", "-xzf"), local, "-C", u.cat2(stage, "/new")];
+    let list_av = [tar, u.pick(win, "-tf", "-tzf"), local];
+    let lt = u.run_capture(list_av[..]);
+    if lt.status != 0 {
+        return fail(json, "E9008", u.f1("cannot unpack %s", archive));
+    }
+    let entries = u.split(lt.out, '\n', lt.out.len + 1);
+    for k in 0..entries.len {
+        let mut e = entries.get(k);
+        if (e.len > 0) and (e[e.len - 1] == '\r') {
+            e = e[..e.len - 1];
+        }
+        if (e.len == 0) and ((k + 1) == entries.len) {
+            continue;
+        }
+        if not tar_entry_ok(e) {
+            return fail(json, "E9008", u.f1("cannot unpack %s: unsafe archive entry", archive));
+        }
+    }
+    let mut x = u.List.[[]u8].empty();
+    x.push(tar);
+    if win {
+        x.push("-xf");
+    } else {
+        x.push("--no-same-owner");
+        x.push("-xzf");
+    }
+    x.push(local);
+    x.push("-C");
+    x.push(u.cat2(stage, "/new"));
     let tree = u.f2("%s/new/%s", stage, name);
     let exe_rel = u.pick(win, "bin/axiom.exe", "bin/axiom");
     let new_exe = u.f2("%s/%s", tree, exe_rel);
-    if (u.run_status(x[..], u.OUT_INHERIT) != 0) or not u.is_file(new_exe) or
+    if (u.run_status(x.items(), u.OUT_INHERIT) != 0) or not u.is_file(new_exe) or
        not u.file_exists(u.cat2(tree, "/std/mem.ax")) {
         return fail(json, "E9008", u.f1("cannot unpack %s", archive));
     }

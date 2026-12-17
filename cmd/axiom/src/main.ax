@@ -598,6 +598,28 @@ fn load_link_inputs(o: *mut Options) bool {
     return true;
 }
 
+// A private temporary directory for intermediate objects of this build.
+let mut g_build_tmp_dir: []u8 = "";
+
+fn build_tmp_file(o: *Options, name: []u8) []u8 {
+    if g_build_tmp_dir.len == 0 {
+        g_build_tmp_dir = u.private_tmp_dir("axiom-tmp-");
+        if u.isnos(g_build_tmp_dir) {
+            g_build_tmp_dir = "";
+            dg.emit_fatal(o.json, "E9001", "cannot make a private temporary directory");
+            return u.nosym();
+        }
+    }
+    return u.f2("%s/%s", g_build_tmp_dir, name);
+}
+
+fn remove_build_tmp_dir() void {
+    if not u.isnos(g_build_tmp_dir) and (g_build_tmp_dir.len > 0) {
+        _ = u.remove_tree(g_build_tmp_dir);
+        g_build_tmp_dir = "";
+    }
+}
+
 // Compiles C source p (--link=) with the system's C compiler into an
 // object; its path, or nosym after an error (reported).
 fn cc_compile(o: *Options, p: []u8, k: usize) []u8 {
@@ -607,11 +629,10 @@ fn cc_compile(o: *Options, p: []u8, k: usize) []u8 {
         dg.emit_fatal(o.json, "E9003", "cannot find a C compiler to compile --link= C sources with");
         return u.nosym();
     }
-    let mut tmp = o.out;
-    if u.isnos(tmp) {
-        tmp = strip_ph(u.basename(o.input));
+    let obj = build_tmp_file(o, u.f2("c%s.%s.o", u.zdec(k), u.unique_suffix()));
+    if u.isnos(obj) {
+        return u.nosym();
     }
-    let obj = u.f3("%s.c%s.%s.o", tmp, u.zdec(k), u.idec(u.getpid()));
     let mut av = u.List.[[]u8].empty();
     av.push(cc);
     av.push("-c");
@@ -639,11 +660,10 @@ fn cc_compile(o: *Options, p: []u8, k: usize) []u8 {
 // -D, -U, -I, ...), --std, --cpu and --features: an object in the target's
 // format, of the program's C dialect, ABI and C library.
 fn own_cc_compile(o: *Options, p: []u8, k: usize) []u8 {
-    let mut tmp = o.out;
-    if u.isnos(tmp) {
-        tmp = strip_ph(u.basename(o.input));
+    let obj = build_tmp_file(o, u.f2("c%s.%s.o", u.zdec(k), u.unique_suffix()));
+    if u.isnos(obj) {
+        return u.nosym();
     }
-    let obj = u.f3("%s.c%s.%s.o", tmp, u.zdec(k), u.idec(u.getpid()));
     let mut av = u.List.[[]u8].empty();
     av.push(u.self_path());
     av.push("build");
@@ -689,11 +709,10 @@ fn clang_compile(o: *Options, p: []u8, k: usize) []u8 {
         dg.emit_fatal(o.json, "E9003", "cannot find clang to compile C sources for wasm");
         return u.nosym();
     }
-    let mut tmp = o.out;
-    if u.isnos(tmp) {
-        tmp = strip_ph(u.basename(o.input));
+    let obj = build_tmp_file(o, u.f2("c%s.%s.o", u.zdec(k), u.unique_suffix()));
+    if u.isnos(obj) {
+        return u.nosym();
     }
-    let obj = u.f3("%s.c%s.%s.o", tmp, u.zdec(k), u.idec(u.getpid()));
     let mut av = u.List.[[]u8].empty();
     av.push(clang);
     av.push(u.pick(ty.g_target.ptr_bits == 64, "--target=wasm64-unknown-unknown", "--target=wasm32-unknown-unknown"));
@@ -1467,10 +1486,17 @@ fn parse_options(o: *mut Options, args: [][]u8) bool {
             co.cpu = a[6..];
         } else if u.starts(a, "--features=") {
             o.feature_args.push(a[11..]);
-        } else if u.starts(a, "--link=") and u.ends(a, ".ax") {
-            o.ax_links.push(a[7..]);  // Axiom source: part of the program
         } else if u.starts(a, "--link=") {
-            o.link_inputs.push(a[7..]);
+            let p = a[7..];
+            if (p.len == 0) or (p[0] == '-') {
+                dg.emit_fatal(o.json, "E9001", "--link= expects a file path, not an option");
+                return false;
+            }
+            if u.ends(p, ".ax") {
+                o.ax_links.push(p);  // Axiom source: part of the program
+            } else {
+                o.link_inputs.push(p);
+            }
         } else if u.starts(a, "--soname=") and (a.len > 9) {
             g_soname = a[9..];
         } else if u.starts(a, "--version-script=") and (a.len > 17) {
@@ -1807,6 +1833,7 @@ fn write_header(o: *mut Options) bool {
 // axiom lsp: takes the options axiom ide does (the target, --std), for every
 // question it answers.
 fn run_lsp(args: [][]u8) i32 {
+    pkg.g_no_fetch = true;
     let mut o = new_options("ide");
     if not parse_options(&mut o, args) {
         return 2;
@@ -1824,11 +1851,15 @@ fn run_lsp(args: [][]u8) i32 {
 // The commands that compile: build, check, test, profile and ide.
 fn compile(args: [][]u8) i32 {
     defer remove_cabi_unit();
+    defer remove_build_tmp_dir();
     let mut o = new_options(args[1]);
     cx.g_test_mode = o.testing;
     if not o.build and not u.str_eq(o.cmd, "check") and not o.ide_mode {
         usage();
         return 2;
+    }
+    if u.str_eq(o.cmd, "check") or o.ide_mode {
+        pkg.g_no_fetch = true;
     }
     if not parse_options(&mut o, args) {
         return 2;
@@ -2625,7 +2656,10 @@ fn build_program(o: *mut Options) i32 {
     let lib = u.str_eq(o.emit, "lib");
     let shared = u.str_eq(o.emit, "shared");
     if final_link or lib or shared {
-        objpath = u.f2("%s.tmp%s.o", o.out, u.idec(u.getpid()));
+        objpath = build_tmp_file(o, u.f1("main.%s.o", u.unique_suffix()));
+        if u.isnos(objpath) {
+            return 2;
+        }
         co.out_path = objpath;
     } else {
         co.out_path = o.out;
@@ -3033,7 +3067,11 @@ fn link_wasm_ld(o: *mut Options, objpath: []u8, rc: *mut i32) i32 {
                 _ = u.unlink(u.cz(objpath));
                 return fatal(o.json, "E9003", "cannot find clang to compile C sources for wasm");
             }
-            let cobj = u.f3("%s.c%s.%s.o", o.out, u.zdec(k), u.idec(u.getpid()));
+            let cobj = build_tmp_file(o, u.f2("w%s.%s.o", u.zdec(k), u.unique_suffix()));
+            if u.isnos(cobj) {
+                _ = u.unlink(u.cz(objpath));
+                return 2;
+            }
             let mut cv = u.List.[[]u8].empty();
             cv.push(clang);
             cv.push(u.pick(ty.g_target.ptr_bits == 64, "--target=wasm64-unknown-unknown",
@@ -3095,7 +3133,10 @@ fn link_cc(o: *mut Options, objpath: []u8, rc: *mut i32) i32 {
     if tg.g_arch == tg.ARCH_A64 {
         machine = elf.EM_AARCH64;
     }
-    let stub_path = u.cat2(objpath, ".stubs.o");
+    let stub_path = build_tmp_file(o, u.f1("stubs.%s.o", u.unique_suffix()));
+    if u.isnos(stub_path) {
+        return 2;
+    }
     if not u.write_file(stub_path, elf.write(lstub.build(machine, false))) {
         dg.emit_fatal(o.json, "E9004", u.f1("cannot write %s", stub_path));
         return 1;
@@ -3112,7 +3153,14 @@ fn link_cc(o: *mut Options, objpath: []u8, rc: *mut i32) i32 {
             let d = u.read_file_heap(inp);
             if not u.isnos(d) and ep.is_packed(d) {
                 let x = ep.unpack(d);
-                let tmp = u.f2("%s.u%s.o", objpath, u.zdec(unpacked.len));
+                let tmp = build_tmp_file(o, u.f2("u%s.%s.o", u.zdec(unpacked.len), u.unique_suffix()));
+                if u.isnos(tmp) {
+                    u.free_heap(d);
+                    if not u.isnos(x) {
+                        u.free_heap(x);
+                    }
+                    return 2;
+                }
                 if u.isnos(x) or not u.write_file(tmp, x) {
                     dg.emit_fatal(o.json, "E9004", u.f1("cannot unpack %s", inp));
                     return 1;
@@ -3186,6 +3234,7 @@ fn driver(args: [][]u8) i32 {
         return run_new(args[2..]);
     }
     if u.str_eq(cmd, "doc") {
+        pkg.g_no_fetch = true;
         return doc.run_doc(args[2..], find_std(args[0]));
     }
     return compile(args);
