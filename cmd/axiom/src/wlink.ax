@@ -33,17 +33,6 @@ struct Ref {
     sym: u32,
 }
 
-let mut units_p: *mut *mut wo.Unit = @ptr_from_int(*mut *mut wo.Unit, 0);
-let mut nunits: usize = 0;
-let mut defs: u.SymMap.[*mut Ref] = u.SymMap.[*mut Ref].{ keys: @ptr_from_int(*mut usize, 0),
-                                                          vals: @ptr_from_int(*mut *mut Ref, 0), cap: 0, len: 0 };
-let mut failed: bool = false;
-
-fn err(msg: []u8) void {
-    u.eprint(u.f1("axiom: link error: %s\n", msg));
-    failed = true;
-}
-
 // Per unit: final function index of each unit function index (imports and
 // definitions), liveness of definitions and segments, segment addresses.
 struct UnitMap {
@@ -58,14 +47,103 @@ struct UnitMap {
     eidx: []mut i64,    // element segment -> its final index
 }
 
-let mut maps_p: *mut UnitMap = @ptr_from_int(*mut UnitMap, 0);
+struct Imp {
+    module: []u8,
+    name: []u8,
+    ty: u32,
+}
+
+// Tags (the exception-handling extension): the units' definitions that are
+// live, after the imports of the host's (undefined tags of an explicit
+// module); longjmp's, __axc_longjmp_tag, is longjmp_unit's. A tag's final
+// index.
+struct TagImp {
+    module: []u8,
+    name: []u8,
+    ty: u32,
+}
+
+// Per-link state (reset cleanly at the start of every link call).
+struct LinkCtx {
+    units_p: *mut *mut wo.Unit,
+    nunits: usize,
+    defs: u.SymMap.[*mut Ref],
+    failed: bool,
+    maps_p: *mut UnitMap,
+    work: u.List.[Ref],
+    types: u.List.[[]u8],
+    imports: u.List.[Imp],
+    table: u.List.[u32],
+    table_slot: u.SymMap.[u32],
+    tag_imps: u.List.[TagImp],
+    tag_types: u.List.[u32],
+    pages_addr: u64,
+    gbase: i64,
+    stack_limit_gidx: i64,
+    ctors_unit: i64,
+    body_offs: u.List.[u64],
+    body_sizes: u.List.[u64],
+    MERGED: [11]bn.Bytes,
+}
+
+fn new_ctx() LinkCtx {
+    return LinkCtx.{
+        units_p: @ptr_from_int(*mut *mut wo.Unit, 0),
+        nunits: 0,
+        defs: u.SymMap.[*mut Ref].{ keys: u.nil.[usize](), vals: u.nil.[*mut Ref](), cap: 0, len: 0 },
+        failed: false,
+        maps_p: @ptr_from_int(*mut UnitMap, 0),
+        work: u.List.[Ref].empty(),
+        types: u.List.[[]u8].empty(),
+        imports: u.List.[Imp].empty(),
+        table: u.List.[u32].empty(),
+        table_slot: u.SymMap.[u32].{ keys: u.nil.[usize](), vals: u.nil.[u32](), cap: 0, len: 0 },
+        tag_imps: u.List.[TagImp].empty(),
+        tag_types: u.List.[u32].empty(),
+        pages_addr: 0,
+        gbase: 0,
+        stack_limit_gidx: -1,
+        ctors_unit: -1,
+        body_offs: u.List.[u64].empty(),
+        body_sizes: u.List.[u64].empty(),
+        MERGED: [bn.Bytes.{ b: u.List.[u8].{ data: @ptr_from_int(*mut u8, 0), len: 0, cap: 0 } }; 11],
+    };
+}
+
+let mut C: LinkCtx = LinkCtx.{
+    units_p: @ptr_from_int(*mut *mut wo.Unit, 0),
+    nunits: 0,
+    defs: u.SymMap.[*mut Ref].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut *mut Ref, 0), cap: 0,
+                                len: 0 },
+    failed: false,
+    maps_p: @ptr_from_int(*mut UnitMap, 0),
+    work: u.List.[Ref].{ data: @ptr_from_int(*mut Ref, 0), len: 0, cap: 0 },
+    types: u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 },
+    imports: u.List.[Imp].{ data: @ptr_from_int(*mut Imp, 0), len: 0, cap: 0 },
+    table: u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 },
+    table_slot: u.SymMap.[u32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut u32, 0), cap: 0, len: 0 },
+    tag_imps: u.List.[TagImp].{ data: @ptr_from_int(*mut TagImp, 0), len: 0, cap: 0 },
+    tag_types: u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 },
+    pages_addr: 0,
+    gbase: 0,
+    stack_limit_gidx: -1,
+    ctors_unit: -1,
+    body_offs: u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 },
+    body_sizes: u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 },
+    MERGED: [bn.Bytes.{ b: u.List.[u8].{ data: @ptr_from_int(*mut u8, 0), len: 0, cap: 0 } }; 11],
+};
+
+fn err(msg: []u8) void {
+    u.eprint(u.f1("axiom: link error: %s\n", msg));
+    C.failed = true;
+}
 
 fn U() []mut *mut wo.Unit {
-    return @slice_from_ptr(units_p, nunits);
+    return @slice_from_ptr(C.units_p, C.nunits);
 }
 
 fn MP() []mut UnitMap {
-    return @slice_from_ptr(maps_p, nunits);
+    return @slice_from_ptr(C.maps_p, C.nunits);
 }
 
 fn defined(s: *wo.Sym) bool {
@@ -81,7 +159,7 @@ fn resolve(ui: usize, si: u32) Ref {
         return Ref.{ un: @int_cast(i32, ui), sym: si };
     }
     if s.name.len > 0 {
-        let d = defs.get(u.intern(s.name));
+        let d = C.defs.get(u.intern(s.name));
         if u.notnil(d) {
             return d.*;
         }
@@ -93,7 +171,7 @@ fn resolve(ui: usize, si: u32) Ref {
 }
 
 fn collect_defs() void {
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for si in 0..un.syms.len {
             let s = un.syms.at(si);
@@ -101,7 +179,7 @@ fn collect_defs() void {
                 continue;
             }
             let k = u.intern(s.name);
-            let prev = defs.get(k);
+            let prev = C.defs.get(k);
             let weak = (s.flags & wo.F_WEAK) != 0;
             if u.notnil(prev) {
                 let ps = U()[@int_cast(usize, prev.un)].syms.at(@as(usize, prev.sym));
@@ -117,13 +195,12 @@ fn collect_defs() void {
             let r = u.new.[Ref]();
             r.un = @int_cast(i32, ui);
             r.sym = @int_cast(u32, si);
-            defs.put(k, r);
+            C.defs.put(k, r);
         }
     }
 }
 
 // Liveness: a work list of (unit, symbol) references.
-let mut work: u.List.[Ref] = u.List.[Ref].{ data: @ptr_from_int(*mut Ref, 0), len: 0, cap: 0 };
 
 fn mark(ui: usize, si: u32) void {
     let r = resolve(ui, si);
@@ -137,7 +214,7 @@ fn mark(ui: usize, si: u32) void {
         let di = @as(usize, s.index) - un.fimports.len;
         if not mp.flive[di] {
             mp.flive[di] = true;
-            work.push(Ref.{ un: r.un, sym: @int_cast(u32, di) });
+            C.work.push(Ref.{ un: r.un, sym: @int_cast(u32, di) });
         }
     } else if s.kind == wo.SYM_TAG {
         let di = @as(usize, s.index) - un.timports.len;
@@ -146,7 +223,7 @@ fn mark(ui: usize, si: u32) void {
         let sg = @as(usize, s.seg);
         if not mp.slive[sg] {
             mp.slive[sg] = true;
-            work.push(Ref.{ un: -2 - r.un, sym: @int_cast(u32, sg) });
+            C.work.push(Ref.{ un: -2 - r.un, sym: @int_cast(u32, sg) });
         }
     }
 }
@@ -161,7 +238,7 @@ fn mark_relocs(ui: usize, rs: *u.List.[wo.Reloc]) void {
 }
 
 fn liveness(o: *Options) void {
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for si in 0..un.syms.len {
             let s = un.syms.at(si);
@@ -189,8 +266,8 @@ fn liveness(o: *Options) void {
             mark(ui, un.start - 1);
         }
     }
-    while work.len > 0 {
-        let w = work.pop();
+    while C.work.len > 0 {
+        let w = C.work.pop();
         if w.un >= 0 {
             let ui = @int_cast(usize, w.un);
             mark_relocs(ui, &U()[ui].funcs.get(@as(usize, w.sym)).relocs);
@@ -202,16 +279,6 @@ fn liveness(o: *Options) void {
 }
 
 // Final module state
-let mut types: u.List.[[]u8] = u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 };
-struct Imp {
-    module: []u8,
-    name: []u8,
-    ty: u32,
-}
-let mut imports: u.List.[Imp] = u.List.[Imp].{ data: @ptr_from_int(*mut Imp, 0), len: 0, cap: 0 };
-let mut table: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 };  // slot -> function
-let mut table_slot: u.SymMap.[u32] = u.SymMap.[u32].{
-    keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut u32, 0), cap: 0, len: 0 };
 
 fn final_type(ui: usize, t: u32) u32 {
     return final_type_enc(U()[ui].types.get(@as(usize, t)));
@@ -231,27 +298,15 @@ fn func_index(ui: usize, si: u32) i64 {
 
 fn table_index(fi: i64) u32 {
     let k = u.addr_key(@int_cast(usize, fi) + 1);
-    let found = table_slot.get(k);
+    let found = C.table_slot.get(k);
     if found != 0 {
         return found;
     }
-    table.push(@truncate(u32, @bit_cast(u64, fi)));
-    let slot = @int_cast(u32, table.len);  // slot 0 is null
-    table_slot.put(k, slot);
+    C.table.push(@truncate(u32, @bit_cast(u64, fi)));
+    let slot = @int_cast(u32, C.table.len);  // slot 0 is null
+    C.table_slot.put(k, slot);
     return slot;
 }
-
-// Tags (the exception-handling extension): the units' definitions that are
-// live, after the imports of the host's (undefined tags of an explicit
-// module); longjmp's, __axc_longjmp_tag, is longjmp_unit's. A tag's final
-// index.
-struct TagImp {
-    module: []u8,
-    name: []u8,
-    ty: u32,
-}
-let mut tag_imps: u.List.[TagImp] = u.List.[TagImp].{ data: @ptr_from_int(*mut TagImp, 0), len: 0, cap: 0 };
-let mut tag_types: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 };  // defined: final types
 
 fn tag_index(ui: usize, si: u32) u64 {
     let s = U()[ui].syms.at(@as(usize, si));
@@ -275,9 +330,9 @@ fn tag_index(ui: usize, si: u32) u64 {
 // The tags' final indices: the host's imports, then the live definitions;
 // a reference's type must be its definition's.
 fn add_tags() void {
-    tag_imps.clear();
-    tag_types.clear();
-    for ui in 0..nunits {
+    C.tag_imps.clear();
+    C.tag_types.clear();
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for si in 0..un.syms.len {
             let s = un.syms.at(si);
@@ -288,8 +343,8 @@ fn add_tags() void {
             let im = un.timports.get(@as(usize, s.index));
             let ty = final_type(ui, im.ty);
             let mut found: i64 = -1;
-            for k in 0..tag_imps.len {
-                let x = tag_imps.get(k);
+            for k in 0..C.tag_imps.len {
+                let x = C.tag_imps.get(k);
                 if u.str_eq(x.module, im.module) and u.str_eq(x.name, im.name) {
                     found = @int_cast(i64, k);
                     if x.ty != ty {
@@ -298,23 +353,23 @@ fn add_tags() void {
                 }
             }
             if found < 0 {
-                tag_imps.push(TagImp.{ module: im.module, name: im.name, ty: ty });
-                found = @int_cast(i64, tag_imps.len - 1);
+                C.tag_imps.push(TagImp.{ module: im.module, name: im.name, ty: ty });
+                found = @int_cast(i64, C.tag_imps.len - 1);
             }
             MP()[ui].tidx[@as(usize, s.index)] = found;
         }
     }
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for di in 0..un.tags.len {
             if MP()[ui].tlive[di] {
-                MP()[ui].tidx[un.timports.len + di] = @int_cast(i64, tag_imps.len + tag_types.len);
-                tag_types.push(final_type(ui, un.tags.get(di)));
+                MP()[ui].tidx[un.timports.len + di] = @int_cast(i64, C.tag_imps.len + C.tag_types.len);
+                C.tag_types.push(final_type(ui, un.tags.get(di)));
             }
         }
     }
     // (an import of a tag another unit defines: the same type)
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for si in 0..un.syms.len {
             let s = un.syms.at(si);
@@ -385,14 +440,13 @@ fn jump_func(un: *mut wo.Unit, name: []u8, ty: u32, wide: bool, tag: u32) void {
 // The address of the word __axiom_memory_pages (the memory's size in pages
 // as the threads have grown it; wasm.ax, "A thread's view of a growing
 // shared memory"), after the data.
-let mut pages_addr: u64 = 0;
 
 fn data_addr(ui: usize, si: u32) u64 {
     let r = resolve(ui, si);
     if r.un < 0 {
         let s = U()[ui].syms.at(@as(usize, si));
         if u.str_eq(s.name, "__axiom_memory_pages") {
-            return pages_addr;
+            return C.pages_addr;
         }
         if (s.flags & wo.F_WEAK) == 0 {
             err(u.f1("undefined symbol '%s'", s.name));
@@ -405,18 +459,17 @@ fn data_addr(ui: usize, si: u32) u64 {
 }
 
 // (the number of the host's globals, before the stack pointer's)
-let mut gbase: i64 = 0;
-let mut stack_limit_gidx: i64 = -1;
 
 fn global_index(ui: usize, si: u32) i64 {
     let s = U()[ui].syms.at(@as(usize, si));
     if u.str_eq(s.name, "__stack_pointer") {
-        return gbase;
+        return C.gbase;
     }
     let r = resolve(ui, si);
     if r.un < 0 {
-        if u.str_eq(s.name, "axiom.stack_limit") and ((s.flags & wo.F_EXPLICIT_NAME) == 0) and (stack_limit_gidx >= 0) {
-            return stack_limit_gidx;
+        if u.str_eq(s.name, "axiom.stack_limit") and ((s.flags & wo.F_EXPLICIT_NAME) == 0) and
+           (C.stack_limit_gidx >= 0) {
+            return C.stack_limit_gidx;
         }
         let x = MP()[ui].gidx[@as(usize, s.index)];
         if (x < 0) or ((s.flags & wo.F_EXPLICIT_NAME) == 0) {
@@ -535,15 +588,15 @@ struct Mod {
 }
 
 pub fn link(us0: []mut *mut wo.Unit, o: *Options) []u8 {
+    C = new_ctx();
     let us = with_ctors_unit(us0);
-    units_p = us.ptr;
-    nunits = us.len;
-    failed = false;
+    C.units_p = us.ptr;
+    C.nunits = us.len;
     collect_defs();
     null_stubs();
     new_maps();
     liveness(o);
-    if failed {
+    if C.failed {
         return u.nosym();
     }
     let w64 = (us.len > 0) and us[0].wasm64;
@@ -555,7 +608,7 @@ pub fn link(us0: []mut *mut wo.Unit, o: *Options) []u8 {
                       ex_funcs: u.List.[i64].empty(), ex_kinds: u.List.[u8].empty(), start: -1,
                       init_body: bn.new_bytes() };
     add_imports();
-    m.nimp = imports.len;
+    m.nimp = C.imports.len;
     number_funcs(&mut m);
     ctors_body();
     if not lay_out_memory(&mut m, o) {
@@ -566,14 +619,14 @@ pub fn link(us0: []mut *mut wo.Unit, o: *Options) []u8 {
     add_elems(&mut m);
     relocate(&mut m);
     add_exports(&mut m);
-    if failed {
+    if C.failed {
         return u.nosym();
     }
     if (o.shared_memory and (m.segs.len > 0)) or (m.starts.len > 0) {
         init_function(&mut m, o.shared_memory and (m.segs.len > 0));
     }
     let res = emit(&mut m, o);
-    if failed {
+    if C.failed {
         return u.nosym();
     }
     return res;
@@ -588,11 +641,10 @@ pub fn link(us0: []mut *mut wo.Unit, o: *Options) []u8 {
 // to them (liveness).
 // -----------------------------------------------------------------------------
 let CTORS_NAME: []u8 = "__wasm_call_ctors";
-let mut ctors_unit: i64 = -1;  // the unit defining __wasm_call_ctors, -1: none
 
 // The units, and the linker's own defining __wasm_call_ctors when needed.
 fn with_ctors_unit(us: []mut *mut wo.Unit) []mut *mut wo.Unit {
-    ctors_unit = -1;
+    C.ctors_unit = -1;
     let mut need = false;
     for un in us {
         if un.inits.len > 0 {
@@ -624,19 +676,19 @@ fn with_ctors_unit(us: []mut *mut wo.Unit) []mut *mut wo.Unit {
         out[i] = us[i];
     }
     out[us.len] = cu;
-    ctors_unit = @bit_cast(i64, @as(u64, us.len));
+    C.ctors_unit = @bit_cast(i64, @as(u64, us.len));
     return out;
 }
 
 // __wasm_call_ctors's body, once the functions are numbered: a call of each
 // constructor (live: liveness marks them), by priority.
 fn ctors_body() void {
-    if ctors_unit < 0 {
+    if C.ctors_unit < 0 {
         return;
     }
     let mut es = u.List.[u64].empty();  // priority << 32 | order
     let mut fs = u.List.[i64].empty();
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for x in un.inits.items() {
             es.push(((x >> 32) << 32) | @as(u64, es.len));
@@ -644,7 +696,7 @@ fn ctors_body() void {
         }
     }
     u.sort.[u64](es.items_mut(), cmp_u64);
-    let f = U()[@int_cast(usize, ctors_unit)].funcs.get(0);
+    let f = U()[@int_cast(usize, C.ctors_unit)].funcs.get(0);
     f.body.free();
     f.body = bn.new_bytes();
     f.body.u8_(0);
@@ -678,7 +730,7 @@ const F_NULL_STUB: u32 = 0x4000_0000;
 // traps (`unreachable`), as the tool conventions' linkers make one. (Weak
 // data nothing defines is at address 0: data_addr.)
 fn null_stubs() void {
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for si in 0..un.syms.len {
             let s = un.syms.at_mut(si);
@@ -702,8 +754,8 @@ fn null_stubs() void {
 
 // Each unit's maps, empty.
 fn new_maps() void {
-    maps_p = u.newn.[UnitMap](nunits + 1).ptr;
-    for ui in 0..nunits {
+    C.maps_p = u.newn.[UnitMap](C.nunits + 1).ptr;
+    for ui in 0..C.nunits {
         let un = U()[ui];
         let mp = &mut MP()[ui];
         mp.fidx = u.newn.[i64](un.fimports.len + un.funcs.len + 1);
@@ -726,7 +778,7 @@ fn new_maps() void {
 
 // Function imports: unresolved undefined function symbols.
 fn add_imports() void {
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for si in 0..un.syms.len {
             let s = un.syms.at(si);
@@ -743,15 +795,15 @@ fn add_imports() void {
             }
             // one import per (module, name)
             let mut found: i64 = -1;
-            for k in 0..imports.len {
-                let x = imports.get(k);
+            for k in 0..C.imports.len {
+                let x = C.imports.get(k);
                 if u.str_eq(x.module, imp.module) and u.str_eq(x.name, imp.name) {
                     found = @int_cast(i64, k);
                 }
             }
             if found < 0 {
-                imports.push(Imp.{ module: imp.module, name: imp.name, ty: final_type(ui, imp.ty) });
-                found = @int_cast(i64, imports.len - 1);
+                C.imports.push(Imp.{ module: imp.module, name: imp.name, ty: final_type(ui, imp.ty) });
+                found = @int_cast(i64, C.imports.len - 1);
             }
             MP()[ui].fidx[@as(usize, s.index)] = found;
         }
@@ -761,7 +813,7 @@ fn add_imports() void {
 // The defined, live functions' indexes (after the imports).
 fn number_funcs(m: *mut Mod) void {
     m.nfunc = @int_cast(i64, m.nimp);
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for di in 0..un.funcs.len {
             if MP()[ui].flive[di] {
@@ -780,7 +832,7 @@ fn lay_out_memory(m: *mut Mod, o: *Options) bool {
     let mut addr: u64 = (o.stack_size + 15) & ~@as(u64, 15);
     m.stack_top = addr;
     let mut np: i64 = 0;
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for si in 0..un.segs.len {
             if not MP()[ui].slive[si] {
@@ -803,8 +855,8 @@ fn lay_out_memory(m: *mut Mod, o: *Options) bool {
     if o.shared_memory {
         addr = m.flag_addr + 4;
     }
-    pages_addr = (addr + 7) & ~@as(u64, 7);
-    addr = pages_addr + 8;
+    C.pages_addr = (addr + 7) & ~@as(u64, 7);
+    addr = C.pages_addr + 8;
     let data_end = (addr + 15) & ~@as(u64, 15);
     if not m.w64 and (data_end > 0x1_0000_0000) {
         // (the globals together fit an object, E0473, but not with a stack this large)
@@ -823,8 +875,8 @@ fn lay_out_memory(m: *mut Mod, o: *Options) bool {
 // have its definition's type and mutability; an initial value of
 // global.get is the host's global, or an immutable constant global's value.
 fn add_globals(m: *mut Mod) void {
-    stack_limit_gidx = -1;
-    for ui in 0..nunits {
+    C.stack_limit_gidx = -1;
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for si in 0..un.syms.len {
             let s = un.syms.at(si);
@@ -851,16 +903,16 @@ fn add_globals(m: *mut Mod) void {
             MP()[ui].gidx[@as(usize, s.index)] = found;
         }
     }
-    gbase = @int_cast(i64, m.gimps.len);
+    C.gbase = @int_cast(i64, m.gimps.len);
     m.globals.push(wo.Global.{ vt: u.pick(m.w64, "\x7e", "\x7f")[0], mutable: true, init: 0, ik: wo.GI_CONST, hi: 0 });
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for gi in 0..un.globals.len {
-            MP()[ui].gidx[un.gimports.len + gi] = gbase + @int_cast(i64, m.globals.len);
+            MP()[ui].gidx[un.gimports.len + gi] = C.gbase + @int_cast(i64, m.globals.len);
             m.globals.push(un.globals.get(gi));
         }
     }
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for si in 0..un.syms.len {
             let s = un.syms.at(si);
@@ -870,19 +922,19 @@ fn add_globals(m: *mut Mod) void {
                 if m.stack_top > 1024 {
                     lim = 1024;
                 }
-                stack_limit_gidx = gbase + @int_cast(i64, m.globals.len);
+                C.stack_limit_gidx = C.gbase + @int_cast(i64, m.globals.len);
                 m.globals.push(
                     wo.Global.{ vt: u.pick(m.w64, "\x7e", "\x7f")[0], mutable: true, init: @bit_cast(i64, lim),
                                 ik: wo.GI_CONST, hi: 0 });
                 break;
             }
         }
-        if stack_limit_gidx >= 0 {
+        if C.stack_limit_gidx >= 0 {
             break;
         }
     }
     // (declarations against definitions)
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for si in 0..un.syms.len {
             let s = un.syms.at(si);
@@ -894,7 +946,7 @@ fn add_globals(m: *mut Mod) void {
                 continue;
             }
             let im = un.gimports.get(@as(usize, s.index));
-            let gi = global_index(ui, @int_cast(u32, si)) - gbase;
+            let gi = global_index(ui, @int_cast(u32, si)) - C.gbase;
             let d = m.globals.get(@int_cast(usize, gi));
             if (@as(u32, d.vt) != im.ty) or (d.mutable != im.mutable) {
                 err(u.f1("global '%s' is declared with another type or mutability than its definition's", s.name));
@@ -903,7 +955,7 @@ fn add_globals(m: *mut Mod) void {
     }
     // (initial values of global.get: the unit's import number init)
     let mut k: usize = 1;
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for gi in 0..un.globals.len {
             let g = m.globals.at_mut(k);
@@ -923,12 +975,12 @@ fn add_globals(m: *mut Mod) void {
                 continue;
             }
             let x = global_index(ui, @truncate(u32, @bit_cast(u64, si)));
-            if x < gbase {
+            if x < C.gbase {
                 g.init = x;
                 continue;
             }
-            let d = m.globals.get(@int_cast(usize, x - gbase));
-            if d.mutable or (d.ik == wo.GI_GET) or (x == gbase) {
+            let d = m.globals.get(@int_cast(usize, x - C.gbase));
+            if d.mutable or (d.ik == wo.GI_GET) or (x == C.gbase) {
                 err(u.f1("a global's initial value is global '%s', which is not an immutable constant",
                          un.syms.at(@truncate(usize, @bit_cast(u64, si))).name));
                 continue;
@@ -949,7 +1001,7 @@ struct Elem {
 }
 
 fn add_elems(m: *mut Mod) void {
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for ei in 0..un.elems.len {
             let e = un.elems.get(ei);
@@ -993,7 +1045,7 @@ fn relocate(m: *mut Mod) void {
         apply(ui, &mut b, &f.relocs, m.w64);
         m.bodies.push(b);
     }
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for si in 0..un.segs.len {
             if not MP()[ui].slive[si] {
@@ -1043,7 +1095,7 @@ fn relocate(m: *mut Mod) void {
 // The units' exports (the first of each name): of live functions, of
 // globals, of live tags.
 fn add_exports(m: *mut Mod) void {
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         for k in 0..un.exports.len {
             let e = un.exports.get(k);
@@ -1140,9 +1192,9 @@ fn emit(m: *mut Mod, o: *Options) []u8 {
     out.u32_(1);
     // type
     let mut c = bn.new_bytes();
-    c.uleb(@as(u64, types.len));
-    for i in 0..types.len {
-        c.put(types.get(i));
+    c.uleb(@as(u64, C.types.len));
+    for i in 0..C.types.len {
+        c.put(C.types.get(i));
     }
     section(&mut out, 1, &mut c);
     c = import_section(m, o);
@@ -1166,8 +1218,8 @@ fn emit(m: *mut Mod, o: *Options) []u8 {
     c.uleb(1);
     c.u8_(0x70);
     c.u8_(1);
-    c.uleb(@as(u64, table.len) + 1);
-    c.uleb(@as(u64, table.len) + 1);
+    c.uleb(@as(u64, C.table.len) + 1);
+    c.uleb(@as(u64, C.table.len) + 1);
     section(&mut out, 4, &mut c);
     // memory
     if not o.shared_memory {
@@ -1182,10 +1234,10 @@ fn emit(m: *mut Mod, o: *Options) []u8 {
         section(&mut out, 5, &mut c);
     }
     // tag
-    if tag_types.len > 0 {
+    if C.tag_types.len > 0 {
         c = bn.new_bytes();
-        c.uleb(@as(u64, tag_types.len));
-        for t in tag_types.items() {
+        c.uleb(@as(u64, C.tag_types.len));
+        for t in C.tag_types.items() {
             c.u8_(0);
             c.uleb(@as(u64, t));
         }
@@ -1231,7 +1283,7 @@ fn emit(m: *mut Mod, o: *Options) []u8 {
         section(&mut out, 8, &mut c);
     }
     // elem: file-scope asm's segments, then the table's slots 1..n
-    let ne = m.elems.len + @as(usize, table.len > 0);
+    let ne = m.elems.len + @as(usize, C.table.len > 0);
     if ne > 0 {
         c = bn.new_bytes();
         c.uleb(@as(u64, ne));
@@ -1243,14 +1295,14 @@ fn emit(m: *mut Mod, o: *Options) []u8 {
                 c.uleb(@bit_cast(u64, f));
             }
         }
-        if table.len > 0 {
+        if C.table.len > 0 {
             c.uleb(0);
             c.u8_(0x41);
             c.sleb(1);
             c.u8_(0x0b);
-            c.uleb(@as(u64, table.len));
-            for i in 0..table.len {
-                c.uleb(@as(u64, table.get(i)));
+            c.uleb(@as(u64, C.table.len));
+            for i in 0..C.table.len {
+                c.uleb(@as(u64, C.table.get(i)));
             }
         }
         section(&mut out, 9, &mut c);
@@ -1277,13 +1329,13 @@ fn emit(m: *mut Mod, o: *Options) []u8 {
 // The function imports, and a shared memory's.
 fn import_section(m: *Mod, o: *Options) bn.Bytes {
     let mut c = bn.new_bytes();
-    let mut nimports = imports.len + m.gimps.len + tag_imps.len;
+    let mut nimports = C.imports.len + m.gimps.len + C.tag_imps.len;
     if o.shared_memory {
         nimports += 1;
     }
     c.uleb(@as(u64, nimports));
-    for i in 0..imports.len {
-        let x = imports.get(i);
+    for i in 0..C.imports.len {
+        let x = C.imports.get(i);
         c.name(x.module);
         c.name(x.name);
         c.u8_(0);
@@ -1296,7 +1348,7 @@ fn import_section(m: *Mod, o: *Options) bn.Bytes {
         c.u8_(@truncate(u8, x.ty));
         c.u8_(@truncate(u8, x.ty >> 8));
     }
-    for x in tag_imps.items() {
+    for x in C.tag_imps.items() {
         c.name(x.module);
         c.name(x.name);
         c.u8_(4);
@@ -1326,20 +1378,20 @@ fn import_section(m: *Mod, o: *Options) bn.Bytes {
 fn code_section(m: *mut Mod, ndef: usize) bn.Bytes {
     let mut c = bn.new_bytes();
     c.uleb(@as(u64, ndef));
-    body_offs.clear();
-    body_sizes.clear();
+    C.body_offs.clear();
+    C.body_sizes.clear();
     for k in 0..m.bodies.len {
         let b = m.bodies.at_mut(k);
         c.uleb(@as(u64, b.len()));
-        body_offs.push(@as(u64, c.len()));
-        body_sizes.push(@as(u64, b.len()));
+        C.body_offs.push(@as(u64, c.len()));
+        C.body_sizes.push(@as(u64, b.len()));
         c.put(b.view());
         b.free();
     }
     if m.start >= 0 {
         c.uleb(@as(u64, m.init_body.len()));
-        body_offs.push(@as(u64, c.len()));  // (the start function's, last: debug_sections)
-        body_sizes.push(@as(u64, m.init_body.len()));
+        C.body_offs.push(@as(u64, c.len()));  // (the start function's, last: debug_sections)
+        C.body_sizes.push(@as(u64, m.init_body.len()));
         c.put(m.init_body.view());
     }
     return c;
@@ -1384,11 +1436,9 @@ fn data_section(m: *mut Mod, o: *Options) bn.Bytes {
 // module; no call frame information (WebAssembly has no machine stack to
 // describe).
 // -----------------------------------------------------------------------------
-let mut body_offs: u.List.[u64] = u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 };
-let mut body_sizes: u.List.[u64] = u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 };
 
 fn body_addr(k: u32) u64 {
-    return body_offs.get(@as(usize, k));
+    return C.body_offs.get(@as(usize, k));
 }
 
 // The debug sections: each unit's own DWARF (DEBUG_FULL: wobj.ax's
@@ -1414,10 +1464,10 @@ fn debug_sections(out: *mut bn.Bytes, m: *Mod, code_size: u64) void {
         asz = 8;
     }
     for k in 0..dw.NSEC {
-        MERGED[k] = bn.new_bytes();
+        C.MERGED[k] = bn.new_bytes();
     }
     // the units' own
-    for ui in 0..nunits {
+    for ui in 0..C.nunits {
         let un = U()[ui];
         if un.dbg.len == 0 {
             continue;
@@ -1428,8 +1478,8 @@ fn debug_sections(out: *mut bn.Bytes, m: *Mod, code_size: u64) void {
             let fi = MP()[ui].fidx[un.fimports.len + di];
             if fi >= 0 {
                 let k = @int_cast(usize, fi) - m.nimp;
-                lo = @min(lo, body_offs.get(k));
-                hi = @max(hi, body_offs.get(k) + body_sizes.get(k));
+                lo = @min(lo, C.body_offs.get(k));
+                hi = @max(hi, C.body_offs.get(k) + C.body_sizes.get(k));
             }
         }
         if hi > 0 {
@@ -1443,7 +1493,7 @@ fn debug_sections(out: *mut bn.Bytes, m: *Mod, code_size: u64) void {
     d.lang = dw.lang();
     let mut lo: u64 = 0xffff_ffff_ffff_ffff;
     let mut hi: u64 = 0;
-    for k in 0..body_offs.len {
+    for k in 0..C.body_offs.len {
         let mut name = "axiom.start";
         let mut src: u32 = 0;
         let mut rows: []u64 = u.nil_slice.[u64]();
@@ -1458,10 +1508,10 @@ fn debug_sections(out: *mut bn.Bytes, m: *Mod, code_size: u64) void {
             src = f.src;
             rows = f.lines.items();
         }
-        lo = @min(lo, body_offs.get(k));
-        hi = @max(hi, body_offs.get(k) + body_sizes.get(k));
+        lo = @min(lo, C.body_offs.get(k));
+        hi = @max(hi, C.body_offs.get(k) + C.body_sizes.get(k));
         let df = dw.Func.{ xcfi: u.nil_slice.[dw.XCfi](), sym: @int_cast(u32, k), name: name, external: false,
-                           size: body_sizes.get(k), src: src, rows: rows, scopes: u.nil_slice.[u64](),
+                           size: C.body_sizes.get(k), src: src, rows: rows, scopes: u.nil_slice.[u64](),
                            cfi: u.nil_slice.[u64](), regs: u.nil_slice.[u64](), irf: u.nil.[ir.Func](),
                            vars: u.nil_slice.[i64](), vlocs: u.nil_slice.[dloc.VLoc](), frame_local: -1,
                            calls: u.nil_slice.[dloc.CallSite]() };
@@ -1480,19 +1530,18 @@ fn debug_sections(out: *mut bn.Bytes, m: *Mod, code_size: u64) void {
         merge_dwarf(secs.items(), fxs.items(), -1, lo, hi, m);
     }
     for k in 0..dw.NSEC {
-        if MERGED[k].len() > 0 {
+        if C.MERGED[k].len() > 0 {
             let mut c = bn.new_bytes();
             c.name(dw.SEC_NAMES[k]);
-            c.put(MERGED[k].view());
+            c.put(C.MERGED[k].view());
             section(out, 0, &mut c);
         }
-        MERGED[k].free();
+        C.MERGED[k].free();
     }
     _ = code_size;
 }
 
 // The module's debug sections, as debug_sections builds them.
-let mut MERGED: [11]bn.Bytes = [bn.Bytes.{ b: u.List.[u8].{ data: @ptr_from_int(*mut u8, 0), len: 0, cap: 0 } }; 11];
 
 // Appends one unit's DWARF (its sections, by name, and its fixups) to the
 // module's, its fixups resolved: an address of a symbol of unit ui (ui < 0:
@@ -1509,8 +1558,8 @@ fn merge_dwarf(secs: []wo.DbgSec, fxs: []wo.DbgFix, ui: i64, lo: u64, hi: u64, m
         for k in 0..dw.NSEC {
             if u.str_eq(dw.SEC_NAMES[k], secs[j].name) {
                 at[j] = @int_cast(i64, k);
-                base[k] = @as(u64, MERGED[k].len());
-                MERGED[k].put(secs[j].data.view());
+                base[k] = @as(u64, C.MERGED[k].len());
+                C.MERGED[k].put(secs[j].data.view());
             }
         }
     }
@@ -1525,9 +1574,9 @@ fn merge_dwarf(secs: []wo.DbgSec, fxs: []wo.DbgFix, ui: i64, lo: u64, hi: u64, m
             if (@as(usize, x.sym) < dw.NSEC) and (at[@as(usize, x.sym)] >= 0) {
                 tb = base[@int_cast(usize, at[@as(usize, x.sym)])];
             }
-            MERGED[k].set_u32(off, (tb + @bit_cast(u64, x.addend)) & 0xffff_ffff);
+            C.MERGED[k].set_u32(off, (tb + @bit_cast(u64, x.addend)) & 0xffff_ffff);
         } else if x.kind == wo.DFX_SIZE {
-            put_n(&mut MERGED[k], off, @as(u64, x.sym), hi - lo);
+            put_n(&mut C.MERGED[k], off, @as(u64, x.sym), hi - lo);
         } else if x.kind == wo.DFX_ADDR {
             let mut a: u64 = 0xffff_ffff_ffff_ffff;
             if x.sym == dw.TEXT_SYM {
@@ -1535,7 +1584,7 @@ fn merge_dwarf(secs: []wo.DbgSec, fxs: []wo.DbgFix, ui: i64, lo: u64, hi: u64, m
             } else {
                 let mut w: u64 = 0xffff_ffff_ffff_ffff;
                 if ui < 0 {
-                    w = body_offs.get(@as(usize, x.sym));
+                    w = C.body_offs.get(@as(usize, x.sym));
                 } else {
                     w = sym_addr(@int_cast(usize, ui), x.sym, m);
                 }
@@ -1543,7 +1592,7 @@ fn merge_dwarf(secs: []wo.DbgSec, fxs: []wo.DbgFix, ui: i64, lo: u64, hi: u64, m
                     a = w +% @bit_cast(u64, x.addend);
                 }
             }
-            put_n(&mut MERGED[k], off, asz, a);
+            put_n(&mut C.MERGED[k], off, asz, a);
         }
     }
 }
@@ -1573,7 +1622,7 @@ fn sym_addr(ui: usize, si: u32, m: *Mod) u64 {
         if fi < 0 {
             return 0xffff_ffff_ffff_ffff;
         }
-        return body_offs.get(@int_cast(usize, fi) - m.nimp);
+        return C.body_offs.get(@int_cast(usize, fi) - m.nimp);
     }
     if (s.kind == wo.SYM_DATA) and ((s.flags & wo.F_UNDEFINED) == 0) and MP()[ui].slive[@as(usize, s.seg)] {
         return MP()[ui].saddr[@as(usize, s.seg)] + s.off;
@@ -1587,9 +1636,9 @@ fn name_section(m: *Mod) bn.Bytes {
     c.name("name");
     let mut sub = bn.new_bytes();
     sub.uleb(@as(u64, m.nimp + m.fbody.len));
-    for i in 0..imports.len {
+    for i in 0..C.imports.len {
         sub.uleb(@as(u64, i));
-        sub.name(imports.get(i).name);
+        sub.name(C.imports.get(i).name);
     }
     for k in 0..m.fbody.len {
         let r = m.fbody.get(k);
@@ -1604,13 +1653,13 @@ fn name_section(m: *Mod) bn.Bytes {
 }
 
 fn final_type_enc(enc: []u8) u32 {
-    for i in 0..types.len {
-        if u.str_eq(types.get(i), enc) {
+    for i in 0..C.types.len {
+        if u.str_eq(C.types.get(i), enc) {
             return @int_cast(u32, i);
         }
     }
-    types.push(enc);
-    return @int_cast(u32, types.len - 1);
+    C.types.push(enc);
+    return @int_cast(u32, C.types.len - 1);
 }
 
 fn pconst_b(b: *mut bn.Bytes, w64: bool, x: u64) void {

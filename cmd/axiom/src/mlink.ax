@@ -59,7 +59,6 @@ import "std/hash/sha2" as sha2;
 import "util.ax" as u;
 
 const EXEC_BASE: u64 = 0x1_0000_0000;  // an executable's address before sliding (a dynamic library's is 0)
-let mut image_base: u64 = 0x1_0000_0000;
 const PAGE: u64 = 0x4000;
 const CS_PAGE: u64 = 4096;  // the code signature hashes 4 KiB pages
 
@@ -79,14 +78,99 @@ struct Import {
     weak: bool,
 }
 
-let mut stubs: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 };    // gsym per stub
-let mut rebases: u.List.[u64] = u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 };  // __DATA offsets
-let mut binds: u.List.[Import] = u.List.[Import].{ data: @ptr_from_int(*mut Import, 0), len: 0, cap: 0 };
-// libraries beyond libSystem (ordinal 1), as install names: ordinal k + 2
-let mut dylibs: u.List.[[]u8] = u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 };
-// function name -> its library's ordinal (from axiom.import.* constants)
-let mut import_ord: u.SymMap.[u32] = u.SymMap.[u32].{
-    keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut u32, 0), cap: 0, len: 0 };
+// Per-link state (reset cleanly at the start of every link call).
+struct LinkCtx {
+    image_base: u64,
+    stubs: u.List.[u32],
+    rebases: u.List.[u64],
+    binds: u.List.[Import],
+    dylibs: u.List.[[]u8],
+    import_ord: u.SymMap.[u32],
+    flat: bool,
+    X64: bool,
+    text_addr: u64,
+    stub_addr: u64,
+    data_addr: u64,
+    data_off: u64,
+    got_addr: u64,
+    tls_addr: u64,
+    tls_filesz: u64,
+    tls_memsz: u64,
+    tls_align: u64,
+    tls_reported: u.SymMap.[i32],
+    unwind: bn.Bytes,
+    has_tlv: bool,
+    tlv_start: u64,
+    dylib_exports: u.List.[u32],
+    n_inputs: usize,
+    install_name: []u8,
+    unwind_addr: u64,
+    unwind_eh_end: u64,
+    unwind_pers: u.List.[u64],
+}
+
+fn new_ctx(x64: bool, is_dylib: bool, n_inputs: usize, out: []u8) LinkCtx {
+    return LinkCtx.{
+        image_base: u64_pick(is_dylib, 0, EXEC_BASE),
+        stubs: u.List.[u32].empty(),
+        rebases: u.List.[u64].empty(),
+        binds: u.List.[Import].empty(),
+        dylibs: u.List.[[]u8].empty(),
+        import_ord: u.SymMap.[u32].{ keys: u.nil.[usize](), vals: u.nil.[u32](), cap: 0, len: 0 },
+        flat: false,
+        X64: x64,
+        text_addr: 0,
+        stub_addr: 0,
+        data_addr: 0,
+        data_off: 0,
+        got_addr: 0,
+        tls_addr: 0,
+        tls_filesz: 0,
+        tls_memsz: 0,
+        tls_align: 1,
+        tls_reported: u.SymMap.[i32].{ keys: u.nil.[usize](), vals: u.nil.[i32](), cap: 0, len: 0 },
+        unwind: bn.new_bytes(),
+        has_tlv: false,
+        tlv_start: 0,
+        dylib_exports: u.List.[u32].empty(),
+        n_inputs: n_inputs,
+        install_name: u.cat2("@rpath/", u.basename(out)),
+        unwind_addr: 0,
+        unwind_eh_end: 0,
+        unwind_pers: u.List.[u64].empty(),
+    };
+}
+
+let mut C: LinkCtx = LinkCtx.{
+    image_base: EXEC_BASE,
+    stubs: u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 },
+    rebases: u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 },
+    binds: u.List.[Import].{ data: @ptr_from_int(*mut Import, 0), len: 0, cap: 0 },
+    dylibs: u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 },
+    import_ord: u.SymMap.[u32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut u32, 0), cap: 0, len: 0 },
+    flat: false,
+    X64: false,
+    text_addr: 0,
+    stub_addr: 0,
+    data_addr: 0,
+    data_off: 0,
+    got_addr: 0,
+    tls_addr: 0,
+    tls_filesz: 0,
+    tls_memsz: 0,
+    tls_align: 1,
+    tls_reported: u.SymMap.[i32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut i32, 0), cap: 0,
+                                   len: 0 },
+    unwind: bn.Bytes.{ b: u.List.[u8].{ data: @ptr_from_int(*mut u8, 0), len: 0, cap: 0 } },
+    has_tlv: false,
+    tlv_start: 0,
+    dylib_exports: u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 },
+    n_inputs: 0,
+    install_name: "",
+    unwind_addr: 0,
+    unwind_eh_end: 0,
+    unwind_pers: u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 },
+};
 
 /// The dynamic libraries given to the link (linkin.ax: their install names
 /// and exports), and the libraries named with -l that are not files here
@@ -97,55 +181,42 @@ pub let mut g_dylibs: u.List.[*mut mo.Dylib] = u.List.[*mut mo.Dylib].{ data: @p
 pub let mut g_by_name: u.List.[[]u8] = u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 };
 // a library is bound by name: the symbols of no library known are looked
 // up in all of them (BIND_SPECIAL_DYLIB_FLAT_LOOKUP)
-let mut flat: bool = false;
 const FLAT_LOOKUP: u32 = 0xfe;  // (the symbol table's DYNAMIC_LOOKUP_ORDINAL)
 
 /// Linking a dynamic library (--emit=shared): MH_DYLIB (dylib.ax).
 pub let mut g_dylib: bool = false;
 
-let mut X64: bool = false;  // linking x86-64 objects (else arm64 ones)
-
 // A stub's size: adrp, ldr, br; or jmp [rip + slot] and two int3s.
 fn stub_size() u64 {
-    if X64 {
+    if C.X64 {
         return 8;
     }
     return 12;
 }
 
 fn machine() u32 {
-    if X64 {
+    if C.X64 {
         return elf.EM_X86_64;
     }
     return elf.EM_AARCH64;
 }
 
 fn cpu_type() u64 {
-    if X64 {
+    if C.X64 {
         return 0x0100_0007;  // CPU_TYPE_X86_64
     }
     return 0x0100_000c;  // CPU_TYPE_ARM64
 }
 
 fn cpu_subtype() u64 {
-    if X64 {
+    if C.X64 {
         return 3;  // CPU_SUBTYPE_X86_64_ALL
     }
     return 0;  // CPU_SUBTYPE_ARM64_ALL
 }
 
-let mut text_addr: u64 = 0;
-let mut stub_addr: u64 = 0;
-let mut data_addr: u64 = 0;  // __DATA's address (and segment offsets from it)
-let mut data_off: u64 = 0;   // __DATA's file offset
-let mut got_addr: u64 = 0;
-let mut tls_addr: u64 = 0;  // the template's start
-let mut tls_filesz: u64 = 0;
-let mut tls_memsz: u64 = 0;
-let mut tls_align: u64 = 1;
-
 fn is_abs64(ty: u32) bool {
-    if X64 {
+    if C.X64 {
         return ty == elf.R_X86_64_64;
     }
     return ty == elf.R_AARCH64_ABS64;
@@ -179,9 +250,6 @@ fn def_class(oi: usize, si: u32) nl.SecClass {
     return nl.sec_cls.get(o)[@as(usize, @bit_cast(u32, sy.sec))];
 }
 
-let mut tls_reported: u.SymMap.[i32] = u.SymMap.[i32].{ keys: @ptr_from_int(*mut usize, 0),
-                                                        vals: @ptr_from_int(*mut i32, 0), cap: 0, len: 0 };
-
 // A reference of one thread-local scheme's code (TLVP: the platform's
 // descriptors; else the runtime's block of --macos-tls=fast) to a variable
 // of the other: an error, which says how to build the objects alike.
@@ -191,11 +259,11 @@ fn tls_scheme_check(oi: usize, si: u32, tlvp: bool) bool {
     let n = nl.objs.get(oi).syms.get(@as(usize, si)).name;
     // (once for each variable: its code has two relocations, high and low)
     let key = u.intern(n);
-    if tls_reported.get(key) != 0 {
+    if C.tls_reported.get(key) != 0 {
         return false;
     }
     if (tlvp and fast) or (not tlvp and not fast) {
-        tls_reported.put(key, 1);
+        C.tls_reported.put(key, 1);
     }
     if tlvp and fast {
         nl.err(u.f2("%s reaches thread-local '%s' by its descriptor, but it is one of --macos-tls=fast's: build that code with --macos-tls=platform",
@@ -242,9 +310,6 @@ fn macho_class(c: nl.SecClass) bool {
         else                                                     => { return false; }
     }
 }
-let mut unwind: bn.Bytes = bn.Bytes.{ b: u.List.[u8].{ data: @ptr_from_int(*mut u8, 0), len: 0, cap: 0 } };
-let mut has_tlv: bool = false;
-let mut tlv_start: u64 = 0;  // the template's
 
 // A section's place: read-only data that holds addresses goes in __DATA,
 // since dyld rebases (or binds) them.
@@ -353,13 +418,13 @@ fn dylib_ordinal(path: []u8) u32 {
     if (path.len == 0) or u.str_eq(path, "/usr/lib/libSystem.B.dylib") {
         return 1;
     }
-    for j in 0..dylibs.len {
-        if u.str_eq(dylibs.get(j), path) {
+    for j in 0..C.dylibs.len {
+        if u.str_eq(C.dylibs.get(j), path) {
             return @int_cast(u32, j) + 2;
         }
     }
-    dylibs.push(u.dup(path));
-    return @int_cast(u32, dylibs.len) + 1;
+    C.dylibs.push(u.dup(path));
+    return @int_cast(u32, C.dylibs.len) + 1;
 }
 
 // The libraries that extern blocks named (the functions of Windows DLLs
@@ -368,31 +433,31 @@ fn dylib_ordinal(path: []u8) u32 {
 // another library), and those named with -l only.
 fn collect_dylibs() void {
     for f in nl.extern_fns(nl.is_windows_dll).items() {
-        import_ord.put(u.intern(f.name), dylib_ordinal(dylib_path(f.lib)));
+        C.import_ord.put(u.intern(f.name), dylib_ordinal(dylib_path(f.lib)));
     }
     for lib in g_dylibs.items() {
         let ord = dylib_ordinal(lib.install);
         for n in lib.names.items() {
-            if import_ord.get(n) == 0 {
-                import_ord.put(n, ord);
+            if C.import_ord.get(n) == 0 {
+                C.import_ord.put(n, ord);
             }
         }
     }
-    flat = false;
+    C.flat = false;
     for n in g_by_name.items() {
         let path = dylib_path(n);
         if path.len > 0 {
             _ = dylib_ordinal(path);
-            flat = true;
+            C.flat = true;
         }
     }
 }
 
 // The ordinal of the library that exports name (without its underscore).
 fn ordinal_of(name: []u8) u32 {
-    let k = import_ord.get(u.intern(name));
+    let k = C.import_ord.get(u.intern(name));
     if k == 0 {
-        if flat {
+        if C.flat {
             return FLAT_LOOKUP;
         }
         return 1;
@@ -419,11 +484,11 @@ fn is_weak_bound(bname: []u8) bool {
 // with no library named is looked up dynamically so dyld binds it to 0 if
 // absent rather than demanding it from libSystem).
 fn bind_ordinal(bname: []u8, weak: bool) u32 {
-    let k = import_ord.get(u.intern(unbound_name(bname)));
+    let k = C.import_ord.get(u.intern(unbound_name(bname)));
     if k != 0 {
         return k;
     }
-    if flat or weak {
+    if C.flat or weak {
         return FLAT_LOOKUP;
     }
     return 1;
@@ -493,7 +558,7 @@ fn bound_name(name0: []u8) []u8 {
     if u.starts(name, "__axiom_libc_") {
         name = name[13..];
     }
-    if X64 {
+    if C.X64 {
         for f in INODE64_FNS {
             if u.str_eq(f, name) {
                 return u.f1("_%s$INODE64", name);
@@ -528,7 +593,7 @@ fn scan_relocs() void {
                     // library's, from its GOT slot
                     if is_import(oi, r.sym) {
                         let n = o.syms.get(@as(usize, r.sym)).name;
-                        if (import_ord.get(u.intern(n)) == 0) and not flat and
+                        if (C.import_ord.get(u.intern(n)) == 0) and not C.flat and
                            (r.ty != elf.R_AARCH64_AXIOM_TLVP_PAGEOFF) {
                             nl.err(u.f1("undefined thread-local '%s' (no library given to the link defines it)", n));
                         }
@@ -536,18 +601,18 @@ fn scan_relocs() void {
                     } else if r.ty != elf.R_AARCH64_AXIOM_TLVP_PAGEOFF {
                         _ = tls_scheme_check(oi, r.sym, true);
                     }
-                } else if (X64 and (r.ty == elf.R_X86_64_TPOFF32)) or (not X64 and nl.is_a64_tls(r.ty)) {
+                } else if (C.X64 and (r.ty == elf.R_X86_64_TPOFF32)) or (not C.X64 and nl.is_a64_tls(r.ty)) {
                     // (an offset in the runtime's block: the --macos-tls=fast code's)
                     _ = tls_scheme_check(oi, r.sym, false);
-                } else if nl.is_got_reloc(X64, r.ty) {
+                } else if nl.is_got_reloc(C.X64, r.ty) {
                     _ = nl.got_slot(oi, r.sym);
                 } else if is_import(oi, r.sym) {
-                    if nl.is_call_reloc(X64, r.ty) {
+                    if nl.is_call_reloc(C.X64, r.ty) {
                         _ = nl.got_slot(oi, r.sym);
                         let g = nl.gsyms.at_mut(@as(usize, @bit_cast(u32, nl.global_of(oi, r.sym))));
                         if g.stub < 0 {
-                            g.stub = @int_cast(i32, stubs.len);
-                            stubs.push(@bit_cast(u32, nl.global_of(oi, r.sym)));
+                            g.stub = @int_cast(i32, C.stubs.len);
+                            C.stubs.push(@bit_cast(u32, nl.global_of(oi, r.sym)));
                         }
                     } else if not is_abs64(r.ty) {
                         nl.err(u.f1("'%s' (from a library) cannot be referenced this way",
@@ -564,10 +629,10 @@ fn scan_relocs() void {
 // -----------------------------------------------------------------------------
 // File offset of an address in __TEXT or __DATA.
 fn file_of(addr: u64) u64 {
-    if addr >= data_addr {
-        return data_off + (addr - data_addr);
+    if addr >= C.data_addr {
+        return C.data_off + (addr - C.data_addr);
     }
-    return addr - image_base;
+    return addr - C.image_base;
 }
 
 // -----------------------------------------------------------------------------
@@ -575,11 +640,11 @@ fn file_of(addr: u64) u64 {
 // -----------------------------------------------------------------------------
 // An absolute address at p (in __DATA): dyld slides it.
 fn rebase_at(p: u64) void {
-    if p < data_addr {
+    if p < C.data_addr {
         nl.err("internal: an absolute address outside __DATA");
         return;
     }
-    rebases.push(p - data_addr);
+    C.rebases.push(p - C.data_addr);
 }
 
 fn apply_relocs(b: []mut u8) void {
@@ -601,27 +666,27 @@ fn apply_relocs(b: []mut u8) void {
                 }
                 if (cls == C_TLVD) and is_abs64(t) {
                     // a descriptor's offset of its variable in our block
-                    bn.w64(b, fo, (nl.sym_addr(oi, r.sym) +% @bit_cast(u64, r.addend)) -% tls_addr);
+                    bn.w64(b, fo, (nl.sym_addr(oi, r.sym) +% @bit_cast(u64, r.addend)) -% C.tls_addr);
                     continue;
                 }
                 if (cls == C_TLV) and ((r.off % 24) == 16) and is_abs64(t) {
                     // a descriptor's offset of its variable in the template
-                    bn.w64(b, fo, (nl.sym_addr(oi, r.sym) +% @bit_cast(u64, r.addend)) -% tlv_start);
+                    bn.w64(b, fo, (nl.sym_addr(oi, r.sym) +% @bit_cast(u64, r.addend)) -% C.tlv_start);
                     continue;
                 }
                 let imp = is_import(oi, r.sym);
                 let mut sv = nl.sym_addr(oi, r.sym);
-                if imp and nl.is_call_reloc(X64, t) {
+                if imp and nl.is_call_reloc(C.X64, t) {
                     let g = nl.gsyms.at(@as(usize, @bit_cast(u32, nl.global_of(oi, r.sym))));
-                    sv = stub_addr + (@as(u64, @bit_cast(u32, g.stub)) * stub_size());
+                    sv = C.stub_addr + (@as(u64, @bit_cast(u32, g.stub)) * stub_size());
                 }
                 if is_tlvp(t) {
                     tlvp_reloc(b, fo, p, t, oi, r.sym, imp, sv, r.addend);
                     continue;
                 }
-                if nl.is_got_reloc(X64, t) {
-                    let ga = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot(oi, r.sym))) * 8);
-                    if not X64 {
+                if nl.is_got_reloc(C.X64, t) {
+                    let ga = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot(oi, r.sym))) * 8);
+                    if not C.X64 {
                         nl.a64_got(b, fo, p, t, ga, r.addend);
                     } else if not imp and nl.x64_relax(b, fo, t) {
                         rel32(b, fo, p, sv +% @bit_cast(u64, r.addend));  // (lea of our own symbol)
@@ -634,8 +699,8 @@ fn apply_relocs(b: []mut u8) void {
                 if is_abs64(t) {
                     if imp {
                         let iname = import_name(oi, r.sym);
-                        binds.push(Import.{ seg_off: p - data_addr, name: iname, addend: r.addend,
-                                            weak: is_weak_bound(iname) });
+                        C.binds.push(Import.{ seg_off: p - C.data_addr, name: iname, addend: r.addend,
+                                              weak: is_weak_bound(iname) });
                         bn.w64(b, fo, 0);
                     } else {
                         rebase_at(p);
@@ -643,7 +708,7 @@ fn apply_relocs(b: []mut u8) void {
                     }
                     continue;
                 }
-                if X64 {
+                if C.X64 {
                     x64_reloc(b, fo, p, t, sa);
                     continue;
                 }
@@ -652,7 +717,7 @@ fn apply_relocs(b: []mut u8) void {
                 }
                 if nl.is_a64_tls(t) {
                     // the offset in the thread's block
-                    let v = @bit_cast(i64, sa -% tls_addr);
+                    let v = @bit_cast(i64, sa -% C.tls_addr);
                     nl.a64_tls(b, fo, t, v, v);
                 } else {
                     nl.err(u.f1("unsupported relocation type %s", u.udec(@as(u64, t))));
@@ -670,7 +735,7 @@ fn apply_relocs(b: []mut u8) void {
 fn tlvp_reloc(b: []mut u8, fo: u64, p: u64, t: u32, oi: usize, sym: u32, imp: bool, sv: u64, addend: i64) void {
     let mut target = sv;
     if imp {
-        target = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot(oi, sym))) * 8);
+        target = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot(oi, sym))) * 8);
     }
     if t == elf.R_X86_64_AXIOM_TLV {
         if not imp {
@@ -720,7 +785,7 @@ fn x64_reloc(b: []mut u8, fo: u64, p: u64, t: u32, sa: u64) void {
     } else if t == elf.R_X86_64_PC64 {
         bn.w64(b, fo, sa -% p);  // (a place-relative 8-byte address: __eh_frame's)
     } else if t == elf.R_X86_64_TPOFF32 {
-        let v = @bit_cast(i64, sa -% tls_addr);
+        let v = @bit_cast(i64, sa -% C.tls_addr);
         if (v < 0) or (v > 0x7fff_ffff) {
             nl.err("thread-local offset out of range");
         }
@@ -747,7 +812,7 @@ fn own_object() *mut elf.Obj {
     _ = elf.add_sym(o, elf.Sym.{ name: "ax_tls_info", sec: text, value: 0, size: 12, bind: elf.B_GLOBAL, ty: elf.T_FUNC,
                                  hidden: true, protected: false });
     let ts = o.secs.get(@int_cast(usize, text));
-    if X64 {
+    if C.X64 {
         let code: [8]u8 = [0x48, 0x8d, 0x05, 0, 0, 0, 0,  // lea rax, [rip + info]
                            0xc3];  // ret
         ts.data.put(code[..]);
@@ -899,10 +964,10 @@ fn export_trie() []u8 {
     let mut names = u.List.[[]u8].empty();
     let mut values = u.List.[u64].empty();
     if g_dylib {
-        for gi in dylib_exports.items() {
+        for gi in C.dylib_exports.items() {
             let g = nl.gsyms.get(@as(usize, gi));
             names.push(bound_name(g.name));
-            values.push(nl.sym_addr_in(@as(usize, @bit_cast(u32, g.obj)), g.sym) - image_base);
+            values.push(nl.sym_addr_in(@as(usize, @bit_cast(u32, g.obj)), g.sym) - C.image_base);
         }
     } else {
         names.push("__mh_execute_header");
@@ -987,21 +1052,18 @@ fn uleb_size(x: u64) u64 {
 // executable's header and main.
 fn n_extdef() u64 {
     if g_dylib {
-        return @as(u64, dylib_exports.len);
+        return @as(u64, C.dylib_exports.len);
     }
     return 2;
 }
 
 // A dynamic library's exports (see g_dylib), sorted by their Mach-O names.
-let mut dylib_exports: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 };
-let mut n_inputs: usize = 0;
-let mut install_name: []u8 = "";
 
 fn collect_exports() void {
-    dylib_exports = u.List.[u32].empty();
+    C.dylib_exports = u.List.[u32].empty();
     for gi in 0..nl.gsyms.len {
         let g = nl.gsyms.get(gi);
-        if (g.obj < 0) or (@as(usize, @bit_cast(u32, g.obj)) >= n_inputs) {
+        if (g.obj < 0) or (@as(usize, @bit_cast(u32, g.obj)) >= C.n_inputs) {
             continue;
         }
         let sy = nl.objs.get(@as(usize, @bit_cast(u32, g.obj))).syms.get(@as(usize, g.sym));
@@ -1009,9 +1071,9 @@ fn collect_exports() void {
            u.starts(sy.name, "__start_") or u.starts(sy.name, "__stop_") or (sy.ty == elf.T_TLS) {
             continue;
         }
-        dylib_exports.push(@truncate(u32, gi));
+        C.dylib_exports.push(@truncate(u32, gi));
     }
-    u.sort.[u32](dylib_exports.items_mut(), cmp_export);
+    u.sort.[u32](C.dylib_exports.items_mut(), cmp_export);
 }
 
 fn cmp_export(a: u32, b: u32) i32 {
@@ -1022,7 +1084,7 @@ fn cmp_export(a: u32, b: u32) i32 {
 // addresses).
 fn rebase_info() []u8 {
     let mut b = bn.new_bytes();
-    let rs = rebases.items_mut();
+    let rs = C.rebases.items_mut();
     u.sort.[u64](rs, cmp_u64);
     b.u8_(0x11);  // REBASE_OPCODE_SET_TYPE_IMM | REBASE_TYPE_POINTER
     b.u8_(0x20 | @truncate(u8, seg_data()));  // REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
@@ -1070,7 +1132,7 @@ fn bind_info() []u8 {
     let mut b = bn.new_bytes();
     b.u8_(0x51);  // BIND_OPCODE_SET_TYPE_IMM | BIND_TYPE_POINTER
     let mut ord: u32 = 0;
-    for x in binds.items() {
+    for x in C.binds.items() {
         let o = bind_ordinal(x.name, x.weak);
         if o != ord {
             ord = o;
@@ -1103,15 +1165,9 @@ fn bind_info() []u8 {
 
 // Links `inputs` into the executable `out`. 0: done; 1: errors (reported).
 pub fn link(inputs: []*mut elf.Obj, out: []u8) i32 {
-    X64 = (inputs.len > 0) and (inputs[0].machine == elf.EM_X86_64);
-    image_base = u64_pick(g_dylib, 0, EXEC_BASE);
-    install_name = u.cat2("@rpath/", u.basename(out));
-    n_inputs = inputs.len;
+    C = new_ctx((inputs.len > 0) and (inputs[0].machine == elf.EM_X86_64), g_dylib, inputs.len, out);
     nl.begin(inputs);
-    nl.g_gc_exports = g_dylib;  // (--gc-sections: a library's exports are kept)
-    dylibs = u.List.[[]u8].empty();
-    import_ord = u.SymMap.[u32].{ keys: u.nil.[usize](), vals: u.nil.[u32](), cap: 0, len: 0 };
-    tls_reported = u.SymMap.[i32].{ keys: u.nil.[usize](), vals: u.nil.[i32](), cap: 0, len: 0 };
+    nl.g_gc_exports = g_dylib;                 // (--gc-sections: a library's exports are kept)
     nl.objs.push(leaf_entries(own_object()));  // (its ax_tls_info: a leaf)
     if not g_dylib {
         nl.objs.push(leaf_entries(jstub.build(machine(), false)));  // (C's setjmp and longjmp)
@@ -1124,18 +1180,18 @@ pub fn link(inputs: []*mut elf.Obj, out: []u8) i32 {
         nl.err("no 'main' function");
     }
     nl.classify(class_of);
-    has_tlv = false;
+    C.has_tlv = false;
     for oi in 0..nl.objs.len {
         for c in nl.sec_cls.get(oi) {
             if (c == C_TLV) or (c == C_TLV_DATA) or (c == C_TLV_BSS) {
-                has_tlv = true;
+                C.has_tlv = true;
             }
         }
     }
     scan_relocs();
     if g_dylib {
         collect_exports();
-        for oi in 0..n_inputs {
+        for oi in 0..C.n_inputs {
             for c in nl.sec_cls.get(oi) {
                 if (c == nl.C_TDATA) or (c == nl.C_TBSS) {
                     let o = nl.objs.get(oi);
@@ -1155,7 +1211,7 @@ pub fn link(inputs: []*mut elf.Obj, out: []u8) i32 {
     let ident = u.basename(out);
     let ly = lay_out();
     let mut fileb = bn.new_bytes();
-    fileb.zeros(@truncate(usize, data_off + ly.data_filesize));
+    fileb.zeros(@truncate(usize, C.data_off + ly.data_filesize));
     let b = fileb.view_mut();
     write_contents(b, &ly);
     if nl.errors != 0 {
@@ -1228,14 +1284,14 @@ fn write_dsym(out: []u8, uuid: []u8, ly: *Layout) i32 {
     h.u32_(0x1b);  // LC_UUID
     h.u32_(24);
     h.put(uuid);
-    segment(&mut h, "__TEXT", image_base, ly.text_size, 0, 0, 5, 1);
-    section(&mut h, "__text", "__TEXT", text_addr, ly.text_end - text_addr, 0, 16, 0x8000_0400);
+    segment(&mut h, "__TEXT", C.image_base, ly.text_size, 0, 0, 5, 1);
+    section(&mut h, "__text", "__TEXT", C.text_addr, ly.text_end - C.text_addr, 0, 16, 0x8000_0400);
     let mut size: u64 = 0;
     for k in 0..dbg.len {
         size += @as(u64, dbg.get(k).data.len());
     }
     let dw_off = nl.align_up(32 + sizeofcmds, 16);
-    let dw_addr = nl.align_up(data_addr + ly.data_vmsize, PAGE);
+    let dw_addr = nl.align_up(C.data_addr + ly.data_vmsize, PAGE);
     segment(&mut h, "__DWARF", dw_addr, nl.align_up(size, PAGE), dw_off, size, 7, nsec);
     let mut at = dw_off;
     for k in 0..dbg.len {
@@ -1300,9 +1356,9 @@ fn write_new(out: []u8, d: []u8) i32 {
 // frame (jstub.ax's: setjmp's return address in the link register or at the
 // stack pointer throughout; longjmp's until it leaves for setjmp's caller).
 fn leaf_entries(o: *mut elf.Obj) *mut elf.Obj {
-    let mut out = mu.begin(true, o, X64);
+    let mut out = mu.begin(true, o, C.X64);
     let mut enc = mu.A64_FRAMELESS;
-    if X64 {
+    if C.X64 {
         enc = mu.x64_frameless();
     }
     for si in 0..o.syms.len {
@@ -1331,9 +1387,6 @@ fn leaf_entries(o: *mut elf.Obj) *mut elf.Obj {
     return o;
 }
 
-let mut unwind_addr: u64 = 0;
-let mut unwind_eh_end: u64 = 0;
-
 // The relocation of section s at offset off (nil: none).
 fn reloc_at(s: *elf.Sec, off: u64) *elf.Rel {
     for k in 0..s.relocs.len {
@@ -1347,7 +1400,6 @@ fn reloc_at(s: *elf.Sec, off: u64) *elf.Rel {
 
 // The personality routines' GOT slots (image offsets) that unwind_info
 // names, in the order of their numbers.
-let mut unwind_pers: u.List.[u64] = u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 };
 
 // __unwind_info for the code placed so far, __eh_frame (C_EH) being at
 // eh_addr: an entry per function of the objects' compact entries (C_CU),
@@ -1355,13 +1407,13 @@ let mut unwind_pers: u.List.[u64] = u.List.[u64].{ data: @ptr_from_int(*mut u64,
 // __eh_frame (a function an object has an FDE for and no compact entry:
 // the DWARF mode too), up to code_end (the stubs, which have none).
 fn unwind_info(eh_addr: u64, code_end: u64) bn.Bytes {
-    let x64 = X64;
-    unwind_pers = u.List.[u64].empty();
+    let x64 = C.X64;
+    C.unwind_pers = u.List.[u64].empty();
     // the FDEs: their functions' addresses and offsets in __eh_frame
     let mut fde_fn = u.List.[u64].empty();
     let mut fde_off = u.List.[u64].empty();
     let mut fde_len = u.List.[u64].empty();
-    unwind_eh_end = eh_addr;
+    C.unwind_eh_end = eh_addr;
     for oi in 0..nl.objs.len {
         let o = nl.objs.get(oi);
         for k in 0..o.secs.len {
@@ -1371,7 +1423,7 @@ fn unwind_info(eh_addr: u64, code_end: u64) bn.Bytes {
             let s = o.secs.get(k);
             let d = s.data.view();
             let base = nl.sec_addr.get(oi)[k];
-            unwind_eh_end = @max(unwind_eh_end, base + @as(u64, d.len));
+            C.unwind_eh_end = @max(C.unwind_eh_end, base + @as(u64, d.len));
             let mut at: usize = 0;
             while (at + 8) <= d.len {
                 let n = @truncate(usize, bn.rd32(d, at));
@@ -1432,13 +1484,14 @@ fn unwind_info(eh_addr: u64, code_end: u64) bn.Bytes {
                     let rp = reloc_at(s, @as(u64, at + 16));
                     if u.notnil(rp) {
                         // (the first pass, which sizes the table, has no GOT address yet)
-                        let slot = (got_addr + (@as(u64, @bit_cast(u32, nl.got_slot(oi, rp.sym))) * 8)) -% image_base;
+                        let slot = (
+                            C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot(oi, rp.sym))) * 8)) -% C.image_base;
                         let mut pi: usize = 0;
-                        while (pi < unwind_pers.len) and (unwind_pers.get(pi) != slot) {
+                        while (pi < C.unwind_pers.len) and (C.unwind_pers.get(pi) != slot) {
                             pi += 1;
                         }
-                        if pi == unwind_pers.len {
-                            unwind_pers.push(slot);
+                        if pi == C.unwind_pers.len {
+                            C.unwind_pers.push(slot);
                         }
                         if pi >= 3 {
                             nl.err("the objects' functions have more than the 3 personality routines that the unwind table can name");
@@ -1447,11 +1500,11 @@ fn unwind_info(eh_addr: u64, code_end: u64) bn.Bytes {
                     }
                     let rl = reloc_at(s, @as(u64, at + 24));
                     if u.notnil(rl) and not nl.sym_dropped(oi, rl.sym) {
-                        lsda = (nl.sym_addr(oi, rl.sym) +% @bit_cast(u64, rl.addend)) - image_base;
+                        lsda = (nl.sym_addr(oi, rl.sym) +% @bit_cast(u64, rl.addend)) - C.image_base;
                         enc |= mu.HAS_LSDA;
                     }
                 }
-                ents.push(mu.Ent.{ off: addr - image_base, len: bn.rd32(d, at + 8), enc: enc, lsda: lsda });
+                ents.push(mu.Ent.{ off: addr - C.image_base, len: bn.rd32(d, at + 8), enc: enc, lsda: lsda });
                 covered.put(u.intern(u.hex16(addr)), 1);
                 at += 32;
             }
@@ -1462,8 +1515,8 @@ fn unwind_info(eh_addr: u64, code_end: u64) bn.Bytes {
         if covered.get(u.intern(u.hex16(a))) == 0 {
             ents.push(
                 mu.Ent.{
-                    off: a - image_base, len: fde_len.get(j), enc: mu.dwarf_mode(x64) | @truncate(u32, fde_off.get(j)),
-                    lsda: 0 });
+                    off: a - C.image_base, len: fde_len.get(j),
+                    enc: mu.dwarf_mode(x64) | @truncate(u32, fde_off.get(j)), lsda: 0 });
         }
     }
     if (fde_off.len > 0) and (fde_off.last() >= 0x100_0000) {
@@ -1481,7 +1534,7 @@ fn unwind_info(eh_addr: u64, code_end: u64) bn.Bytes {
                nl.sym_dropped(oi, @truncate(u32, si)) {
                 continue;
             }
-            let off = nl.sym_addr(oi, @truncate(u32, si)) - image_base;
+            let off = nl.sym_addr(oi, @truncate(u32, si)) - C.image_base;
             if not mu.covers(all.items(), off) {
                 more.push(mu.Ent.{ off: off, len: y.size, enc: 0, lsda: 0 });
             }
@@ -1492,17 +1545,17 @@ fn unwind_info(eh_addr: u64, code_end: u64) bn.Bytes {
             more.push(e);
         }
         if more.len == 0 {
-            more.push(mu.Ent.{ off: text_addr - image_base, len: code_end - text_addr, enc: 0, lsda: 0 });
+            more.push(mu.Ent.{ off: C.text_addr - C.image_base, len: code_end - C.text_addr, enc: 0, lsda: 0 });
         }
         all.deinit();
         all = mu.sorted(more.items_mut());
     }
     more.deinit();
-    let mut np = unwind_pers.len;
+    let mut np = C.unwind_pers.len;
     if np > 3 {
         np = 3;  // (an error: above)
     }
-    let b = mu.info(all.items(), unwind_pers.items()[0..np]);
+    let b = mu.info(all.items(), C.unwind_pers.items()[0..np]);
     ents.deinit();
     all.deinit();
     fde_fn.deinit();
@@ -1545,53 +1598,53 @@ fn lay_out() Layout {
     let mut ncmds: u64 = 13;
     let mut sizeofcmds: u64 = (72 + (72 + (4 * 80)) + (72 + (3 * 80)) + 72) + 48 + 24 + 80 + 32 + 24 + 24 + 24 + 56 +
                               16;
-    if has_tlv {
+    if C.has_tlv {
         sizeofcmds += 3 * 80;
     }
     if g_dylib {
         // no __PAGEZERO, LC_LOAD_DYLINKER, LC_MAIN; LC_ID_DYLIB; the
         // initializers' and terminators' sections
         ncmds -= 2;
-        sizeofcmds = (sizeofcmds - 72 - 32 - 24) + dylib_cmd_size(install_name) + (2 * 80);
+        sizeofcmds = (sizeofcmds - 72 - 32 - 24) + dylib_cmd_size(C.install_name) + (2 * 80);
     }
-    for d in dylibs.items() {
+    for d in C.dylibs.items() {
         ncmds += 1;
         sizeofcmds += dylib_cmd_size(d);
     }
 
     // __TEXT
-    text_addr = nl.align_up(image_base + 32 + sizeofcmds, 16);
-    let code_end = nl.place(nl.C_TEXT, text_addr);
-    stub_addr = nl.align_up(code_end, 4);
-    let text_end = stub_addr + (@as(u64, stubs.len) * stub_size());
+    C.text_addr = nl.align_up(C.image_base + 32 + sizeofcmds, 16);
+    let code_end = nl.place(nl.C_TEXT, C.text_addr);
+    C.stub_addr = nl.align_up(code_end, 4);
+    let text_end = C.stub_addr + (@as(u64, C.stubs.len) * stub_size());
     let const_addr = nl.align_up(text_end, nl.class_align(nl.C_CONST));
     let const_end = nl.place(nl.C_CONST, const_addr);
     let eh_addr = nl.align_up(const_end, 8);
     let eh_end = nl.place(C_EH, eh_addr);
-    unwind_addr = nl.align_up(eh_end, 4);
-    unwind = unwind_info(eh_addr, stub_addr);
-    let text_size = nl.align_up((unwind_addr + @as(u64, unwind.len())) - image_base, PAGE);
+    C.unwind_addr = nl.align_up(eh_end, 4);
+    C.unwind = unwind_info(eh_addr, C.stub_addr);
+    let text_size = nl.align_up((C.unwind_addr + @as(u64, C.unwind.len())) - C.image_base, PAGE);
 
     // __DATA: GOT slots that dyld binds (libSystem) or rebases (our own
     // symbols), data, the thread-local template, then .bss
     let ngot = @as(u64, nl.got_sym.len);
-    data_addr = image_base + text_size;
-    data_off = text_size;
-    got_addr = data_addr;
-    if unwind_pers.len > 0 {
+    C.data_addr = C.image_base + text_size;
+    C.data_off = text_size;
+    C.got_addr = C.data_addr;
+    if C.unwind_pers.len > 0 {
         // (again, with the personalities' GOT slots where they are now: the
         // size is the same)
-        unwind.free();
-        unwind = unwind_info(eh_addr, stub_addr);
+        C.unwind.free();
+        C.unwind = unwind_info(eh_addr, C.stub_addr);
     }
-    let data_start = nl.align_up(got_addr + (ngot * 8), 16);
+    let data_start = nl.align_up(C.got_addr + (ngot * 8), 16);
     let mut data_end = nl.place(nl.C_DATA, data_start);
-    tls_align = @max(nl.class_align(nl.C_TDATA), nl.class_align(nl.C_TBSS));
-    tls_addr = nl.align_up(data_end, @max(tls_align, 16));
-    let tdata_end = nl.place(nl.C_TDATA, tls_addr);
+    C.tls_align = @max(nl.class_align(nl.C_TDATA), nl.class_align(nl.C_TBSS));
+    C.tls_addr = nl.align_up(data_end, @max(C.tls_align, 16));
+    let tdata_end = nl.place(nl.C_TDATA, C.tls_addr);
     let tbss_end = nl.place(nl.C_TBSS, nl.align_up(tdata_end, nl.class_align(nl.C_TBSS)));
-    tls_filesz = tdata_end - tls_addr;
-    tls_memsz = tbss_end - tls_addr;
+    C.tls_filesz = tdata_end - C.tls_addr;
+    C.tls_memsz = tbss_end - C.tls_addr;
     data_end = tdata_end;
     let tlvd_at = nl.align_up(data_end, 8);
     data_end = nl.place(C_TLVD, tlvd_at);
@@ -1606,22 +1659,22 @@ fn lay_out() Layout {
     // data, then (zero-filled) the rest of the template
     let tlv_vars = nl.align_up(data_end, 8);
     let tlv_vars_end = nl.place(C_TLV, tlv_vars);
-    tlv_start = nl.align_up(tlv_vars_end, @max(nl.class_align(C_TLV_DATA), nl.class_align(C_TLV_BSS)));
-    let tlv_data_end = nl.place(C_TLV_DATA, tlv_start);
-    if has_tlv {
+    C.tlv_start = nl.align_up(tlv_vars_end, @max(nl.class_align(C_TLV_DATA), nl.class_align(C_TLV_BSS)));
+    let tlv_data_end = nl.place(C_TLV_DATA, C.tlv_start);
+    if C.has_tlv {
         data_end = tlv_data_end;
     }
     let tlv_bss = nl.align_up(data_end, nl.class_align(C_TLV_BSS));
     let tlv_bss_end = nl.place(C_TLV_BSS, tlv_bss);
-    let bss_addr = nl.align_up(u64_pick(has_tlv, tlv_bss_end, data_end), nl.class_align(nl.C_BSS));
+    let bss_addr = nl.align_up(u64_pick(C.has_tlv, tlv_bss_end, data_end), nl.class_align(nl.C_BSS));
     let bss_end = nl.place(nl.C_BSS, bss_addr);
     return Layout.{ ncmds: ncmds, sizeofcmds: sizeofcmds, text_end: text_end, const_addr: const_addr,
                     const_end: const_end, eh_addr: eh_addr, text_size: text_size, ngot: ngot, data_start: data_start,
                     data_end: tlvd_end, tlv_vars: tlv_vars, tlv_vars_end: tlv_vars_end, tlv_data_end: tlv_data_end,
                     tlv_bss: tlv_bss, tlv_bss_end: tlv_bss_end, tlvd_at: tlvd_at, tlvd_end: tlvd_end, init_at: init_at,
                     init_end: init_end, fini_end: fini_end, bss_addr: bss_addr, bss_end: bss_end,
-                    data_filesize: nl.align_up(data_end - data_addr, PAGE),
-                    data_vmsize: nl.align_up(bss_end - data_addr, PAGE) };
+                    data_filesize: nl.align_up(data_end - C.data_addr, PAGE),
+                    data_vmsize: nl.align_up(bss_end - C.data_addr, PAGE) };
 }
 
 fn u64_pick(c: bool, a: u64, b: u64) u64 {
@@ -1637,7 +1690,7 @@ fn write_contents(b: []mut u8, ly: *Layout) void {
     nl.copy_class(b, nl.C_TEXT, file_of);
     nl.copy_class(b, nl.C_CONST, file_of);
     nl.copy_class(b, C_EH, file_of);
-    bn.put_at(b, file_of(unwind_addr), unwind.view());
+    bn.put_at(b, file_of(C.unwind_addr), C.unwind.view());
     nl.copy_class(b, nl.C_DATA, file_of);
     nl.copy_class(b, nl.C_TDATA, file_of);
     nl.copy_class(b, C_TLV, file_of);
@@ -1648,12 +1701,12 @@ fn write_contents(b: []mut u8, ly: *Layout) void {
 
     // stubs: adrp x16, slot@PAGE; ldr x16, [x16, slot@PAGEOFF]; br x16
     // (x86-64: jmp [rip + slot]; int3; int3)
-    for k in 0..stubs.len {
-        let g = nl.gsyms.at(@as(usize, stubs.get(k)));
-        let at = stub_addr + (@as(u64, k) * stub_size());
-        let slot = got_addr + (@as(u64, @bit_cast(u32, g.got)) * 8);
+    for k in 0..C.stubs.len {
+        let g = nl.gsyms.at(@as(usize, C.stubs.get(k)));
+        let at = C.stub_addr + (@as(u64, k) * stub_size());
+        let slot = C.got_addr + (@as(u64, @bit_cast(u32, g.got)) * 8);
         let fo = file_of(at);
-        if X64 {
+        if C.X64 {
             bn.w16(b, fo, 0x25ff);
             rel32(b, fo + 2, at + 6, slot);
             bn.w16(b, fo + 6, 0xcccc);
@@ -1669,10 +1722,10 @@ fn write_contents(b: []mut u8, ly: *Layout) void {
     for k in 0..nl.got_sym.len {
         let oi = @as(usize, nl.got_obj.get(k));
         let si = nl.got_sym.get(k);
-        let at = got_addr + (@as(u64, k) * 8);
+        let at = C.got_addr + (@as(u64, k) * 8);
         if is_import(oi, si) {
             let iname = import_name(oi, si);
-            binds.push(Import.{ seg_off: at - data_addr, name: iname, addend: 0, weak: is_weak_bound(iname) });
+            C.binds.push(Import.{ seg_off: at - C.data_addr, name: iname, addend: 0, weak: is_weak_bound(iname) });
         } else {
             bn.w64(b, file_of(at), nl.sym_addr(oi, si));
             rebase_at(at);
@@ -1683,11 +1736,11 @@ fn write_contents(b: []mut u8, ly: *Layout) void {
     // the runtime's record of the thread-local template
     let info = nl.global_addr("axiom.tls_key");
     let ifo = file_of(info);
-    bn.w64(b, ifo + 8, tls_addr);
+    bn.w64(b, ifo + 8, C.tls_addr);
     rebase_at(info + 8);
-    bn.w64(b, ifo + 16, tls_filesz);
-    bn.w64(b, ifo + 24, tls_memsz);
-    bn.w64(b, ifo + 32, @max(tls_align, 16));
+    bn.w64(b, ifo + 16, C.tls_filesz);
+    bn.w64(b, ifo + 24, C.tls_memsz);
+    bn.w64(b, ifo + 32, @max(C.tls_align, 16));
     // (with -g: the debugger's descriptors of the thread-locals, dwarf.ax
     // finish_elf: the runtime writes their keys)
     if ly.tlvd_end > ly.tlvd_at {
@@ -1749,7 +1802,7 @@ fn link_edit(ly: *Layout, ident: []u8) LinkEdit {
     }
     strtab.align(8);
 
-    let le_off = data_off + ly.data_filesize;
+    let le_off = C.data_off + ly.data_filesize;
     let rebase_off = le_off;
     let bind_off = rebase_off + @as(u64, rebase.len);
     let export_off = bind_off + @as(u64, bind.len);
@@ -1759,7 +1812,7 @@ fn link_edit(ly: *Layout, ident: []u8) LinkEdit {
     let sig_size = signature_size(ident, sig_off);
     return LinkEdit.{ rebase: rebase, bind: bind, exports: exports, symtab: symtab, strtab: strtab,
                       nsyms: @as(u64, syms.len), nlocal: nlocal, nundef: @as(u64, syms.len) - (nlocal + n_extdef()),
-                      off: le_off, addr: data_addr + ly.data_vmsize, size: (sig_off + sig_size) - le_off,
+                      off: le_off, addr: C.data_addr + ly.data_vmsize, size: (sig_off + sig_size) - le_off,
                       rebase_off: rebase_off, bind_off: bind_off, export_off: export_off, sym_off: sym_off,
                       str_off: str_off, sig_off: sig_off, sig_size: sig_size };
 }
@@ -1797,7 +1850,7 @@ fn symbols(nlocal: *mut u64) u.List.[NSym] {
             } else if (cls == nl.C_DATA) or (cls == nl.C_TDATA) or (cls == C_TLVD) {
                 sect = 6;
             } else if cls == nl.C_BSS {
-                sect = @truncate(u8, 7 + u64_pick(has_tlv, 3, 0) + u64_pick(g_dylib, 2, 0));
+                sect = @truncate(u8, 7 + u64_pick(C.has_tlv, 3, 0) + u64_pick(g_dylib, 2, 0));
             }
             syms.push(
                 NSym.{
@@ -1807,7 +1860,7 @@ fn symbols(nlocal: *mut u64) u.List.[NSym] {
     }
     nlocal.* = @as(u64, syms.len);
     if g_dylib {
-        for gi in dylib_exports.items() {
+        for gi in C.dylib_exports.items() {
             let g = nl.gsyms.get(@as(usize, gi));
             syms.push(
                 NSym.{
@@ -1815,7 +1868,7 @@ fn symbols(nlocal: *mut u64) u.List.[NSym] {
                     value: nl.sym_addr_in(@as(usize, @bit_cast(u32, g.obj)), g.sym) });
         }
     } else {
-        syms.push(NSym.{ name: "__mh_execute_header", ty: 0x0f, sect: 1, desc: 0x10, value: image_base });
+        syms.push(NSym.{ name: "__mh_execute_header", ty: 0x0f, sect: 1, desc: 0x10, value: C.image_base });
         syms.push(NSym.{ name: "_main", ty: 0x0f, sect: 1, desc: 0, value: nl.global_addr("main") });
     }
     let mut undef = u.List.[[]u8].empty();
@@ -1852,29 +1905,29 @@ fn load_commands(h: *mut bn.Bytes, ly: *Layout, le: *LinkEdit) usize {
     h.u32_(ly.sizeofcmds);
     // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE (and MH_HAS_TLV_DESCRIPTORS)
     // (a dynamic library: MH_NO_REEXPORTED_DYLIBS, not MH_PIE)
-    h.u32_(u64_pick(g_dylib, 0x0010_0085, 0x0020_0085) | u64_pick(has_tlv, 0x0080_0000, 0));
+    h.u32_(u64_pick(g_dylib, 0x0010_0085, 0x0020_0085) | u64_pick(C.has_tlv, 0x0080_0000, 0));
     h.u32_(0);
     if not g_dylib {
-        segment(h, "__PAGEZERO", 0, image_base, 0, 0, 0, 0);
+        segment(h, "__PAGEZERO", 0, C.image_base, 0, 0, 0, 0);
     }
-    segment(h, "__TEXT", image_base, ly.text_size, 0, ly.text_size, 5, 4);
-    section(h, "__text", "__TEXT", text_addr, ly.text_end - text_addr, file_of(text_addr), 16, 0x8000_0400);
+    segment(h, "__TEXT", C.image_base, ly.text_size, 0, ly.text_size, 5, 4);
+    section(h, "__text", "__TEXT", C.text_addr, ly.text_end - C.text_addr, file_of(C.text_addr), 16, 0x8000_0400);
     section(h, "__const", "__TEXT", ly.const_addr, ly.const_end - ly.const_addr, file_of(ly.const_addr),
             @max(nl.class_align(nl.C_CONST), 1), 0);
-    section(h, "__eh_frame", "__TEXT", ly.eh_addr, unwind_eh_end - ly.eh_addr, file_of(ly.eh_addr), 8, 0x6800_000b);  // S_COALESCED, no TOC, strip static symbols, live support
-    section(h, "__unwind_info", "__TEXT", unwind_addr, @as(u64, unwind.len()), file_of(unwind_addr), 4, 0);
-    segment(h, "__DATA", data_addr, ly.data_vmsize, data_off, ly.data_filesize, 3,
-            3 + u64_pick(has_tlv, 3, 0) + u64_pick(g_dylib, 2, 0));
-    section(h, "__got", "__DATA", got_addr, ly.ngot * 8, data_off, 8, 0);
+    section(h, "__eh_frame", "__TEXT", ly.eh_addr, C.unwind_eh_end - ly.eh_addr, file_of(ly.eh_addr), 8, 0x6800_000b);  // S_COALESCED, no TOC, strip static symbols, live support
+    section(h, "__unwind_info", "__TEXT", C.unwind_addr, @as(u64, C.unwind.len()), file_of(C.unwind_addr), 4, 0);
+    segment(h, "__DATA", C.data_addr, ly.data_vmsize, C.data_off, ly.data_filesize, 3,
+            3 + u64_pick(C.has_tlv, 3, 0) + u64_pick(g_dylib, 2, 0));
+    section(h, "__got", "__DATA", C.got_addr, ly.ngot * 8, C.data_off, 8, 0);
     section(h, "__data", "__DATA", ly.data_start, ly.data_end - ly.data_start, file_of(ly.data_start), 16, 0);
     if g_dylib {
         section(h, "__mod_init_func", "__DATA", ly.init_at, ly.init_end - ly.init_at, file_of(ly.init_at), 8, 9);       // S_MOD_INIT_FUNC_POINTERS
         section(h, "__mod_term_func", "__DATA", ly.init_end, ly.fini_end - ly.init_end, file_of(ly.init_end), 8, 0xa);  // S_MOD_TERM_FUNC_POINTERS
     }
-    if has_tlv {
+    if C.has_tlv {
         section(h, "__thread_vars", "__DATA", ly.tlv_vars, ly.tlv_vars_end - ly.tlv_vars, file_of(ly.tlv_vars), 8,
                 0x13);  // S_THREAD_LOCAL_VARIABLES
-        section(h, "__thread_data", "__DATA", tlv_start, ly.tlv_data_end - tlv_start, file_of(tlv_start),
+        section(h, "__thread_data", "__DATA", C.tlv_start, ly.tlv_data_end - C.tlv_start, file_of(C.tlv_start),
                 @max(nl.class_align(C_TLV_DATA), 1), 0x11);  // S_THREAD_LOCAL_REGULAR
         section(h, "__thread_bss", "__DATA", ly.tlv_bss, ly.tlv_bss_end - ly.tlv_bss, 0,
                 @max(nl.class_align(C_TLV_BSS), 1), 0x12);  // S_THREAD_LOCAL_ZEROFILL
@@ -1912,15 +1965,15 @@ fn load_commands(h: *mut bn.Bytes, ly: *Layout, le: *LinkEdit) usize {
     }
     if g_dylib {
         // LC_ID_DYLIB: the install name programs load it by
-        let size = dylib_cmd_size(install_name);
+        let size = dylib_cmd_size(C.install_name);
         h.u32_(0xd);
         h.u32_(size);
         h.u32_(24);
         h.u32_(1);
         h.u32_(0x0001_0000);  // current version 1.0
         h.u32_(0x0001_0000);  // compatibility version 1.0
-        h.put(install_name);
-        for _k in @as(u64, install_name.len) + 24..size {
+        h.put(C.install_name);
+        for _k in @as(u64, C.install_name.len) + 24..size {
             h.u8_(0);
         }
     } else {
@@ -1948,7 +2001,7 @@ fn load_commands(h: *mut bn.Bytes, ly: *Layout, le: *LinkEdit) usize {
         h.u64_(nl.align_up(nl.g_stack_size, 0x4000));
     }
     load_dylib(h, "/usr/lib/libSystem.B.dylib", 0x0547_0000);  // current version 1351
-    for d in dylibs.items() {
+    for d in C.dylibs.items() {
         load_dylib(h, d, 0x0001_0000);
     }
     h.u32_(0x1d);  // LC_CODE_SIGNATURE

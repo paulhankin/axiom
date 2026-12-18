@@ -92,17 +92,82 @@ struct Dll {
     funcs: u.List.[u32],  // gsym indexes
 }
 
-let mut imports: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 };  // gsym per thunk
-let mut dlls: u.List.[Dll] = u.List.[Dll].{ data: @ptr_from_int(*mut Dll, 0), len: 0, cap: 0 };
-let mut relocs: u.List.[u64] = u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 };  // RVAs of addresses
-// function name -> index in import_dlls + 1 (from axiom.import.* constants)
-let mut import_map: u.SymMap.[u32] = u.SymMap.[u32].{
-    keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut u32, 0), cap: 0, len: 0 };
-let mut import_dlls: u.List.[[]u8] = u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 };
-// the functions C code declares and does not define (by name: 1), which are
-// C_LIBRARY's unless a rule of dll_of names another DLL
-let mut c_library_fns: u.SymMap.[u32] = u.SymMap.[u32].{ keys: @ptr_from_int(*mut usize, 0),
-                                                         vals: @ptr_from_int(*mut u32, 0), cap: 0, len: 0 };
+// Each section's file and memory placement.
+struct Out {
+    name: []u8,
+    rva: u64,
+    vsize: u64,
+    fsize: u64,  // initialized bytes
+    foff: u64,
+    flags: u64,
+}
+
+// Per-link state (reset cleanly at the start of every link call).
+struct LinkCtx {
+    imports: u.List.[u32],
+    dlls: u.List.[Dll],
+    relocs: u.List.[u64],
+    import_map: u.SymMap.[u32],
+    import_dlls: u.List.[[]u8],
+    c_library_fns: u.SymMap.[u32],
+    imp_map: u.SymMap.[u32],
+    A64: bool,
+    n_inputs: usize,
+    exports: u.List.[u32],
+    thunk_addr: u64,
+    iat_addr: u64,
+    iat_slot: u.List.[u64],
+    got_addr: u64,
+    tls_addr: u64,
+    outs: [6]Out,
+    own_tls_dir: u32,
+    own_index: usize,
+}
+
+fn new_ctx(a64: bool, n_inputs: usize) LinkCtx {
+    return LinkCtx.{
+        imports: u.List.[u32].empty(),
+        dlls: u.List.[Dll].empty(),
+        relocs: u.List.[u64].empty(),
+        import_map: u.SymMap.[u32].{ keys: u.nil.[usize](), vals: u.nil.[u32](), cap: 0, len: 0 },
+        import_dlls: u.List.[[]u8].empty(),
+        c_library_fns: u.SymMap.[u32].{ keys: u.nil.[usize](), vals: u.nil.[u32](), cap: 0, len: 0 },
+        imp_map: u.SymMap.[u32].{ keys: u.nil.[usize](), vals: u.nil.[u32](), cap: 0, len: 0 },
+        A64: a64,
+        n_inputs: n_inputs,
+        exports: u.List.[u32].empty(),
+        thunk_addr: 0,
+        iat_addr: 0,
+        iat_slot: u.List.[u64].empty(),
+        got_addr: 0,
+        tls_addr: 0,
+        outs: [Out.{ name: "", rva: 0, vsize: 0, fsize: 0, foff: 0, flags: 0 }; 6],
+        own_tls_dir: 0,
+        own_index: 0,
+    };
+}
+
+let mut C: LinkCtx = LinkCtx.{
+    imports: u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 },
+    dlls: u.List.[Dll].{ data: @ptr_from_int(*mut Dll, 0), len: 0, cap: 0 },
+    relocs: u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 },
+    import_map: u.SymMap.[u32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut u32, 0), cap: 0, len: 0 },
+    import_dlls: u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 },
+    c_library_fns: u.SymMap.[u32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut u32, 0), cap: 0,
+                                    len: 0 },
+    imp_map: u.SymMap.[u32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut u32, 0), cap: 0, len: 0 },
+    A64: false,
+    n_inputs: 0,
+    exports: u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 },
+    thunk_addr: 0,
+    iat_addr: 0,
+    iat_slot: u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 },
+    got_addr: 0,
+    tls_addr: 0,
+    outs: [Out.{ name: "", rva: 0, vsize: 0, fsize: 0, foff: 0, flags: 0 }; 6],
+    own_tls_dir: 0,
+    own_index: 0,
+};
 let C_LIBRARY: []u8 = "msvcrt.dll";  // (with tg.g_system_c_library)
 
 /// What import libraries and DLLs given to the link (linkin.ax) say the
@@ -111,10 +176,6 @@ let C_LIBRARY: []u8 = "msvcrt.dll";  // (with tg.g_system_c_library)
 pub let mut g_imports: u.List.[coff.Import] = u.List.[coff.Import].{ data: @ptr_from_int(*mut coff.Import, 0), len: 0,
                                                                      cap: 0 };
 // name -> its g_imports index + 1 (the first of a name)
-let mut imp_map: u.SymMap.[u32] = u.SymMap.[u32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut u32, 0),
-                                                   cap: 0, len: 0 };
-
-let mut A64: bool = false;  // linking ARM64 objects (else x86-64 ones)
 
 /// Linking a DLL (--emit=shared): IMAGE_FILE_DLL, its entry point the
 /// linker's axiom.dll_entry, which runs the initialization arrays when a
@@ -124,26 +185,24 @@ let mut A64: bool = false;  // linking ARM64 objects (else x86-64 ones)
 /// export directory names the definitions of global symbols of default
 /// visibility of the objects linked (not the linker's own), by name.
 pub let mut g_dll: bool = false;
-let mut n_inputs: usize = 0;  // the objects given to the link (the others are the linker's)
-let mut exports: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 };  // gsyms, by name
 
 // An import thunk's size (see the header), and a .pdata entry's.
 fn thunk_size() u64 {
-    if A64 {
+    if C.A64 {
         return 12;
     }
     return 8;
 }
 
 fn pdata_entry() u64 {
-    if A64 {
+    if C.A64 {
         return 8;
     }
     return 12;
 }
 
 fn machine() u32 {
-    if A64 {
+    if C.A64 {
         return elf.EM_AARCH64;
     }
     return elf.EM_X86_64;
@@ -151,22 +210,6 @@ fn machine() u32 {
 
 fn is_rva32(t: u32) bool {
     return (t == elf.R_X86_64_RVA32) or (t == elf.R_AARCH64_RVA32);
-}
-
-let mut thunk_addr: u64 = 0;
-let mut iat_addr: u64 = 0;  // the import address table: one slot per import, in thunk order, NULL after each DLL's
-let mut iat_slot: u.List.[u64] = u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 };  // import -> its slot's address
-let mut got_addr: u64 = 0;
-let mut tls_addr: u64 = 0;  // the template's start
-
-// Each section's file and memory placement.
-struct Out {
-    name: []u8,
-    rva: u64,
-    vsize: u64,
-    fsize: u64,  // initialized bytes
-    foff: u64,
-    flags: u64,
 }
 
 fn class_of(s: *elf.Sec) nl.SecClass {
@@ -218,15 +261,15 @@ let WS2_FNS: [4][]u8 = ["WSAStartup", "WSAGetLastError", "WSASocketW", "WSAPoll"
 fn collect_dll_names() void {
     for f in nl.extern_fns(nl.is_apple_lib).items() {
         if u.str_eq(f.lib, "c") {
-            c_library_fns.put(u.intern(f.name), 1);
+            C.c_library_fns.put(u.intern(f.name), 1);
             continue;
         }
         let mut dll = u.dup(f.lib);
         if u.find(dll, '.') < 0 {
             dll = u.cat2(dll, ".dll");
         }
-        import_dlls.push(dll);
-        import_map.put(u.intern(f.name), @int_cast(u32, import_dlls.len));
+        C.import_dlls.push(dll);
+        C.import_map.put(u.intern(f.name), @int_cast(u32, C.import_dlls.len));
     }
 }
 
@@ -240,7 +283,7 @@ fn import_of(name: []u8) *mut coff.Import {
             return u.nil.[coff.Import]();
         }
     }
-    let k = imp_map.get(u.intern(n));
+    let k = C.imp_map.get(u.intern(n));
     if k == 0 {
         return u.nil.[coff.Import]();
     }
@@ -261,9 +304,9 @@ fn dll_of(name: []u8) []u8 {
             return "";
         }
     }
-    let k = import_map.get(u.intern(sym));
+    let k = C.import_map.get(u.intern(sym));
     if k != 0 {
-        return import_dlls.get(@as(usize, k - 1));
+        return C.import_dlls.get(@as(usize, k - 1));
     }
     for f in KERNEL32_FNS {
         if u.str_eq(f, sym) {
@@ -288,7 +331,7 @@ fn dll_of(name: []u8) []u8 {
     if u.str_eq(sym, "shutdown") {
         return "ws2_32.dll";
     }
-    if tg.g_system_c_library and (c_library_fns.get(u.intern(sym)) != 0) {
+    if tg.g_system_c_library and (C.c_library_fns.get(u.intern(sym)) != 0) {
         return C_LIBRARY;
     }
     return "";
@@ -305,7 +348,7 @@ fn collect_symbols() void {
     for gi in 0..nl.gsyms.len {
         let g = nl.gsyms.at(gi);
         if (g.obj < 0) and not g.weak and (dll_of(g.name).len == 0) {
-            if c_library_fns.get(u.intern(g.name)) != 0 {
+            if C.c_library_fns.get(u.intern(g.name)) != 0 {
                 nl.err(u.f1("undefined symbol '%s' (declared by C code and defined by no unit, nor by the C library)",
                             g.name));
             } else {
@@ -326,9 +369,9 @@ fn sym_addr(oi: usize, si: u32) u64 {
     if is_import(oi, si) {
         let g = nl.gsyms.at(@as(usize, @bit_cast(u32, nl.global_of(oi, si))));
         if u.starts(g.name, "__imp_") {
-            return iat_slot.get(@as(usize, @bit_cast(u32, g.stub)));
+            return C.iat_slot.get(@as(usize, @bit_cast(u32, g.stub)));
         }
-        return thunk_addr + (@as(u64, @bit_cast(u32, g.stub)) * thunk_size());
+        return C.thunk_addr + (@as(u64, @bit_cast(u32, g.stub)) * thunk_size());
     }
     return nl.sym_addr(oi, si);  // (0 for a missing weak one: see abs_at)
 }
@@ -354,18 +397,18 @@ fn add_import(gi: u32) void {
         nl.gsyms.at_mut(@as(usize, gi)).stub = nl.gsyms.get(@as(usize, xi)).stub;
         return;
     }
-    g.stub = @int_cast(i32, imports.len);
-    imports.push(gi);
+    g.stub = @int_cast(i32, C.imports.len);
+    C.imports.push(gi);
     let dn = dll_of(g.name);
-    for k in 0..dlls.len {
-        if u.str_eq(dlls.get(k).name, dn) {
-            dlls.at_mut(k).funcs.push(gi);
+    for k in 0..C.dlls.len {
+        if u.str_eq(C.dlls.get(k).name, dn) {
+            C.dlls.at_mut(k).funcs.push(gi);
             return;
         }
     }
     let mut d = Dll.{ name: dn, funcs: u.List.[u32].empty() };
     d.funcs.push(gi);
-    dlls.push(d);
+    C.dlls.push(d);
 }
 
 // Imports, and GOT slots that loads through the GOT need (a load of an
@@ -378,7 +421,7 @@ fn scan_relocs() void {
             for r in s.relocs.items() {
                 if is_import(oi, r.sym) {
                     add_import(@bit_cast(u32, nl.global_of(oi, r.sym)));
-                } else if nl.is_got_reloc(not A64, r.ty) {
+                } else if nl.is_got_reloc(not C.A64, r.ty) {
                     _ = nl.got_slot(oi, r.sym);
                 }
             }
@@ -389,12 +432,11 @@ fn scan_relocs() void {
 // -----------------------------------------------------------------------------
 // Layout
 // -----------------------------------------------------------------------------
-let mut outs: [6]Out = [Out.{ name: "", rva: 0, vsize: 0, fsize: 0, foff: 0, flags: 0 }; 6];
 
 // The file offset of an image address (in a section's file data).
 fn file_of(addr: u64) u64 {
     let rva = addr - BASE;
-    for o in outs {
+    for o in C.outs {
         if (rva >= o.rva) and (rva < (o.rva + o.fsize)) {
             return o.foff + (rva - o.rva);
         }
@@ -410,7 +452,7 @@ fn file_of(addr: u64) u64 {
 fn abs_at(b: []mut u8, addr: u64, value: u64) void {
     bn.w64(b, file_of(addr), value);
     if value != 0 {
-        relocs.push(addr - BASE);
+        C.relocs.push(addr - BASE);
     }
 }
 
@@ -442,7 +484,7 @@ fn apply_relocs(b: []mut u8) void {
                     // must describe this copy's code, not the other's)
                     sa = nl.sym_addr_in(oi, r.sym) +% @bit_cast(u64, r.addend);
                 }
-                if A64 {
+                if C.A64 {
                     a64_reloc(b, oi, r.sym, p, t, sa);
                     continue;
                 }
@@ -450,14 +492,14 @@ fn apply_relocs(b: []mut u8) void {
                     if is_import(oi, r.sym) {
                         // the import address table slot holds the address
                         let g = nl.gsyms.at(@as(usize, @bit_cast(u32, nl.global_of(oi, r.sym))));
-                        rel32(b, p, iat_slot.get(@as(usize, @bit_cast(u32, g.stub))) +% @bit_cast(u64, r.addend));
+                        rel32(b, p, C.iat_slot.get(@as(usize, @bit_cast(u32, g.stub))) +% @bit_cast(u64, r.addend));
                         continue;
                     }
                     if nl.x64_relax(b, file_of(p), t) {
                         rel32(b, p, sa);
                         continue;
                     }
-                    let ga = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot(oi, r.sym))) * 8);
+                    let ga = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot(oi, r.sym))) * 8);
                     rel32(b, p, ga +% @bit_cast(u64, r.addend));
                     continue;
                 }
@@ -473,7 +515,7 @@ fn apply_relocs(b: []mut u8) void {
                     }
                 } else if t == elf.R_X86_64_TPOFF32 {
                     // the offset in the thread's copy of the template
-                    let v = @bit_cast(i64, sa -% tls_addr);
+                    let v = @bit_cast(i64, sa -% C.tls_addr);
                     if (v < 0) or (v > 0x7fff_ffff) {
                         nl.err("thread-local offset out of range");
                     }
@@ -497,9 +539,9 @@ fn a64_reloc(b: []mut u8, oi: usize, si: u32, p: u64, t: u32, sa: u64) void {
         let mut ga: u64 = 0;
         if is_import(oi, si) {
             let g = nl.gsyms.at(@as(usize, @bit_cast(u32, nl.global_of(oi, si))));
-            ga = iat_slot.get(@as(usize, @bit_cast(u32, g.stub)));
+            ga = C.iat_slot.get(@as(usize, @bit_cast(u32, g.stub)));
         } else {
-            ga = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot(oi, si))) * 8);
+            ga = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot(oi, si))) * 8);
         }
         nl.a64_got(b, fo, p, t, ga, 0);
         return;
@@ -516,7 +558,7 @@ fn a64_reloc(b: []mut u8, oi: usize, si: u32, p: u64, t: u32, sa: u64) void {
         return;
     } else if nl.is_a64_tls(t) {
         // the offset in the thread's copy of the template
-        let v = @bit_cast(i64, sa -% tls_addr);
+        let v = @bit_cast(i64, sa -% C.tls_addr);
         nl.a64_tls(b, fo, t, v, v);
     } else {
         nl.err(u.f1("unsupported relocation type %s", u.udec(@as(u64, t))));
@@ -527,8 +569,6 @@ fn a64_reloc(b: []mut u8, oi: usize, si: u32, p: u64, t: u32, sa: u64) void {
 // The linker's own object: the entry point, the thread-local index, the TLS
 // callback list (empty) and the TLS directory (filled in at the end).
 // -----------------------------------------------------------------------------
-let mut own_tls_dir: u32 = 0;
-let mut own_index: usize = 0;  // the object's index in nl.objs
 
 fn own_object() *mut elf.Obj {
     let o = elf.new_obj(machine());
@@ -548,8 +588,8 @@ fn own_object() *mut elf.Obj {
                                  hidden: true, protected: false });
     let rs = o.secs.get(@int_cast(usize, rodata));
     rs.data.zeros(40);  // IMAGE_TLS_DIRECTORY64
-    own_tls_dir = elf.add_sym(o, elf.Sym.{ name: "axiom.tls_directory", sec: rodata, value: 0, size: 40,
-                                           bind: elf.B_GLOBAL, ty: elf.T_OBJECT, hidden: true, protected: false });
+    C.own_tls_dir = elf.add_sym(o, elf.Sym.{ name: "axiom.tls_directory", sec: rodata, value: 0, size: 40,
+                                             bind: elf.B_GLOBAL, ty: elf.T_OBJECT, hidden: true, protected: false });
     let ts = o.secs.get(@int_cast(usize, text));
     if g_dll {
         dll_entry(o, text);
@@ -557,7 +597,7 @@ fn own_object() *mut elf.Obj {
     }
     let main_ = elf.ext_sym(o, "main", false);
     let exitp = elf.ext_sym(o, "ExitProcess", false);
-    if A64 {
+    if C.A64 {
         own_entry_a64(o, text, main_, exitp);
         return o;
     }
@@ -644,7 +684,7 @@ fn dll_entry(o: *mut elf.Obj, text: i32) void {
     let ps = o.secs.get(@int_cast(usize, pdata));
     let mut size: u64 = 0;
     let mut tsize: u64 = 0;
-    if A64 {
+    if C.A64 {
         let words: [37]u32 = [0xa9bd_7bfd,   // stp x29, x30, [sp, #-48]!
                               0x9100_03fd,   // mov x29, sp
                               0xa901_53f3,   // stp x19, x20, [sp, #16]
@@ -759,7 +799,7 @@ fn dll_entry(o: *mut elf.Obj, text: i32) void {
                                       ty: elf.T_FUNC, hidden: true, protected: false });
     _ = elf.add_sym(o, elf.Sym.{ name: "DllMain", sec: text, value: size, size: tsize, bind: elf.B_WEAK, ty: elf.T_FUNC,
                                  hidden: true, protected: false });
-    if A64 {
+    if C.A64 {
         ps.data.zeros(8);
         ps.relocs.push(elf.Rel.{ off: 0, ty: elf.R_AARCH64_RVA32, sym: es, addend: 0 });
         ps.relocs.push(elf.Rel.{ off: 4, ty: elf.R_AARCH64_RVA32, sym: xs, addend: 0 });
@@ -774,10 +814,10 @@ fn dll_entry(o: *mut elf.Obj, text: i32) void {
 // The DLL's exports (see g_dll), sorted by name (the export name table's
 // order, which the loader's lookups search).
 fn collect_exports() void {
-    exports = u.List.[u32].empty();
+    C.exports = u.List.[u32].empty();
     for gi in 0..nl.gsyms.len {
         let g = nl.gsyms.get(gi);
-        if (g.obj < 0) or (@as(usize, @bit_cast(u32, g.obj)) >= n_inputs) {
+        if (g.obj < 0) or (@as(usize, @bit_cast(u32, g.obj)) >= C.n_inputs) {
             continue;
         }
         let s = nl.objs.get(@as(usize, @bit_cast(u32, g.obj))).syms.get(@as(usize, g.sym));
@@ -786,9 +826,9 @@ fn collect_exports() void {
            (s.ty == elf.T_TLS) {
             continue;
         }
-        exports.push(@truncate(u32, gi));
+        C.exports.push(@truncate(u32, gi));
     }
-    u.sort.[u32](exports.items_mut(), cmp_export);
+    u.sort.[u32](C.exports.items_mut(), cmp_export);
 }
 
 fn cmp_export(a: u32, b: u32) i32 {
@@ -798,9 +838,9 @@ fn cmp_export(a: u32, b: u32) i32 {
 // The export directory's size (with its tables and names), for the DLL
 // file name `dll`.
 fn export_size(dll: []u8) u64 {
-    let n = @as(u64, exports.len);
+    let n = @as(u64, C.exports.len);
     let mut size = 40 + (n * 10) + @as(u64, dll.len) + 1;
-    for gi in exports.items() {
+    for gi in C.exports.items() {
         size += @as(u64, nl.gsyms.get(@as(usize, gi)).name.len) + 1;
     }
     return size;
@@ -810,7 +850,7 @@ fn export_size(dll: []u8) u64 {
 // export address table (ordinals from 1, in name order), the name pointer
 // table, the ordinal table, the names.
 fn write_exports(b: []mut u8, at: u64, dll: []u8) void {
-    let n = @as(u64, exports.len);
+    let n = @as(u64, C.exports.len);
     let rva = at - BASE;
     let eat = rva + 40;
     let npt = eat + (n * 4);
@@ -826,8 +866,8 @@ fn write_exports(b: []mut u8, at: u64, dll: []u8) void {
     bn.w32(b, fo + 28, eat);
     bn.w32(b, fo + 32, npt);
     bn.w32(b, fo + 36, ot);
-    for k in 0..exports.len {
-        let g = nl.gsyms.get(@as(usize, exports.get(k)));
+    for k in 0..C.exports.len {
+        let g = nl.gsyms.get(@as(usize, C.exports.get(k)));
         let kk = @as(u64, k);
         bn.w32(b, file_of(BASE + eat + (kk * 4)), sym_addr(@as(usize, @bit_cast(u32, g.obj)), g.sym) - BASE);
         bn.w32(b, file_of(BASE + npt + (kk * 4)), names);
@@ -947,23 +987,23 @@ fn sort_pdata(b: []mut u8, start: u64, end: u64) void {
 // The .idata section at rva: descriptors, then per DLL its lookup table, its
 // address table and names. Sets iat_addr and iat_slot; returns the bytes.
 fn import_section(rva: u64) bn.Bytes {
-    let ndll = @as(u64, dlls.len);
-    let nimp = @as(u64, imports.len);
+    let ndll = @as(u64, C.dlls.len);
+    let nimp = @as(u64, C.imports.len);
     let desc_size = (ndll + 1) * 20;
     let ilt_at = nl.align_up(desc_size, 8);
     let table_size = (nimp + ndll) * 8;  // each DLL's list ends in a NULL
     let iat_at = ilt_at + table_size;
     let names_at = iat_at + table_size;
-    iat_addr = BASE + rva + iat_at;
-    for _k in 0..imports.len {
-        iat_slot.push(0);
+    C.iat_addr = BASE + rva + iat_at;
+    for _k in 0..C.imports.len {
+        C.iat_slot.push(0);
     }
     // hint/name entries and DLL names
     let mut names = bn.new_bytes();
-    let hint_name = u.newn.[u64](imports.len + 1);
-    let dll_name = u.newn.[u64](dlls.len + 1);
-    for d in 0..dlls.len {
-        let dl = dlls.get(d);
+    let hint_name = u.newn.[u64](C.imports.len + 1);
+    let dll_name = u.newn.[u64](C.dlls.len + 1);
+    for d in 0..C.dlls.len {
+        let dl = C.dlls.get(d);
         for gi in dl.funcs.items() {
             let g = nl.gsyms.get(@as(usize, gi));
             let im = import_of(g.name);
@@ -989,8 +1029,8 @@ fn import_section(rva: u64) bn.Bytes {
     }
     let mut b = bn.new_bytes();
     let mut slot: u64 = 0;
-    for d in 0..dlls.len {
-        let dl = dlls.get(d);
+    for d in 0..C.dlls.len {
+        let dl = C.dlls.get(d);
         b.u32_(rva + ilt_at + (slot * 8));  // OriginalFirstThunk
         b.u32_(0);
         b.u32_(0);
@@ -1002,11 +1042,11 @@ fn import_section(rva: u64) bn.Bytes {
     b.align(8);
     // the lookup table, then the address table (the same until bound)
     for pass in @as(usize, 0)..2 {
-        for d in 0..dlls.len {
-            for gi in dlls.at(d).funcs.items() {
+        for d in 0..C.dlls.len {
+            for gi in C.dlls.at(d).funcs.items() {
                 let th = @as(usize, @bit_cast(u32, nl.gsyms.get(@as(usize, gi)).stub));
                 if pass == 1 {
-                    iat_slot.items_mut()[th] = BASE + rva + @as(u64, b.len());
+                    C.iat_slot.items_mut()[th] = BASE + rva + @as(u64, b.len());
                 }
                 b.u64_(hint_name[th]);
             }
@@ -1020,8 +1060,8 @@ fn import_section(rva: u64) bn.Bytes {
 // The base relocation table: blocks of 4 KiB pages, each entry a 12-bit
 // offset with type 10 (DIR64).
 fn reloc_section() bn.Bytes {
-    let n = relocs.len;
-    let rs = relocs.items_mut();
+    let n = C.relocs.len;
+    let rs = C.relocs.items_mut();
     // sort (insertion sort over nearly sorted data)
     for i in @as(usize, 1)..n {
         let x = rs[i];
@@ -1069,23 +1109,21 @@ fn name8(h: *mut bn.Bytes, s: []u8) void {
 
 // Links `inputs` into the executable `out`. 0: done; 1: errors (reported).
 pub fn link(inputs: []*mut elf.Obj, out: []u8) i32 {
-    A64 = (inputs.len > 0) and (inputs[0].machine == elf.EM_AARCH64);
-    pdb.g_arm64 = A64;
+    C = new_ctx((inputs.len > 0) and (inputs[0].machine == elf.EM_AARCH64), inputs.len);
+    pdb.g_arm64 = C.A64;
     nl.begin(inputs);
     nl.g_gc_exports = g_dll;  // (--gc-sections: a DLL's exports are kept)
-    n_inputs = inputs.len;
-    imp_map = u.SymMap.[u32].{ keys: u.nil.[usize](), vals: u.nil.[u32](), cap: 0, len: 0 };
     for k in 0..g_imports.len {
         let key = u.intern(g_imports.get(k).sym);
-        if imp_map.get(key) == 0 {
-            imp_map.put(key, @truncate(u32, k) + 1);
+        if C.imp_map.get(key) == 0 {
+            C.imp_map.put(key, @truncate(u32, k) + 1);
         }
     }
     _ = nl.lnk_sym("__ImageBase");  // (the image's base: its headers)
-    own_index = nl.objs.len;
+    C.own_index = nl.objs.len;
     nl.objs.push(own_object());
     nl.objs.push(jstub.build(machine(), true));  // (C's setjmp and longjmp)
-    if A64 {
+    if C.A64 {
         // memcpy, memmove and memset, which a64.ax calls (weak: the C library's win)
         let mo = elf.new_obj(machine());
         lstub.add_mem_a64(mo, elf.add_sec(mo, ".text.axiom.mem", elf.S_TEXT, 16));
@@ -1200,8 +1238,8 @@ fn lay_out(out: []u8) Layout {
     // .text: code, then the import thunks
     let text_rva = nl.align_up(headers, SECT);
     let code_end = nl.place(nl.C_TEXT, BASE + text_rva);
-    thunk_addr = nl.align_up(code_end, 8);
-    let text_end = thunk_addr + (@as(u64, imports.len) * thunk_size());
+    C.thunk_addr = nl.align_up(code_end, 8);
+    let text_end = C.thunk_addr + (@as(u64, C.imports.len) * thunk_size());
     // .rdata
     let rdata_rva = nl.align_up(text_end - BASE, SECT);
     let pdata_start = nl.align_up(nl.place(nl.C_CONST, BASE + rdata_rva), 4);
@@ -1228,8 +1266,8 @@ fn lay_out(out: []u8) Layout {
     // S_GTHREAD32 records give it), data, the GOT, then .bss
     let data_rva = nl.align_up(idata_rva + @as(u64, idata.len()), SECT);
     let tls_align = @max(@max(nl.class_align(nl.C_TDATA), nl.class_align(nl.C_TBSS)), 16);
-    tls_addr = nl.align_up(BASE + data_rva, tls_align);
-    let tdata_end = nl.place(nl.C_TDATA, tls_addr);
+    C.tls_addr = nl.align_up(BASE + data_rva, tls_align);
+    let tdata_end = nl.place(nl.C_TDATA, C.tls_addr);
     let tbss_start = nl.align_up(tdata_end, nl.class_align(nl.C_TBSS));
     // .tbss is part of the template, as zeros in the file: the Windows loader
     // ignores the TLS directory's SizeOfZeroFill (it allocates and copies
@@ -1237,27 +1275,27 @@ fn lay_out(out: []u8) Layout {
     // each thread's block)
     let tls_end = nl.place(nl.C_TBSS, tbss_start);
     let mut cur = nl.place(nl.C_DATA, nl.align_up(tls_end, nl.class_align(nl.C_DATA)));
-    got_addr = nl.align_up(cur, 8);
-    cur = got_addr + (@as(u64, nl.got_sym.len) * 8);
+    C.got_addr = nl.align_up(cur, 8);
+    cur = C.got_addr + (@as(u64, nl.got_sym.len) * 8);
     let data_file_end = cur;
     let bss_end = nl.place(nl.C_BSS, nl.align_up(cur, nl.class_align(nl.C_BSS)));
 
-    outs[0] = Out.{ name: ".text", rva: text_rva, vsize: text_end - (BASE + text_rva), fsize: 0, foff: 0,
-                    flags: 0x6000_0020 };
-    outs[1] = Out.{ name: ".rdata", rva: rdata_rva, vsize: rdata_end - (BASE + rdata_rva), fsize: 0, foff: 0,
-                    flags: 0x4000_0040 };
-    outs[2] = Out.{ name: ".idata", rva: idata_rva, vsize: @as(u64, idata.len()), fsize: 0, foff: 0,
-                    flags: 0xc000_0040 };
-    outs[3] = Out.{ name: ".data", rva: data_rva, vsize: bss_end - (BASE + data_rva), fsize: 0, foff: 0,
-                    flags: 0xc000_0040 };
-    outs[0].fsize = outs[0].vsize;
-    outs[1].fsize = outs[1].vsize;
-    outs[2].fsize = outs[2].vsize;
-    outs[3].fsize = data_file_end - (BASE + data_rva);
+    C.outs[0] = Out.{ name: ".text", rva: text_rva, vsize: text_end - (BASE + text_rva), fsize: 0, foff: 0,
+                      flags: 0x6000_0020 };
+    C.outs[1] = Out.{ name: ".rdata", rva: rdata_rva, vsize: rdata_end - (BASE + rdata_rva), fsize: 0, foff: 0,
+                      flags: 0x4000_0040 };
+    C.outs[2] = Out.{ name: ".idata", rva: idata_rva, vsize: @as(u64, idata.len()), fsize: 0, foff: 0,
+                      flags: 0xc000_0040 };
+    C.outs[3] = Out.{ name: ".data", rva: data_rva, vsize: bss_end - (BASE + data_rva), fsize: 0, foff: 0,
+                      flags: 0xc000_0040 };
+    C.outs[0].fsize = C.outs[0].vsize;
+    C.outs[1].fsize = C.outs[1].vsize;
+    C.outs[2].fsize = C.outs[2].vsize;
+    C.outs[3].fsize = data_file_end - (BASE + data_rva);
     let mut foff = headers;
     for k in @as(usize, 0)..4 {
-        outs[k].foff = foff;
-        foff += nl.align_up(outs[k].fsize, FILEAL);
+        C.outs[k].foff = foff;
+        foff += nl.align_up(C.outs[k].fsize, FILEAL);
     }
     return Layout.{ nsec: nsec, headers: headers, text_rva: text_rva, pdata_start: pdata_start, pdata_end: pdata_end,
                     debug_at: debug_at, rsds_at: rsds_at, pdb_path: pdb_path, rdata_end: rdata_end, idata: idata,
@@ -1274,7 +1312,7 @@ fn write_contents(b: []mut u8, ly: *Layout) u64 {
     nl.copy_class(b, C_PDATA, file_of);
     nl.copy_class(b, nl.C_DATA, file_of);
     nl.copy_class(b, nl.C_TDATA, file_of);
-    bn.put_at(b, outs[2].foff, ly.idata.view());
+    bn.put_at(b, C.outs[2].foff, ly.idata.view());
     if g_dll {
         write_exports(b, ly.export_at, ly.dll_name);
     }
@@ -1282,11 +1320,11 @@ fn write_contents(b: []mut u8, ly: *Layout) u64 {
     // relocations do not apply to it
     // thunks: jmp [rip + slot] (ARM64: adrp x16, slot; ldr x16, [x16, slot's
     // offset in its page]; br x16)
-    for k in 0..imports.len {
-        let at = thunk_addr + (@as(u64, k) * thunk_size());
-        if A64 {
+    for k in 0..C.imports.len {
+        let at = C.thunk_addr + (@as(u64, k) * thunk_size());
+        if C.A64 {
             let fo = file_of(at);
-            let slot = iat_slot.get(k);
+            let slot = C.iat_slot.get(k);
             bn.w32(b, fo, 0x9000_0010);
             nl.a64_adrp(b, fo, at, slot);
             bn.w32(b, fo + 4, 0xf940_0210);
@@ -1297,13 +1335,13 @@ fn write_contents(b: []mut u8, ly: *Layout) u64 {
         let fo = @truncate(usize, file_of(at));
         b[fo] = 0xff;
         b[fo + 1] = 0x25;
-        rel32(b, at + 2, iat_slot.get(k) - 4);
+        rel32(b, at + 2, C.iat_slot.get(k) - 4);
         b[fo + 6] = 0xcc;
         b[fo + 7] = 0xcc;
     }
     // GOT slots: the addresses of our own symbols
     for k in 0..nl.got_sym.len {
-        abs_at(b, got_addr + (@as(u64, k) * 8), sym_addr(@as(usize, nl.got_obj.get(k)), nl.got_sym.get(k)));
+        abs_at(b, C.got_addr + (@as(u64, k) * 8), sym_addr(@as(usize, nl.got_obj.get(k)), nl.got_sym.get(k)));
     }
     apply_relocs(b);
     nl.sort_rets(b, file_of);
@@ -1324,9 +1362,9 @@ fn write_contents(b: []mut u8, ly: *Layout) u64 {
     // the TLS directory: the template, the index's address, the (empty)
     // callback list, the zero fill, the alignment
     // (the linker's own object's: not the last, the frame tables' bounds follow it)
-    let dir = nl.sym_addr_in(own_index, own_tls_dir);
+    let dir = nl.sym_addr_in(C.own_index, C.own_tls_dir);
     let tls_index = nl.global_addr("axiom.tls_index");
-    abs_at(b, dir, tls_addr);
+    abs_at(b, dir, C.tls_addr);
     abs_at(b, dir + 8, ly.tls_end);
     abs_at(b, dir + 16, tls_index);
     abs_at(b, dir + 24, tls_index + 8);
@@ -1343,20 +1381,20 @@ fn write_contents(b: []mut u8, ly: *Layout) u64 {
 // returns the image's size.
 fn add_sections(f: *mut bn.Bytes, ly: *Layout, ico: []u8) u64 {
     let rel = reloc_section();
-    let reloc_rva = nl.align_up(outs[3].rva + outs[3].vsize, SECT);
-    outs[4] = Out.{ name: ".reloc", rva: reloc_rva, vsize: @as(u64, rel.len()), fsize: @as(u64, rel.len()),
-                    foff: ly.file_size, flags: 0x4200_0040 };
+    let reloc_rva = nl.align_up(C.outs[3].rva + C.outs[3].vsize, SECT);
+    C.outs[4] = Out.{ name: ".reloc", rva: reloc_rva, vsize: @as(u64, rel.len()), fsize: @as(u64, rel.len()),
+                      foff: ly.file_size, flags: 0x4200_0040 };
     f.put(rel.view());
     f.zeros(@truncate(usize, nl.align_up(@as(u64, f.len()), FILEAL) - @as(u64, f.len())));
-    let mut image_size = nl.align_up(reloc_rva + outs[4].vsize, SECT);
+    let mut image_size = nl.align_up(reloc_rva + C.outs[4].vsize, SECT);
     if ly.nsec == 6 {
         let rsrc_rva = image_size;
         let res = icon_resources(ico, rsrc_rva);
-        outs[5] = Out.{ name: ".rsrc", rva: rsrc_rva, vsize: @as(u64, res.len()), fsize: @as(u64, res.len()),
-                        foff: @as(u64, f.len()), flags: 0x4000_0040 };
+        C.outs[5] = Out.{ name: ".rsrc", rva: rsrc_rva, vsize: @as(u64, res.len()), fsize: @as(u64, res.len()),
+                          foff: @as(u64, f.len()), flags: 0x4000_0040 };
         f.put(res.view());
         f.zeros(@truncate(usize, nl.align_up(@as(u64, f.len()), FILEAL) - @as(u64, f.len())));
-        image_size = nl.align_up(rsrc_rva + outs[5].vsize, SECT);
+        image_size = nl.align_up(rsrc_rva + C.outs[5].vsize, SECT);
     }
     return image_size;
 }
@@ -1373,7 +1411,7 @@ fn pe_headers(ly: *Layout, tls_dir: u64, image_size: u64) bn.Bytes {
     h.u8_('E');
     h.u16_(0);
     // COFF file header
-    if A64 {
+    if C.A64 {
         h.u16_(0xaa64);  // IMAGE_FILE_MACHINE_ARM64
     } else {
         h.u16_(0x8664);  // IMAGE_FILE_MACHINE_AMD64
@@ -1393,9 +1431,9 @@ fn pe_headers(ly: *Layout, tls_dir: u64, image_size: u64) bn.Bytes {
     h.u16_(0x20b);
     h.u8_(14);
     h.u8_(0);
-    h.u32_(nl.align_up(outs[0].vsize, FILEAL));  // SizeOfCode
-    let init_size = nl.align_up(outs[1].fsize, FILEAL) + nl.align_up(outs[2].fsize, FILEAL);
-    h.u32_((init_size + nl.align_up(outs[3].fsize, FILEAL)) + nl.align_up(outs[5].fsize, FILEAL));  // initialized
+    h.u32_(nl.align_up(C.outs[0].vsize, FILEAL));  // SizeOfCode
+    let init_size = nl.align_up(C.outs[1].fsize, FILEAL) + nl.align_up(C.outs[2].fsize, FILEAL);
+    h.u32_((init_size + nl.align_up(C.outs[3].fsize, FILEAL)) + nl.align_up(C.outs[5].fsize, FILEAL));  // initialized
     h.u32_(ly.bss_end - ly.data_file_end);  // uninitialized
     h.u32_(nl.global_addr(u.pick(g_dll, "axiom.dll_entry", "axiom.entry")) - BASE);
     h.u32_(ly.text_rva);  // BaseOfCode
@@ -1405,7 +1443,7 @@ fn pe_headers(ly: *Layout, tls_dir: u64, image_size: u64) bn.Bytes {
     // (operating system and subsystem versions: 6.0, Vista, on x86-64; 6.2,
     // the first with ARM64's predecessor, on ARM64, as its loader expects)
     let mut minor: u64 = 0;
-    if A64 {
+    if C.A64 {
         minor = 2;
     }
     h.u16_(6);  // operating system version
@@ -1434,13 +1472,13 @@ fn pe_headers(ly: *Layout, tls_dir: u64, image_size: u64) bn.Bytes {
     h.u32_(0);
     h.u32_(16);
     // data directories
-    let ndll = @as(u64, dlls.len);
+    let ndll = @as(u64, C.dlls.len);
     for d in @as(u64, 0)..16 {
         if (d == 0) and g_dll {
             h.u32_(ly.export_at - BASE);
             h.u32_(export_size(ly.dll_name));
         } else if d == 1 {
-            h.u32_(outs[2].rva);
+            h.u32_(C.outs[2].rva);
             h.u32_((ndll + 1) * 20);
         } else if d == 3 {
             // exceptions: the function table, without which the system
@@ -1451,24 +1489,24 @@ fn pe_headers(ly: *Layout, tls_dir: u64, image_size: u64) bn.Bytes {
             h.u32_(ly.debug_at - BASE);
             h.u32_(28);
         } else if (d == 2) and (ly.nsec == 6) {
-            h.u32_(outs[5].rva);
-            h.u32_(outs[5].vsize);
+            h.u32_(C.outs[5].rva);
+            h.u32_(C.outs[5].vsize);
         } else if d == 5 {
-            h.u32_(outs[4].rva);
-            h.u32_(outs[4].vsize);
+            h.u32_(C.outs[4].rva);
+            h.u32_(C.outs[4].vsize);
         } else if d == 9 {
             h.u32_(tls_dir - BASE);
             h.u32_(40);
         } else if d == 12 {
-            h.u32_(iat_addr - BASE);
-            h.u32_((@as(u64, imports.len) + ndll) * 8);
+            h.u32_(C.iat_addr - BASE);
+            h.u32_((@as(u64, C.imports.len) + ndll) * 8);
         } else {
             h.u32_(0);
             h.u32_(0);
         }
     }
     for k in @as(usize, 0)..@truncate(usize, ly.nsec) {
-        let o = outs[k];
+        let o = C.outs[k];
         name8(&mut h, o.name);
         h.u32_(o.vsize);
         h.u32_(o.rva);
@@ -2084,8 +2122,8 @@ fn data_addr(cv: *CvObj, k: u32) u64 {
 
 // An image address's (an RVA's) section number << 32 | offset in it.
 fn sec_off(rva: u64) u64 {
-    for k in 0..outs.len {
-        let o = outs[k];
+    for k in 0..C.outs.len {
+        let o = C.outs[k];
         if (o.vsize > 0) and (rva >= o.rva) and (rva < (o.rva + o.vsize)) {
             return ((@as(u64, k) + 1) << 32) | (rva - o.rva);
         }
