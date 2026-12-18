@@ -1,5 +1,6 @@
 /* flags: --c-std=gnu17 --c-asm-dialect=intel */
 /* native-only */
+/* requires-cpu: avx512f */
 /* --c-asm-dialect=intel: templates and file-scope asm in the Intel syntax;
    the `{att|intel}` alternatives give their second; operands are written
    as that syntax has them (registers without %, `DWORD PTR [rbp-8]` memory

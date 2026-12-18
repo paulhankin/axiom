@@ -7,7 +7,7 @@ command -v readelf > /dev/null || exit 0
 mkdir -p lib other
 # defined: the dynamic symbols a file defines, with their versions
 defined() {
-    readelf -W --dyn-syms "$1" | awk '$7 != "UND" && $8 != "" && NR > 3 { print $8 }' | sort | paste -sd ' ' -
+    readelf -W --dyn-syms "$1" | awk '$7 != "UND" && $8 != "" && NR > 3 { print $8 }' | LC_ALL=C sort | paste -sd ' ' -
 }
 verdefs() {
     readelf -V "$1" | sed -n '/version_d/,/^$/p' | grep -E 'Rev:|Parent' | sed 's/^ *[0-9a-fx]*: *//'

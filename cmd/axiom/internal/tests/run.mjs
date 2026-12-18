@@ -93,6 +93,29 @@ const listOnly = argv.includes('--list');
 const verbose = argv.includes('--verbose');
 const extraFlags = argv.filter(a => /^-O[0-3]$/.test(a) || /^--units=(module|program)$/.test(a) || a === '-g');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-tests-'));
+// The C host files native builds link (--link=), for Linux compiled once here
+// by the system's C compiler as the compiler would compile them for every
+// build (main.ax, cc_compile: cc -c -O2 -fno-omit-frame-pointer), which took
+// most of a small native test's time: an object per file, or the source
+// itself for another target (the compiler compiles it its own way) or when
+// there is no C compiler (each build then reports it).
+const hostObjs = new Map();
+const hostC = (rel) => {
+  const src = path.join(root, rel);
+  if (!native || noC || process.env.AXIOM_NATIVE_TARGET || process.platform !== 'linux') return src;
+  if (!hostObjs.has(src)) {
+    const obj = path.join(tmp, `host-${path.basename(src, '.c')}.o`);
+    let made = src;
+    for (const cc of ['cc', 'clang', 'gcc']) {
+      const r = spawnSync(cc, ['-c', '-O2', '-fno-omit-frame-pointer', src, '-o', obj], { stdio: 'ignore' });
+      if (r.error) continue;  // not installed: the next
+      if (r.status === 0) made = obj;
+      break;
+    }
+    hostObjs.set(src, made);
+  }
+  return hostObjs.get(src);
+};
 // The flags of an Axiom build: the suite's, and its overflow mode unless the
 // test's own flags (own) name one.
 const overflowFlags = argv.filter((a) => /^--overflow=(wrap|trap|report)$/.test(a));
@@ -118,9 +141,9 @@ process.env.AXIOM_CHECK_IR ??= '1';
 const testTimeout = ['--timeout=60000'];
 
 // spawnSync's result ({ status, signal, stdout, stderr, error }; text), as a
-// promise. Honors cwd, env and timeout.
+// promise. Honors cwd, env, input and timeout.
 function spawnAsync(cmd, args, opts = {}) {
-  const { timeout, encoding, maxBuffer, ...rest } = opts;
+  const { timeout, encoding, maxBuffer, input, ...rest } = opts;
   return new Promise((resolve) => {
     const out = [], err = [];
     let error, timer, done = false;
@@ -131,7 +154,8 @@ function spawnAsync(cmd, args, opts = {}) {
       resolve({ status, signal, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'), error });
     };
     let p;
-    try { p = spawn(cmd, args, { ...rest, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { error = e; finish(null, null); return; }
+    try { p = spawn(cmd, args, { ...rest, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] }); } catch (e) { error = e; finish(null, null); return; }
+    if (input !== undefined) { p.stdin.on('error', () => {}); p.stdin.end(input); }
     p.stdout.on('data', (b) => out.push(b));
     p.stderr.on('data', (b) => err.push(b));
     p.on('error', (e) => { error = e; if (p.pid === undefined) finish(null, null); });
@@ -409,7 +433,7 @@ await section('', byFile([...files(path.join(root, 'cmd/axiom/internal/tests/run
   fs.mkdirSync(dir);
   const out = path.join(dir, path.basename(f, '.ax') + (native ? '' : '.wasm'));
   const args = ['build', f, '--format=agent-json', '-o', out, ...d.flags, ...axFlags(d.flags)];
-  if (native) args.push(nativeTarget, `--link=${path.join(root, noC ? 'cmd/axiom/internal/tests/native_rt.ax' : 'cmd/axiom/internal/tests/native_rt.c')}`);
+  if (native) args.push(nativeTarget, `--link=${noC ? path.join(root, 'cmd/axiom/internal/tests/native_rt.ax') : hostC('cmd/axiom/internal/tests/native_rt.c')}`);
   if (native && process.arch === 'x64' && !process.env.AXIOM_NATIVE_TARGET) args.push(...d.x64Flags);
   if (!native) args.push(...d.wasmFlags);
   for (const l of d.links) args.push(`--link=${path.join(path.dirname(f), l)}`);
@@ -449,6 +473,19 @@ const checkJson = async (f) => {
   try { return { status: c.status, diags: JSON.parse(c.stdout).diagnostics }; } catch { return { status: c.status, diags: null, out: c.stdout + c.stderr }; }
 };
 const onlyWasm = () => (native ? 'checked by the run without --native' : null);
+
+// Whether this processor has an extension, by its /proc/cpuinfo name
+// (avx512f, avx2, ...). Where there is no /proc/cpuinfo it is assumed to.
+let hostCpuFlags = null;
+const hostCpuHas = (name) => {
+  if (hostCpuFlags === null) {
+    try {
+      const m = /^(?:flags|Features)\s*:\s*(.*)$/m.exec(fs.readFileSync('/proc/cpuinfo', 'utf8'));
+      hostCpuFlags = m ? new Set(m[1].trim().split(/\s+/)) : undefined;
+    } catch { hostCpuFlags = undefined; }
+  }
+  return hostCpuFlags === undefined || hostCpuFlags.has(name);
+};
 await section('', byFile(idiomFiles, 'one error', async (f) => {
   const want = directives(fs.readFileSync(f, 'utf8')).errors;
   if (want.length !== 1) return 'the file must name exactly one expected error';
@@ -596,6 +633,11 @@ const cRunTest = async (f) => {
   if (/\/\* windows-only \*\//.test(src) && !(native && /windows/.test(process.env.AXIOM_NATIVE_TARGET || ''))) return { skip: true, reason: 'Windows only' };
   // (/* macos-only */: natively for macOS targets only, as the platform's own forms)
   if (/\/\* macos-only \*\//.test(src) && !(native && /macos|darwin/.test(process.env.AXIOM_NATIVE_TARGET || (process.platform === 'darwin' ? 'macos' : '')))) return { skip: true, reason: 'macOS only' };
+  // (/* requires-cpu: avx512f ... */: the program executes those extensions'
+  // instructions itself, in asm the compiler cannot check: built always, run
+  // only where this processor has them)
+  const needCpu = [...src.matchAll(/\/\* requires-cpu: (.*?) \*\//g)].flatMap((m) => m[1].trim().split(/\s+/));
+  const missingCpu = native && !buildOnly ? needCpu.filter((x) => !hostCpuHas(x)) : [];
   const out = path.join(tmp, `c-${path.basename(f, '.c')}${native ? '' : '.wasm'}`);
   if (/\/\* check-only \*\//.test(src)) {
     const c = await spawnAsync(compiler, ['check', f, `-I${path.join(root, 'cmd/axiom/internal/tests/c')}`, ...flags], { encoding: 'utf8', timeout: compileTimeout });
@@ -612,7 +654,7 @@ const cRunTest = async (f) => {
   if (native && noC && !pinned) args.push(nativeTarget, path.join(root, 'cmd/axiom/internal/tests/c/host_c.c'));
   // (host_native.c is the system C library's client: the program links that
   // library, not the compiler's, whose names would take the place of its)
-  else if (native && !pinned) args.push(nativeTarget, `--link=${path.join(root, 'cmd/axiom/internal/tests/c/host_native.c')}`, '--c-freestanding');
+  else if (native && !pinned) args.push(nativeTarget, `--link=${hostC('cmd/axiom/internal/tests/c/host_native.c')}`, '--c-freestanding');
   else if (process.env.AXIOM_C_TARGET && !flags.some((x) => x.startsWith('--target='))) args.push(`--target=${process.env.AXIOM_C_TARGET}`);
   const c = await spawnAsync(compiler, args, { encoding: 'utf8', timeout: compileTimeout });
   if (c.error && c.error.code === 'ETIMEDOUT') return `the compiler did not finish in ${compileTimeout / 1000} s`;
@@ -628,6 +670,7 @@ const cRunTest = async (f) => {
   const wcodes = json ? json.diagnostics.filter((x) => x.severity === 'warning').map((x) => x.code) : [];
   for (const w of warnings) if (!wcodes.includes(w)) return `expected warning ${w}, got [${wcodes.join(', ')}]`;
   if (buildOnly) return checkBuilt(out);
+  if (missingCpu.length) return { skip: true, reason: `built; this processor lacks ${missingCpu.join(', ')}` };
   const r = native ? await runNative(out) : await runWasm(out);
   if (native && r.status === 1 && /^axiom: this program was built for processors with extensions this one lacks\b/m.test(r.stderr || '')) {
     return { skip: true, reason: 'CPU lacks required extensions' };
@@ -4874,12 +4917,26 @@ await section('axiom lsp', {
     const timeout = (pr, what) => Promise.race([pr, new Promise((_, rej) => setTimeout(() => rej(new Error(`no ${what}: ${err}`)), 60000))]);
     const published = (f) => timeout(new Promise((done) => { diagWait = { uri: 'file://' + f, done }; }), `diagnostics for ${f}`);
     const docs = new Map();
-    const ide = (f, q, more) => {
+    const ideInput = () => {
       const parts = [];
       for (const [d, t] of docs) { const b = Buffer.from(t); parts.push(Buffer.from(`${d}\n${b.length}\n`), b); }
-      const r = spawnSync(compiler, ['ide', f, `--query=${q}`, ...more, ...opts], { cwd: dir, input: Buffer.concat(parts), encoding: 'utf8' });
-      return r.status === 0 && r.stdout.length ? JSON.parse(r.stdout) : null;
+      return Buffer.concat(parts);
     };
+    const ideArgs = (f, q, more) => ['ide', f, `--query=${q}`, ...more, ...opts];
+    const ideResult = (r) => r.status === 0 && r.stdout.length ? JSON.parse(r.stdout) : null;
+    const ide = (f, q, more) => ideResult(spawnSync(compiler, ideArgs(f, q, more), { cwd: dir, input: ideInput(), encoding: 'utf8' }));
+    // (the same, without waiting: at most `jobs` at a time, each on the
+    // documents as they are when it is asked)
+    let ideRunning = 0;
+    const ideQueue = [];
+    const ideNext = () => {
+      while (ideRunning < jobs && ideQueue.length) {
+        const [args, input, done] = ideQueue.shift();
+        ideRunning++;
+        spawnAsync(compiler, args, { cwd: dir, input, encoding: 'utf8' }).then((r) => { ideRunning--; done(ideResult(r)); ideNext(); });
+      }
+    };
+    const ideLater = (f, q, more) => new Promise((done) => { ideQueue.push([ideArgs(f, q, more), ideInput(), done]); ideNext(); });
     let version = 1;
     const open = async (f) => { const t = fs.readFileSync(f, 'utf8'); docs.set(f, t); const w = published(f); send({ jsonrpc: '2.0', method: 'textDocument/didOpen', params: { textDocument: { uri: 'file://' + f, languageId: 'axiom', version: 1, text: t } } }); await w; };
     const edit = async (f, t) => { docs.set(f, t); const w = published(f); send({ jsonrpc: '2.0', method: 'textDocument/didChange', params: { textDocument: { uri: 'file://' + f, version: ++version }, contentChanges: [{ text: t }] } }); await w; };
@@ -4887,14 +4944,17 @@ await section('axiom lsp', {
     const problems = [];
     const same = (what, got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) problems.push(`${what}:\n  lsp: ${JSON.stringify(got)}\n  ide: ${JSON.stringify(want)}`); };
     const checkDiags = (f, what) => same(`${what}: diagnostics of ${path.basename(f)}`, diags.get('file://' + f), ide(f, 'diagnostics', []));
+    // (the server's answer now; the comparison with axiom ide's goes in
+    // pending, which everywhere awaits before the documents change)
+    const pending = [];
     const ask = async (f, q, pos, what) => {
       const params = { textDocument: { uri: 'file://' + f } }, more = [];
       if (pos) { params.position = pos; more.push(`--pos=${pos.line}:${pos.character}`); }
       if (q === 'rename') { params.newName = 'renamed'; more.push('--new-name=renamed'); }
       if (q === 'references') params.context = { includeDeclaration: true };
       const r = await timeout(request('textDocument/' + q, params), q);
-      const want = ide(f, q, more);
-      same(`${what}: ${q} at ${pos ? `${pos.line}:${pos.character}` : ''} in ${path.basename(f)}`, q === 'rename' && want === null && r.error ? null : r.result, want);
+      pending.push(ideLater(f, q, more).then((want) =>
+        same(`${what}: ${q} at ${pos ? `${pos.line}:${pos.character}` : ''} in ${path.basename(f)}`, q === 'rename' && want === null && r.error ? null : r.result, want)));
     };
     // every name and every '.' and '(' of a document
     const everywhere = async (f, what, every = 1) => {
@@ -4909,6 +4969,7 @@ await section('axiom lsp', {
           if (m[0].length > 1) { await ask(f, 'references', pos, what); await ask(f, 'rename', pos, what); }
         }
       }
+      await Promise.all(pending.splice(0));
     };
     try {
       await timeout(request('initialize', {}), 'initialize');

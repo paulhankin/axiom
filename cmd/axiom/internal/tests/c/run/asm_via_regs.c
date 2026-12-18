@@ -1,5 +1,6 @@
 /* flags: --c-std=gnu17 */
 /* native-only */
+/* requires-cpu: avx512f */
 /* Asm operands in registers the compiler does not allocate (x86-64): the x87
    stack ('t' st(0), 'u' st(1), 'f'; the inputs the template pops clobbered,
    an output tied to an input with "0"), AVX-512 mask registers ('k'), MMX
