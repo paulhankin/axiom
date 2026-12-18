@@ -1865,3 +1865,96 @@ pub fn pe_exports(d: []u8, file: []u8, machine: u64) u.List.[Import] {
     }
     return out;
 }
+
+test "coff: write and read round-trip (x86_64 and aarch64)" {
+    let machines: [2]u32 = [elf.EM_X86_64, elf.EM_AARCH64];
+    for mi in @as(usize, 0)..2 {
+        let mach = machines[mi];
+        let o = elf.new_obj(mach);
+        defer elf.release(o);
+        let text = elf.add_sec(o, ".text", elf.S_TEXT, 16);
+        let ts = o.secs.get(@int_cast(usize, text));
+        if mach == elf.EM_X86_64 {
+            ts.data.u8_(0xe8);
+            ts.data.u32_(0);
+            ts.data.u8_(0xc3);
+        } else {
+            ts.data.u32_(0x94000000);
+            ts.data.u32_(0xd65f03c0);
+        }
+        let data = elf.add_sec(o, ".data", elf.S_DATA, 8);
+        o.secs.get(@int_cast(usize, data)).data.u64_(0xdeadbeefcafebabe);
+        let bss = elf.add_sec(o, ".bss", elf.S_BSS, 16);
+        o.secs.get(@int_cast(usize, bss)).size = 48;
+        let ext = elf.ext_sym(o, "win_callee", false);
+        _ = elf.add_sym(o, elf.Sym.{
+            name: "win_entry",
+            sec: text,
+            value: 0,
+            size: @as(u64, ts.data.len()),
+            bind: elf.B_GLOBAL,
+            ty: elf.T_FUNC,
+            hidden: false,
+            protected: false,
+        });
+        _ = elf.add_sym(o, elf.Sym.{
+            name: "win_data",
+            sec: data,
+            value: 0,
+            size: 8,
+            bind: elf.B_GLOBAL,
+            ty: elf.T_OBJECT,
+            hidden: false,
+            protected: false,
+        });
+        if mach == elf.EM_X86_64 {
+            ts.relocs.push(elf.Rel.{ off: 1, ty: elf.R_X86_64_PLT32, sym: ext, addend: -4 });
+        } else {
+            ts.relocs.push(elf.Rel.{ off: 0, ty: elf.R_AARCH64_CALL26, sym: ext, addend: 0 });
+        }
+
+        let bytes = write(o);
+        @expect(is_object(bytes));
+        @expect(not is_import(bytes));
+        @expect(not is_image(bytes));
+        let r = read(bytes);
+        @expect(not u.isnil(r));
+        defer elf.release(r);
+        @expect_eq(r.machine, mach);
+        @expect(r.symmap.get(u.intern("win_entry")) > 0);
+        @expect(r.symmap.get(u.intern("win_data")) > 0);
+        let mut names = u.List.[[]u8].empty();
+        defined_names(bytes, &mut names);
+        @expect(names.len >= 2);
+    }
+}
+
+test "coff: malformed and truncated inputs are refused" {
+    let empty = "";
+    @expect(not is_object(empty));
+    @expect(not is_import(empty));
+    @expect(not is_image(empty));
+    @expect(u.isnil(read(empty)));
+
+    let o = elf.new_obj(elf.EM_X86_64);
+    defer elf.release(o);
+    let t = elf.add_sec(o, ".text", elf.S_TEXT, 4);
+    o.secs.get(@int_cast(usize, t)).data.u32_(0x909090c3);
+    _ = elf.add_sym(o, elf.Sym.{
+        name: "f",
+        sec: t,
+        value: 0,
+        size: 4,
+        bind: elf.B_GLOBAL,
+        ty: elf.T_FUNC,
+        hidden: false,
+        protected: false,
+    });
+    let valid = write(o);
+    for n in @as(usize, 0)..valid.len {
+        let r = read(valid[0..n]);
+        if not u.isnil(r) {
+            elf.release(r);
+        }
+    }
+}

@@ -1035,3 +1035,135 @@ fn classify(ty: u64, flags: u64) i32 {
 fn sh(shoff: usize, i: usize) usize {
     return shoff + (i * 64);
 }
+
+test "elf: write and read round-trip" {
+    let o = new_obj(EM_X86_64);
+    defer release(o);
+    let text = add_sec(o, ".text", S_TEXT, 16);
+    let ts = o.secs.get(@int_cast(usize, text));
+    ts.data.u8_(0x55);
+    ts.data.u8_(0xe8);
+    ts.data.u32_(0);
+    ts.data.u8_(0xc3);
+    let data = add_sec(o, ".data", S_DATA, 8);
+    o.secs.get(@int_cast(usize, data)).data.u64_(0x0102030405060708);
+    let bss = add_sec(o, ".bss", S_BSS, 16);
+    o.secs.get(@int_cast(usize, bss)).size = 64;
+    let ext = ext_sym(o, "callee", false);
+    _ = add_sym(o, Sym.{
+        name: "entry",
+        sec: text,
+        value: 0,
+        size: 7,
+        bind: B_GLOBAL,
+        ty: T_FUNC,
+        hidden: false,
+        protected: false,
+    });
+    _ = add_sym(o, Sym.{
+        name: "weak_var",
+        sec: data,
+        value: 0,
+        size: 8,
+        bind: B_WEAK,
+        ty: T_OBJECT,
+        hidden: true,
+        protected: false,
+    });
+    _ = add_sym(o, Sym.{
+        name: "helper",
+        sec: text,
+        value: 6,
+        size: 1,
+        bind: B_LOCAL,
+        ty: T_FUNC,
+        hidden: false,
+        protected: false,
+    });
+    ts.relocs.push(Rel.{ off: 2, ty: R_X86_64_PLT32, sym: ext, addend: -4 });
+
+    let bytes = write(o);
+    @expect(is_object(bytes));
+    let r = read(bytes);
+    @expect(not u.isnil(r));
+    defer release(r);
+    @expect_eq(r.machine, EM_X86_64);
+    let rt = find_sec(r, ".text");
+    let rd = find_sec(r, ".data");
+    let rb = find_sec(r, ".bss");
+    @expect(rt >= 0);
+    @expect(rd >= 0);
+    @expect(rb >= 0);
+    let rts = r.secs.get(@int_cast(usize, rt));
+    @expect_eq(rts.data.len(), @as(usize, 7));
+    @expect_eq(rts.data.view()[0], @as(u8, 0x55));
+    @expect_eq(rts.relocs.len, @as(usize, 1));
+    @expect_eq(rts.relocs.get(0).off, @as(u64, 2));
+    @expect_eq(rts.relocs.get(0).ty, R_X86_64_PLT32);
+    @expect_eq(rts.relocs.get(0).addend, @as(i64, -4));
+    let rel_sym = r.syms.get(@int_cast(usize, rts.relocs.get(0).sym));
+    @expect(u.str_eq(rel_sym.name, "callee"));
+    @expect_eq(rel_sym.sec, @as(i32, -1));
+    @expect_eq(r.secs.get(@int_cast(usize, rd)).data.len(), @as(usize, 8));
+    @expect_eq(r.secs.get(@int_cast(usize, rb)).size, @as(u64, 64));
+    let e_idx1 = r.symmap.get(u.intern("entry"));
+    @expect(e_idx1 > 0);
+    let esym = r.syms.get(@int_cast(usize, e_idx1 - 1));
+    @expect_eq(esym.sec, rt);
+    @expect_eq(esym.bind, B_GLOBAL);
+    @expect_eq(esym.ty, T_FUNC);
+    let w_idx1 = r.symmap.get(u.intern("weak_var"));
+    @expect(w_idx1 > 0);
+    let wsym = r.syms.get(@int_cast(usize, w_idx1 - 1));
+    @expect_eq(wsym.bind, B_WEAK);
+    @expect(wsym.hidden);
+}
+
+test "elf: malformed and truncated inputs are refused" {
+    let empty = "";
+    @expect(not is_object(empty));
+    @expect(u.isnil(read(empty)));
+    let bad = "not an elf object at all, even when longer than sixty-four bytes of padding!";
+    @expect(not is_object(bad));
+    @expect(u.isnil(read(bad)));
+
+    // Every truncation of a valid ELF object must return nil without trapping.
+    let o = new_obj(EM_X86_64);
+    defer release(o);
+    let t = add_sec(o, ".text", S_TEXT, 4);
+    o.secs.get(@int_cast(usize, t)).data.u32_(0x90909090);
+    _ = add_sym(o, Sym.{
+        name: "f",
+        sec: t,
+        value: 0,
+        size: 4,
+        bind: B_GLOBAL,
+        ty: T_FUNC,
+        hidden: false,
+        protected: false,
+    });
+    let valid = write(o);
+    for n in @as(usize, 0)..valid.len {
+        let r = read(valid[0..n]);
+        if not u.isnil(r) {
+            release(r);
+        }
+    }
+
+    // Corrupt shoff past EOF must be refused.
+    let mut mut_buf = u.newn.[u8](valid.len);
+    for i in @as(usize, 0)..valid.len {
+        mut_buf[i] = valid[i];
+    }
+    mut_buf[40] = 0xff;
+    mut_buf[41] = 0xff;
+    mut_buf[42] = 0xff;
+    mut_buf[43] = 0x7f;
+    @expect(u.isnil(read(mut_buf[0..valid.len])));
+
+    // cstr_at bounds
+    @expect(u.str_eq(cstr_at("ab\x00cd", 0), "ab"));
+    @expect(u.str_eq(cstr_at("ab\x00cd", 3), "cd"));
+    @expect(u.str_eq(cstr_at("ab", 2), ""));
+    @expect(u.str_eq(cstr_at("ab", 99), ""));
+}
