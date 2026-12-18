@@ -47,15 +47,6 @@ import "nlink.ax" as nl;
 import "util.ax" as u;
 
 const EXEC_BASE: u64 = 0x400000;
-// The image's address: an executable's, or 0 for a shared library (which the
-// dynamic linker places anywhere: every address it holds is relocated).
-let mut image_base: u64 = 0x400000;
-// Linking a shared library (link_shared) rather than an executable.
-let mut shared: bool = false;
-// Of dyn_syms, the first n_imports are the libraries' (undefined here); the
-// link's own exported definitions follow (a shared library's: export_symbols;
-// an executable's that its libraries refer to: export_referenced).
-let mut n_imports: usize = 0;
 const PAGE: u64 = 0x10000;
 
 // A shared library: its SONAME and defined dynamic symbols.
@@ -74,18 +65,116 @@ struct Lib {
     known: bool,  // its symbols were read
 }
 
-let mut M: u32 = 0;
-let mut libs: u.List.[*mut Lib] = u.List.[*mut Lib].{ data: @ptr_from_int(*mut *mut Lib, 0), len: 0, cap: 0 };
-let mut plt_syms: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 };  // gsym index per stub
-let mut dyn_syms: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 };  // gsym index per dynsym - 1
-let mut n_abs_dyn: usize = 0;
+struct Seg {
+    vaddr: u64,
+    off: u64,
+    filesz: u64,
+    memsz: u64,
+}
 
-let mut tls_addr: u64 = 0;
-let mut tls_memsz: u64 = 0;
-let mut tls_align: u64 = 1;
-let mut got_addr: u64 = 0;
-let mut static_link: bool = false;
-let mut plt_addr: u64 = 0;
+struct VersionScript {
+    read: bool,
+    ok: bool,
+    nodes: u.List.[VNode],
+    pats: u.List.[VPat],
+    cxx: bool,  // (some pattern is an extern "C++" block's)
+}
+
+fn new_version_script() VersionScript {
+    return VersionScript.{
+        read: false,
+        ok: false,
+        nodes: u.List.[VNode].empty(),
+        pats: u.List.[VPat].empty(),
+        cxx: false,
+    };
+}
+
+// Per-link state (reset cleanly at the start of every link_image call).
+struct LinkCtx {
+    image_base: u64,
+    shared: bool,
+    n_imports: usize,
+    M: u32,
+    libs: u.List.[*mut Lib],
+    plt_syms: u.List.[u32],
+    dyn_syms: u.List.[u32],
+    n_abs_dyn: usize,
+    tls_addr: u64,
+    tls_memsz: u64,
+    tls_align: u64,
+    got_addr: u64,
+    static_link: bool,
+    plt_addr: u64,
+    vs: VersionScript,
+    copies: u.List.[u32],
+    slot_kind: u.List.[u8],
+    local_ifuncs: u.SymMap.[u32],
+    n_tail_rels: u64,
+    by_default_version: u.SymMap.[u8],
+    segs: [3]Seg,
+}
+
+fn new_ctx(machine: u32, is_shared: bool) LinkCtx {
+    return LinkCtx.{
+        image_base: pick_u64(is_shared, 0, EXEC_BASE),
+        shared: is_shared,
+        n_imports: 0,
+        M: machine,
+        libs: u.List.[*mut Lib].empty(),
+        plt_syms: u.List.[u32].empty(),
+        dyn_syms: u.List.[u32].empty(),
+        n_abs_dyn: 0,
+        tls_addr: 0,
+        tls_memsz: 0,
+        tls_align: 1,
+        got_addr: 0,
+        static_link: false,
+        plt_addr: 0,
+        vs: new_version_script(),
+        copies: u.List.[u32].empty(),
+        slot_kind: u.List.[u8].empty(),
+        local_ifuncs: u.SymMap.[u32].{ keys: u.nil.[usize](), vals: u.nil.[u32](), cap: 0, len: 0 },
+        n_tail_rels: 0,
+        by_default_version: u.SymMap.[u8].{ keys: u.nil.[usize](), vals: u.nil.[u8](), cap: 0, len: 0 },
+        segs: [Seg.{ vaddr: 0, off: 0, filesz: 0, memsz: 0 }, Seg.{ vaddr: 0, off: 0, filesz: 0, memsz: 0 },
+               Seg.{ vaddr: 0, off: 0, filesz: 0, memsz: 0 }],
+    };
+}
+
+let mut C: LinkCtx = LinkCtx.{
+    image_base: EXEC_BASE,
+    shared: false,
+    n_imports: 0,
+    M: 0,
+    libs: u.List.[*mut Lib].{ data: @ptr_from_int(*mut *mut Lib, 0), len: 0, cap: 0 },
+    plt_syms: u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 },
+    dyn_syms: u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 },
+    n_abs_dyn: 0,
+    tls_addr: 0,
+    tls_memsz: 0,
+    tls_align: 1,
+    got_addr: 0,
+    static_link: false,
+    plt_addr: 0,
+    vs: VersionScript.{
+        read: false,
+        ok: false,
+        nodes: u.List.[VNode].{ data: @ptr_from_int(*mut VNode, 0), len: 0, cap: 0 },
+        pats: u.List.[VPat].{ data: @ptr_from_int(*mut VPat, 0), len: 0, cap: 0 },
+        cxx: false,
+    },
+    copies: u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 },
+    slot_kind: u.List.[u8].{ data: @ptr_from_int(*mut u8, 0), len: 0, cap: 0 },
+    local_ifuncs: u.SymMap.[u32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut u32, 0), cap: 0,
+                                   len: 0 },
+    n_tail_rels: 0,
+    by_default_version: u.SymMap.[u8].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut u8, 0), cap: 0,
+                                        len: 0 },
+    segs: [
+        Seg.{ vaddr: 0, off: 0, filesz: 0, memsz: 0 }, Seg.{ vaddr: 0, off: 0, filesz: 0, memsz: 0 },
+        Seg.{ vaddr: 0, off: 0, filesz: 0, memsz: 0 }],
+};
 
 /// The link's further inputs (set before link): archive members that may
 /// be taken (each an object whose name says where it is from), shared
@@ -111,8 +200,6 @@ pub let mut g_allow_undefined: bool = false;
 /// `global:` list matches it (one no node matches: the base version). One
 /// node of no name gives no versions, only its lists.
 pub let mut g_version_script: []u8 = "";
-let mut vs_read: bool = false;
-let mut vs_ok: bool = false;
 
 // A node of the version script: its name ("": the anonymous one) and the
 // nodes it depends on (indices in vs_nodes, which are before it).
@@ -131,10 +218,6 @@ struct VPat {
     cxx: bool,
     literal: bool,
 }
-
-let mut vs_nodes: u.List.[VNode] = u.List.[VNode].{ data: @ptr_from_int(*mut VNode, 0), len: 0, cap: 0 };
-let mut vs_pats: u.List.[VPat] = u.List.[VPat].{ data: @ptr_from_int(*mut VPat, 0), len: 0, cap: 0 };
-let mut vs_cxx: bool = false;  // (some pattern is an extern "C++" block's)
 
 fn vs_space(c: u8) bool {
     return (c == ' ') or (c == '\t') or (c == '\n') or (c == '\r');
@@ -212,15 +295,15 @@ fn vs_words(text: []u8) u.List.[[]u8] {
 }
 
 // A pattern of node `node`'s list (`local`), as the script writes it.
-fn vs_pattern(w: []u8, node: i32, local: bool, cxx: bool) void {
+fn vs_pattern(vs: *mut VersionScript, w: []u8, node: i32, local: bool, cxx: bool) void {
     let mut p = w;
     let quoted = (p.len >= 2) and (p[0] == '"') and (p[p.len - 1] == '"');
     if quoted {
         p = p[1..p.len - 1];
     }
-    vs_pats.push(VPat.{ pat: u.intern(p), node: node, local: local, cxx: cxx, literal: quoted or not is_glob(p) });
+    vs.pats.push(VPat.{ pat: u.intern(p), node: node, local: local, cxx: cxx, literal: quoted or not is_glob(p) });
     if cxx {
-        vs_cxx = true;
+        vs.cxx = true;
     }
 }
 
@@ -230,14 +313,19 @@ fn vs_pattern(w: []u8, node: i32, local: bool, cxx: bool) void {
 // lists are `global:` and `local:` and patterns each ended by `;`, and
 // extern blocks of patterns, `extern "C++" { ... };` (or "C").
 fn read_version_script() bool {
-    vs_read = true;
+    C.vs.read = true;
     let text = u.read_file(g_version_script);
     if u.isnos(text) {
         nl.err(u.f1("cannot read the version script %s", g_version_script));
         return false;
     }
+    return vs_parse(&mut C.vs, text, g_version_script);
+}
+
+fn vs_parse(vs: *mut VersionScript, text: []u8, path: []u8) bool {
+    vs.read = true;
     let ws = vs_words(text).items();
-    let bad = u.f1("the version script %s is malformed: ", g_version_script);
+    let bad = u.f1("the version script %s is malformed: ", path);
     let mut i: usize = 0;
     let mut anon = false;
     while i < ws.len {
@@ -254,19 +342,19 @@ fn read_version_script() bool {
         }
         if (name.len == 0) or anon {
             anon = true;
-            if vs_nodes.len > 0 {
+            if vs.nodes.len > 0 {
                 nl.err(u.cat2(bad, "a version node of no name must be the script's only one"));
                 return false;
             }
         }
-        for n in vs_nodes.items() {
+        for n in vs.nodes.items() {
             if u.same(n.name, name) {
                 nl.err(u.f2("%sthe version %s is defined twice", bad, name));
                 return false;
             }
         }
-        let node = @int_cast(i32, vs_nodes.len);
-        vs_nodes.push(VNode.{ name: name, deps: u.List.[i32].empty() });
+        let node = @int_cast(i32, vs.nodes.len);
+        vs.nodes.push(VNode.{ name: name, deps: u.List.[i32].empty() });
         i += 1;  // ({)
         let mut local = false;
         let mut closed = false;
@@ -306,7 +394,7 @@ fn read_version_script() bool {
                         i += 1;
                         continue;
                     }
-                    vs_pattern(p, node, local, u.str_eq(lang, "\"C++\""));
+                    vs_pattern(vs, p, node, local, u.str_eq(lang, "\"C++\""));
                     i += 1;
                 }
                 if not ended {
@@ -326,7 +414,7 @@ fn read_version_script() bool {
                 nl.err(u.f2("%sthe pattern %s is not followed by ';'", bad, w));
                 return false;
             }
-            vs_pattern(w, node, local, false);
+            vs_pattern(vs, w, node, local, false);
             i += 2;
         }
         if not closed {
@@ -341,8 +429,8 @@ fn read_version_script() bool {
             }
             let dn = u.intern(ws[i]);
             let mut found: i32 = -1;
-            for k in 0..vs_nodes.len {
-                if u.same(vs_nodes.get(k).name, dn) and (vs_nodes.get(k).name.len > 0) {
+            for k in 0..vs.nodes.len {
+                if u.same(vs.nodes.get(k).name, dn) and (vs.nodes.get(k).name.len > 0) {
                     found = @int_cast(i32, k);
                 }
             }
@@ -350,7 +438,7 @@ fn read_version_script() bool {
                 nl.err(u.f2("%sthe version %s it depends on is not defined before it", bad, dn));
                 return false;
             }
-            vs_nodes.at_mut(@int_cast(usize, node)).deps.push(found);
+            vs.nodes.at_mut(@int_cast(usize, node)).deps.push(found);
             i += 1;
         }
         if i >= ws.len {
@@ -359,7 +447,7 @@ fn read_version_script() bool {
         }
         i += 1;
     }
-    vs_ok = true;
+    vs.ok = true;
     return true;
 }
 
@@ -369,19 +457,19 @@ fn have_script() bool {
     if g_version_script.len == 0 {
         return false;
     }
-    if not vs_read {
+    if not C.vs.read {
         _ = read_version_script();
     }
-    return vs_ok;
+    return C.vs.ok;
 }
 
 // The version definitions a shared library has (with the base version):
 // 0 without a script of named nodes.
 fn n_verdefs() u64 {
-    if not shared or not have_script() or (vs_nodes.len == 0) or (vs_nodes.get(0).name.len == 0) {
+    if not C.shared or not have_script() or (C.vs.nodes.len == 0) or (C.vs.nodes.get(0).name.len == 0) {
         return 0;
     }
-    return @as(u64, vs_nodes.len) + 1;
+    return @as(u64, C.vs.nodes.len) + 1;
 }
 
 // Is pattern p a glob (with *, ? or [)?
@@ -487,13 +575,17 @@ fn script_node(name: []u8) i32 {
     if not have_script() {
         return VS_BASE;
     }
+    return vs_match(&C.vs, name);
+}
+
+fn vs_match(vs: *VersionScript, name: []u8) i32 {
     let mut cname: []u8 = "";
-    if vs_cxx {
+    if vs.cxx {
         cname = dm.demangle(name);
     }
     for step in @as(i32, 0)..3 {
         for want_local in [false, true] {
-            for p in vs_pats.items() {
+            for p in vs.pats.items() {
                 if p.local != want_local {
                     continue;
                 }
@@ -514,7 +606,7 @@ fn script_node(name: []u8) i32 {
                     if p.local {
                         return VS_LOCAL;
                     }
-                    if vs_nodes.get(@int_cast(usize, p.node)).name.len == 0 {
+                    if vs.nodes.get(@int_cast(usize, p.node)).name.len == 0 {
                         return VS_BASE;
                     }
                     return p.node;
@@ -555,8 +647,8 @@ fn node_of(v: []u8) i32 {
         return -1;
     }
     let k = u.intern(v);
-    for i in 0..vs_nodes.len {
-        if u.same(vs_nodes.get(i).name, k) and (k.len > 0) {
+    for i in 0..C.vs.nodes.len {
+        if u.same(C.vs.nodes.get(i).name, k) and (k.len > 0) {
             return @int_cast(i32, i);
         }
     }
@@ -586,7 +678,6 @@ pub fn add_runpath(dir: []u8) void {
 pub let mut g_c_lib_axiom: bool = true;
 
 // The copy relocations: per copied symbol its global, in .bss.
-let mut copies: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 };
 
 // What GOT slots hold beyond an address (by slot: SLOT_*; the list may be
 // shorter than the GOT): the slot a canonical PLT stub jumps through
@@ -597,31 +688,27 @@ let mut copies: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), 
 const SLOT_ADDR: u8 = 0;
 const SLOT_JUMP: u8 = 1;
 const SLOT_IREL: u8 = 2;
-let mut slot_kind: u.List.[u8] = u.List.[u8].{ data: @ptr_from_int(*mut u8, 0), len: 0, cap: 0 };
 // The local indirect functions (STT_GNU_IFUNC of binding STB_LOCAL): the
 // global made for each, by "object:symbol".
-let mut local_ifuncs: u.SymMap.[u32] = u.SymMap.[u32].{ keys: @ptr_from_int(*mut usize, 0),
-                                                        vals: @ptr_from_int(*mut u32, 0), cap: 0, len: 0 };
 // The dynamic relocations at the end of .rela.dyn that DT_JMPREL names (the
 // JUMP_SLOT ones, then the IRELATIVE ones, which run last).
-let mut n_tail_rels: u64 = 0;
 
 fn set_kind(slot: i32, k: u8) void {
-    while slot_kind.len <= @as(usize, @bit_cast(u32, slot)) {
-        slot_kind.push(SLOT_ADDR);
+    while C.slot_kind.len <= @as(usize, @bit_cast(u32, slot)) {
+        C.slot_kind.push(SLOT_ADDR);
     }
-    slot_kind.set(@as(usize, @bit_cast(u32, slot)), k);
+    C.slot_kind.set(@as(usize, @bit_cast(u32, slot)), k);
 }
 
 fn kind_of(slot: usize) u8 {
-    if slot < slot_kind.len {
-        return slot_kind.get(slot);
+    if slot < C.slot_kind.len {
+        return C.slot_kind.get(slot);
     }
     return SLOT_ADDR;
 }
 
 fn is_x64() bool {
-    return M == elf.EM_X86_64;
+    return C.M == elf.EM_X86_64;
 }
 
 fn class_of(s: *elf.Sec) nl.SecClass {
@@ -656,7 +743,7 @@ fn class_of(s: *elf.Sec) nl.SecClass {
 // Shared libraries
 // -----------------------------------------------------------------------------
 fn lib_dirs() [][]u8 {
-    return lib_dirs_of(M);
+    return lib_dirs_of(C.M);
 }
 
 /// The system's library directories for machine m (elf.EM_*).
@@ -694,10 +781,7 @@ fn find_file(name: []u8) []u8 {
 pub fn shlib_undefs(path: []u8, machine: u32, out: *mut u.List.[[]u8]) void {
     let l = u.new.[Lib]();
     l.soname = "";
-    let m = M;
-    M = machine;
-    let ok = read_lib(l, path);
-    M = m;
+    let ok = read_lib(l, path, machine);
     if ok {
         for n in l.undef_names.items() {
             out.push(n);
@@ -707,7 +791,7 @@ pub fn shlib_undefs(path: []u8, machine: u32, out: *mut u.List.[[]u8]) void {
 
 // Reads the dynamic symbols (and DT_SONAME) of a shared object. False if it
 // is not an ELF shared object of this machine (a linker script, say).
-fn read_lib(l: *mut Lib, path: []u8) bool {
+fn read_lib(l: *mut Lib, path: []u8, machine: u32) bool {
     let d = u.read_file(path);
     if u.isnos(l.soname) or (l.soname.len == 0) {
         l.soname = u.basename(path);  // (DT_SONAME, if it has one, replaces it)
@@ -715,7 +799,7 @@ fn read_lib(l: *mut Lib, path: []u8) bool {
     if u.isnos(d) or (d.len < 64) or not u.str_eq(d[0..4], "\x7fELF") or (d[4] != 2) {
         return false;
     }
-    if (bn.rd16(d, 16) != 3) or (bn.rd16(d, 18) != @as(u64, M)) {
+    if (bn.rd16(d, 16) != 3) or (bn.rd16(d, 18) != @as(u64, machine)) {
         return false;
     }
     let shoff64 = bn.rd64(d, 40);
@@ -886,11 +970,11 @@ fn add_lib(soname: []u8, file: []u8) *mut Lib {
     l.soname = soname;
     let p = find_file(file);
     if not u.isnos(p) {
-        if not read_lib(l, p) {
+        if not read_lib(l, p, C.M) {
             return u.nil.[Lib]();
         }
     }
-    libs.push(l);
+    C.libs.push(l);
     return l;
 }
 
@@ -938,11 +1022,9 @@ fn lib_key(n: []u8) []u8 {
 // The plain names that the link defines only with a default version
 // (`name@@VER`, of .symver), whose references bind to that definition
 // (bind_default_versions); the library exports the versioned one.
-let mut by_default_version: u.SymMap.[u8] = u.SymMap.[u8].{ keys: @ptr_from_int(*mut usize, 0),
-                                                            vals: @ptr_from_int(*mut u8, 0), cap: 0, len: 0 };
 
 fn bind_default_versions() void {
-    by_default_version = u.SymMap.[u8].{ keys: u.nil.[usize](), vals: u.nil.[u8](), cap: 0, len: 0 };
+    C.by_default_version = u.SymMap.[u8].{ keys: u.nil.[usize](), vals: u.nil.[u8](), cap: 0, len: 0 };
     for gi in 0..nl.gsyms.len {
         let g = nl.gsyms.get(gi);
         let at = version_at(g.name);
@@ -958,7 +1040,7 @@ fn bind_default_versions() void {
         if b.obj < 0 {
             b.obj = g.obj;
             b.sym = g.sym;
-            by_default_version.put(base, 1);
+            C.by_default_version.put(base, 1);
         }
     }
 }
@@ -969,8 +1051,8 @@ fn collect_symbols() void {
     bind_default_versions();
     // Undefined symbols come from the shared libraries.
     let mut verified = true;
-    for i in 0..libs.len {
-        if not libs.get(i).known {
+    for i in 0..C.libs.len {
+        if not C.libs.get(i).known {
             verified = false;
         }
     }
@@ -981,8 +1063,8 @@ fn collect_symbols() void {
         }
         let mut found = false;
         let ln = lib_key(g.name);
-        for i in 0..libs.len {
-            let l = libs.get(i);
+        for i in 0..C.libs.len {
+            let l = C.libs.get(i);
             let k = l.syms.get(ln);
             if (k != 0) and g.weak and g_c_lib_axiom and is_system_c(l.soname) and system_own(g.name) {
                 break;  // (stays null: a weak reference to the system C library's own)
@@ -998,14 +1080,14 @@ fn collect_symbols() void {
                 break;
             }
         }
-        if found or not verified or (shared and g_allow_undefined) {
+        if found or not verified or (C.shared and g_allow_undefined) {
             g.dynamic = true;  // (with g_allow_undefined: from the modules loaded before, at load time)
         } else if not g.weak {
             nl.err(u.f1("undefined symbol '%s'", g.name));
         }
         if g.dynamic {
-            dyn_syms.push(@int_cast(u32, gi));
-            g.dynidx = @int_cast(u32, dyn_syms.len);
+            C.dyn_syms.push(@int_cast(u32, gi));
+            g.dynidx = @int_cast(u32, C.dyn_syms.len);
         }
     }
 }
@@ -1043,7 +1125,7 @@ fn ifunc_of(oi: usize, si: u32) i32 {
         return -1;
     }
     let key = u.intern(u.f2("axiom.ifunc.%s.%s", u.zdec(oi), u.udec(@as(u64, si))));
-    let prev = local_ifuncs.get(key);
+    let prev = C.local_ifuncs.get(key);
     if prev != 0 {
         return @bit_cast(i32, prev - 1);
     }
@@ -1053,7 +1135,7 @@ fn ifunc_of(oi: usize, si: u32) i32 {
     g.sym = si;
     g.weak = false;
     g.ifunc = true;
-    local_ifuncs.put(key, ng + 1);
+    C.local_ifuncs.put(key, ng + 1);
     return @bit_cast(i32, ng);
 }
 
@@ -1069,7 +1151,7 @@ fn need_ifunc(gi: u32, oi: usize, si: u32) void {
 
 // The address of global gi's PLT stub.
 fn stub_addr(gi: u32) u64 {
-    return plt_addr + (@as(u64, @bit_cast(u32, nl.gsyms.at(@as(usize, gi)).stub)) * 16);
+    return C.plt_addr + (@as(u64, @bit_cast(u32, nl.gsyms.at(@as(usize, gi)).stub)) * 16);
 }
 
 fn is_dynamic(oi: usize, si: u32) bool {
@@ -1087,8 +1169,8 @@ fn is_abs64(ty: u32) bool {
 fn plt_stub(gi: u32) i32 {
     let g = nl.gsyms.at_mut(@as(usize, gi));
     if g.stub < 0 {
-        g.stub = @int_cast(i32, plt_syms.len);
-        plt_syms.push(gi);
+        g.stub = @int_cast(i32, C.plt_syms.len);
+        C.plt_syms.push(gi);
     }
     return g.stub;
 }
@@ -1224,7 +1306,7 @@ fn copy_object(gi: u32) void {
     if g.copy {
         return;
     }
-    let l = libs.get(@int_cast(usize, g.lib));
+    let l = C.libs.get(@int_cast(usize, g.lib));
     let size = l.sizes.get(g.name);
     let cs = nl.lnk.secs.get(@int_cast(usize, nl.copy_sec));
     let mut al: u64 = 16;
@@ -1239,7 +1321,7 @@ fn copy_object(gi: u32) void {
     g.copy = true;
     g.obj = @int_cast(i32, nl.lnk_index());
     g.sym = si;
-    copies.push(gi);
+    C.copies.push(gi);
 }
 
 // Which GOT slots, PLT stubs, copies and dynamic relocations the
@@ -1265,9 +1347,9 @@ fn scan_relocs() void {
                     need_ifunc(@bit_cast(u32, ig), oi, r.sym);
                     if nl.is_got_reloc(is_x64(), r.ty) {
                         _ = nl.got_slot(oi, r.sym);  // (which holds the stub's address)
-                    } else if shared and is_abs64(r.ty) {
+                    } else if C.shared and is_abs64(r.ty) {
                         if (cls == nl.C_DATA) or (cls == nl.C_TDATA) {
-                            n_abs_dyn += 1;
+                            C.n_abs_dyn += 1;
                         } else {
                             nl.err(u.f2("an absolute address in code or read-only data of a shared library (%s, to '%s')",
                                         nl.obj_name(oi), o.syms.get(@as(usize, r.sym)).name));
@@ -1277,18 +1359,18 @@ fn scan_relocs() void {
                 }
                 let dynamic = is_dynamic(oi, r.sym);
                 let gi = nl.global_of(oi, r.sym);
-                if shared and not dynamic and is_abs64(r.ty) {
+                if C.shared and not dynamic and is_abs64(r.ty) {
                     // an address the dynamic linker relocates (R_*_RELATIVE):
                     // in writable data only
                     if (cls == nl.C_DATA) or (cls == nl.C_TDATA) {
-                        n_abs_dyn += 1;
+                        C.n_abs_dyn += 1;
                     } else {
                         nl.err(u.f2("an absolute address in code or read-only data of a shared library (%s, to '%s')",
                                     nl.obj_name(oi), o.syms.get(@as(usize, r.sym)).name));
                     }
                     continue;
                 }
-                if shared and is_tls_local(r.ty) {
+                if C.shared and is_tls_local(r.ty) {
                     nl.err(u.f1("%s reaches a thread-local with the local-exec model, which a shared library cannot: compile it with --pic (or -fPIC)",
                                 nl.obj_name(oi)));
                     continue;
@@ -1314,24 +1396,24 @@ fn scan_relocs() void {
                         _ = nl.got_slot(oi, r.sym);
                         _ = plt_stub(ug);
                     } else if is_abs64(r.ty) and ((cls == nl.C_DATA) or (cls == nl.C_TDATA)) {
-                        n_abs_dyn += 1;
-                    } else if needs_copy(r.ty) and shared and g.vis_hidden {
+                        C.n_abs_dyn += 1;
+                    } else if needs_copy(r.ty) and C.shared and g.vis_hidden {
                         // (a hidden declaration's reference is direct: nl.GSym.vis_hidden)
                         nl.err(u.f2("%s declares '%s' hidden, which makes it the library's own, but no object of the link defines it",
                                     nl.obj_name(oi), g.name));
-                    } else if needs_copy(r.ty) and shared {
+                    } else if needs_copy(r.ty) and C.shared {
                         // (a library's own symbol of default visibility is
                         // preemptible: only the GOT and the PLT reach it)
                         nl.err(u.f2("%s refers to '%s', which another module may define (it is not hidden or protected), without the GOT: compile it as position-independent code",
                                     nl.obj_name(oi), g.name));
                     } else if g.is_data and needs_copy(r.ty) and g.prot {
                         nl.err(u.f3("%s refers to '%s' without the GOT, which needs a copy of it in the program, but it is protected in %s (whose own references bind to its own): compile it as position-independent code (-fPIC)",
-                                    nl.obj_name(oi), g.name, libs.get(@int_cast(usize, g.lib)).soname));
+                                    nl.obj_name(oi), g.name, C.libs.get(@int_cast(usize, g.lib)).soname));
                     } else if g.is_data and needs_copy(r.ty) {
                         copy_object(ug);
                     } else if not g.is_data and needs_copy(r.ty) and g.prot {
                         nl.err(u.f3("%s takes the address of '%s' without the GOT, which makes the program's PLT stub the function's address, but it is protected in %s (whose own references see its own address): compile it as position-independent code (-fPIC)",
-                                    nl.obj_name(oi), g.name, libs.get(@int_cast(usize, g.lib)).soname));
+                                    nl.obj_name(oi), g.name, C.libs.get(@int_cast(usize, g.lib)).soname));
                     } else if not g.is_data and needs_copy(r.ty) {
                         // a function's address in position-dependent code:
                         // its PLT stub, the canonical address (.dynsym's value,
@@ -1379,11 +1461,11 @@ fn elf_hash(name: []u8) u64 {
 }
 
 fn tp_offset(addr: u64) i64 {
-    let off = @bit_cast(i64, addr -% tls_addr);
+    let off = @bit_cast(i64, addr -% C.tls_addr);
     if is_x64() {
-        return off - @bit_cast(i64, nl.align_up(tls_memsz, tls_align));  // variant II: the block ends at tp
+        return off - @bit_cast(i64, nl.align_up(C.tls_memsz, C.tls_align));  // variant II: the block ends at tp
     }
-    return off + @bit_cast(i64, nl.align_up(16, tls_align));  // variant I: after the 16-byte TCB
+    return off + @bit_cast(i64, nl.align_up(16, C.tls_align));  // variant I: after the 16-byte TCB
 }
 
 struct DynRel {
@@ -1404,7 +1486,7 @@ fn sym_size(oi: usize, si: u32) u64 {
         return nl.objs.get(@as(usize, @bit_cast(u32, g.obj))).syms.get(@as(usize, g.sym)).size;
     }
     if g.lib >= 0 {
-        return libs.get(@int_cast(usize, g.lib)).sizes.get(g.name);
+        return C.libs.get(@int_cast(usize, g.lib)).sizes.get(g.name);
     }
     return 0;
 }
@@ -1449,7 +1531,7 @@ fn x64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
              rels: *mut u.List.[DynRel]) void {
     let t = r.ty;
     let a = r.addend;
-    if shared and
+    if C.shared and
        ((t == elf.R_X86_64_32) or (t == elf.R_X86_64_32S) or (t == elf.R_X86_64_16) or (t == elf.R_X86_64_8)) {
         nl.err(u.f1("%s holds an absolute address narrower than 64 bits, which a shared library cannot: compile it as position-independent code",
                     nl.obj_name(oi)));
@@ -1484,13 +1566,13 @@ fn x64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
         }
         b[@truncate(usize, fo)] = @truncate(u8, v);
     } else if t == elf.R_X86_64_GOTOFF64 {
-        bn.w64(b, fo, sa -% got_addr);
+        bn.w64(b, fo, sa -% C.got_addr);
     } else if t == elf.R_X86_64_GOTPC32 {
-        let v = @bit_cast(i64, got_addr +% @bit_cast(u64, a)) - @bit_cast(i64, p);
+        let v = @bit_cast(i64, C.got_addr +% @bit_cast(u64, a)) - @bit_cast(i64, p);
         check32(v, "gotpc32");
         bn.w32(b, fo, @bit_cast(u64, v) & 0xFFFF_FFFF);
     } else if t == elf.R_X86_64_GOTPC64 {
-        bn.w64(b, fo, (got_addr +% @bit_cast(u64, a)) -% p);
+        bn.w64(b, fo, (C.got_addr +% @bit_cast(u64, a)) -% p);
     } else if (t == elf.R_X86_64_SIZE32) or (t == elf.R_X86_64_SIZE64) {
         let z = sym_size(oi, r.sym) +% @bit_cast(u64, a);
         if t == elf.R_X86_64_SIZE32 {
@@ -1509,7 +1591,7 @@ fn x64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
     } else if t == elf.R_X86_64_DTPOFF64 {
         bn.w64(b, fo, @bit_cast(u64, tp_offset(sa)));
     } else if t == elf.R_X86_64_GOTTPOFF {
-        let ga = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
+        let ga = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
         let v = @bit_cast(i64, ga +% @bit_cast(u64, a)) - @bit_cast(i64, p);
         check32(v, "gottpoff");
         bn.w32(b, fo, @bit_cast(u64, v) & 0xFFFF_FFFF);
@@ -1522,7 +1604,7 @@ fn x64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
         if dynamic {
             // initial-exec: mov %fs:0, %rax; add x@gottpoff(%rip), %rax
             put_bytes(b, seq, "\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x03\x05");
-            let ga = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
+            let ga = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
             let v = @bit_cast(i64, ga) - @bit_cast(i64, p - 4 + 16);
             check32(v, "gottpoff");
             bn.w32(b, seq + 12, @bit_cast(u64, v) & 0xFFFF_FFFF);
@@ -1552,7 +1634,7 @@ fn x64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
         if dynamic {
             // initial-exec: mov x@gottpoff(%rip), %reg
             b[@truncate(usize, fo - 2)] = 0x8b;
-            let ga = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
+            let ga = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
             let v = @bit_cast(i64, ga +% @bit_cast(u64, a)) - @bit_cast(i64, p);
             check32(v, "gottpoff");
             bn.w32(b, fo, @bit_cast(u64, v) & 0xFFFF_FFFF);
@@ -1648,7 +1730,7 @@ fn a64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
         }
         nl.a64_imm12(b, fo, (@bit_cast(u64, tp_offset(sa)) & 0xfff) >> scale);
     } else if (t == elf.R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21) or (t == elf.R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC) {
-        let ga = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
+        let ga = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
         if t == elf.R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 {
             nl.a64_adrp(b, fo, p, ga);
         } else {
@@ -1658,7 +1740,7 @@ fn a64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
         // the descriptor sequence: adrp x0; ldr x1, [x0]; add x0, x0; blr x1
         if dynamic {
             // initial-exec: adrp x0, slot; ldr x0, [x0, :lo12:slot]
-            let ga = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
+            let ga = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
             if t == elf.R_AARCH64_TLSDESC_ADR_PAGE21 {
                 bn.w32(b, fo, 0x9000_0000);
                 nl.a64_adrp(b, fo, p, ga);
@@ -1682,8 +1764,8 @@ fn a64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
         // the large model's initial exec: `movz xd, #:gottprel_g1:v, lsl #16;
         // movk xd, #:gottprel_g0_nc:v; ldr xd, [xgot, xd]`, the slot's offset
         // from the GOT (_GLOBAL_OFFSET_TABLE_), G(GTPREL(S+A)) - GOT
-        let ga = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
-        let v = ga - got_addr;
+        let ga = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
+        let v = ga - C.got_addr;
         if t == elf.R_AARCH64_TLSIE_MOVW_GOTTPREL_G1 {
             if v > 0xffff_ffff {
                 nl.err("relocation out of range (gottprel_g1)");
@@ -1701,8 +1783,8 @@ fn a64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
         // then loads into x0 (TLSDESC_LDR, below)
         let mut v: u64 = 0;
         if dynamic {
-            let ga = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
-            v = ga - got_addr;
+            let ga = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
+            v = ga - C.got_addr;
         } else {
             let x = tp_offset(sa);
             if (x < 0) or (x > 0xffff_ffff) {
@@ -1728,7 +1810,7 @@ fn a64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
         // #:tprel_g0_nc:v`, initial exec `ldr x0, slot; nop`
         if dynamic {
             if t == elf.R_AARCH64_TLSDESC_LD_PREL19 {
-                let ga = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
+                let ga = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
                 let d = @bit_cast(i64, ga -% p);
                 if (d < -0x10_0000) or (d >= 0x10_0000) {
                     nl.err("relocation out of range (19-bit)");
@@ -1755,7 +1837,7 @@ fn a64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
         // block), so `adrp x0, :tlsldm:x; add x0, x0, :tlsldm_lo12_nc:x; bl
         // __tls_get_addr` becomes `mrs x0, tpidr_el0; add x0, x0, #off; nop`
         // (and `adr x0, :tlsldm:x; bl __tls_get_addr` the same in two)
-        let off = @bit_cast(u64, tp_offset(tls_addr));
+        let off = @bit_cast(u64, tp_offset(C.tls_addr));
         let mut add = 0x9100_0000 | ((off & 0xfff) << 10);
         if off >= 0x1000 {
             if ((off & 0xfff) != 0) or (off >= 0x100_0000) {
@@ -1790,7 +1872,7 @@ fn a64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
             bn.w32(b, fo + 8, 0x8b00_0020);
         }
         if dynamic {
-            let ga = got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
+            let ga = C.got_addr + (@as(u64, @bit_cast(u32, nl.got_slot_tls(oi, r.sym, 0))) * 8);
             if t == elf.R_AARCH64_TLSGD_ADR_PAGE21 {
                 bn.w32(b, fo, 0x9000_0000);
                 nl.a64_adrp(b, fo, p, ga);
@@ -1813,7 +1895,7 @@ fn a64_apply(b: []mut u8, oi: usize, r: elf.Rel, p: u64, fo: u64, sa: u64, dynam
         return;  // (the signed move-wide groups)
     } else if nl.is_a64_tls(t) and not dynamic {
         // (the local-dynamic DTPREL ones: the offset in the module's block)
-        nl.a64_tls(b, fo, t, tp_offset(sa), @bit_cast(i64, sa -% tls_addr));
+        nl.a64_tls(b, fo, t, tp_offset(sa), @bit_cast(i64, sa -% C.tls_addr));
     } else {
         nl.err(u.f2("unsupported relocation type %s (%s)", u.udec(@as(u64, t)), nl.obj_name(oi)));
     }
@@ -1854,7 +1936,7 @@ fn apply_relocs(b: []mut u8, rels: *mut u.List.[DynRel]) void {
                 }
                 if nl.is_got_reloc(is_x64(), t) {
                     let slot = nl.got_slot(oi, r.sym);
-                    let ga = got_addr + (@as(u64, @bit_cast(u32, slot)) * 8);
+                    let ga = C.got_addr + (@as(u64, @bit_cast(u32, slot)) * 8);
                     if is_x64() {
                         // mov r, [rip + GOT] -> lea r, [rip + sym] when static
                         if not dynamic and nl.x64_relax(b, fo, t) {
@@ -1881,7 +1963,7 @@ fn apply_relocs(b: []mut u8, rels: *mut u.List.[DynRel]) void {
                         }
                         rels.push(DynRel.{ off: p, info: (di << 32) | rt, addend: a });
                         bn.w64(b, fo, 0);
-                    } else if shared {
+                    } else if C.shared {
                         rels.push(DynRel.{ off: p, info: relative_type(), addend: @bit_cast(i64, sa) });
                         bn.w64(b, fo, sa);
                     } else {
@@ -1993,8 +2075,8 @@ fn read_enc(b: []u8, a: u64, fo: u64, enc: u8, ok: *mut bool) u64 {
 fn write_eh_frame_hdr(b: []mut u8, hdr: u64, n_max: u64) void {
     let mut ents = u.List.[EhEnt].empty();
     let mut first: u64 = 0;
-    let text_lo = segs[1].vaddr;
-    let text_hi = segs[1].vaddr + segs[1].memsz;
+    let text_lo = C.segs[1].vaddr;
+    let text_hi = C.segs[1].vaddr + C.segs[1].memsz;
     for oi in 0..nl.objs.len {
         let o = nl.objs.get(oi);
         for k in 0..o.secs.len {
@@ -2063,19 +2145,10 @@ fn write_eh_frame_hdr(b: []mut u8, hdr: u64, n_max: u64) void {
 // -----------------------------------------------------------------------------
 // Layout and the executable
 // -----------------------------------------------------------------------------
-struct Seg {
-    vaddr: u64,
-    off: u64,
-    filesz: u64,
-    memsz: u64,
-}
-
-let mut segs: [3]Seg = [Seg.{ vaddr: 0, off: 0, filesz: 0, memsz: 0 }, Seg.{ vaddr: 0, off: 0, filesz: 0, memsz: 0 },
-                        Seg.{ vaddr: 0, off: 0, filesz: 0, memsz: 0 }];
 
 fn file_of(addr: u64) u64 {
     for k in @as(usize, 0)..3 {
-        let sg = segs[k];
+        let sg = C.segs[k];
         if (addr >= sg.vaddr) and (addr < (sg.vaddr + sg.filesz)) {
             return sg.off + (addr - sg.vaddr);
         }
@@ -2135,14 +2208,14 @@ fn write_start(b: []mut u8, start: u64, main_addr: u64, lsm_got: u64, sp_word: u
 }
 
 fn write_plt(b: []mut u8) void {
-    for i in 0..plt_syms.len {
-        let g = nl.gsyms.at(@as(usize, plt_syms.get(i)));
-        let stub = plt_addr + (@as(u64, i) * 16);
+    for i in 0..C.plt_syms.len {
+        let g = nl.gsyms.at(@as(usize, C.plt_syms.get(i)));
+        let stub = C.plt_addr + (@as(u64, i) * 16);
         let mut slot = g.got;
         if g.pltgot >= 0 {
             slot = g.pltgot;  // (canonical stubs, indirect functions)
         }
-        let ga = got_addr + (@as(u64, @bit_cast(u32, slot)) * 8);
+        let ga = C.got_addr + (@as(u64, @bit_cast(u32, slot)) * 8);
         let fo = file_of(stub);
         if is_x64() {
             // jmp [rip + GOT]; ud2 padding
@@ -2207,7 +2280,7 @@ fn needs_nothing(lib_names: [][]u8) bool {
                 continue;
             }
             let k = u.intern(sy.name);
-            if not defined.has(k) and not lstub.provides(k, M) and not lstub.libc_only(k) and
+            if not defined.has(k) and not lstub.provides(k, C.M) and not lstub.libc_only(k) and
                not nl.is_foreign(sy.name) {
                 if not u.isnos(u.env("AXIOM_LINK_DEBUG")) {
                     u.eprint(u.f2("dynamic: %s (%s)\n", k, nl.obj_name(oi)));
@@ -2317,7 +2390,7 @@ pub fn script_inputs(d: []u8, dirs: [][]u8, m: u32, ok: *mut bool) u.List.[[]u8]
 // program names, and the shared libraries given by path (g_shlibs). 0, 1
 // (errors) or LINK_FALLBACK, as link() returns.
 fn load_libs(lib_names: [][]u8) i32 {
-    if not static_link {
+    if not C.static_link {
         let libc = add_lib("libc.so.6", "libc.so.6");
         let libm = add_lib("libm.so.6", "libm.so.6");
         if u.isnil(libc) or u.isnil(libm) {
@@ -2336,7 +2409,7 @@ fn load_libs(lib_names: [][]u8) i32 {
         if is_libc_part(name) or is_foreign_lib(name) {
             continue;
         }
-        let p = find_library(name, g_search_dirs.items(), M);
+        let p = find_library(name, g_search_dirs.items(), C.M);
         if u.isnos(p) or (p.len == 0) {
             nl.err(u.f1("cannot find library '%s'", name));
             continue;
@@ -2365,20 +2438,20 @@ fn load_shlib(p: []u8, depth: i32) i32 {
     if u.starts(base, "libc.so") or u.starts(base, "libm.so") or u.starts(base, "ld-linux") {
         return 0;
     }
-    for i in 0..libs.len {
-        if u.str_eq(libs.get(i).soname, base) {
+    for i in 0..C.libs.len {
+        if u.str_eq(C.libs.get(i).soname, base) {
             return 0;
         }
     }
     let l = u.new.[Lib]();
-    if read_lib(l, p) {
+    if read_lib(l, p, C.M) {
         l.used = true;
-        libs.push(l);
+        C.libs.push(l);
         return 0;
     }
     let d = u.read_file(p);
     let mut ok = true;
-    let files = script_inputs(d, g_search_dirs.items(), M, &mut ok);
+    let files = script_inputs(d, g_search_dirs.items(), C.M, &mut ok);
     if not ok or (files.len == 0) or (depth > 4) {
         nl.err(u.f1("'%s' is not a shared library of this machine", p));
         return 1;
@@ -2509,7 +2582,7 @@ fn check_foreign_refs() void {
                 continue;
             }
             let g = nl.gsyms.at(@int_cast(usize, gi));
-            if not g.dynamic or (g.lib < 0) or not is_system_c(libs.get(@int_cast(usize, g.lib)).soname) {
+            if not g.dynamic or (g.lib < 0) or not is_system_c(C.libs.get(@int_cast(usize, g.lib)).soname) {
                 continue;
             }
             let n = g.name;
@@ -2527,8 +2600,8 @@ fn check_foreign_refs() void {
     // to (a reference to a name the program defines binds to the
     // program's, which is exported; the others to the system's library):
     // one error for each such library, with the first names
-    for li in 0..libs.len {
-        let l = libs.get(li);
+    for li in 0..C.libs.len {
+        let l = C.libs.get(li);
         if is_c_runtime(l.soname) or not l.known {
             continue;
         }
@@ -2559,8 +2632,8 @@ fn check_foreign_refs() void {
 
 // Does a library of the system's C library define n?
 fn system_defines(n: []u8) bool {
-    for i in 0..libs.len {
-        let l = libs.get(i);
+    for i in 0..C.libs.len {
+        let l = C.libs.get(i);
         if is_system_c(l.soname) and (l.syms.get(n) != 0) {
             return true;
         }
@@ -2591,9 +2664,7 @@ fn is_system_c(soname: []u8) bool {
 // the program names (-l, extern blocks). 0: done; 1: errors (reported);
 // LINK_FALLBACK.
 pub fn link(inputs: []*mut elf.Obj, machine: u32, lib_names: [][]u8, out: []u8) i32 {
-    shared = false;
-    image_base = EXEC_BASE;
-    return link_image(inputs, machine, lib_names, out);
+    return link_image(inputs, machine, lib_names, out, false);
 }
 
 /// Links `inputs` into a shared library (an ELF ET_DYN: --emit=shared) at
@@ -2610,26 +2681,14 @@ pub fn link(inputs: []*mut elf.Obj, machine: u32, lib_names: [][]u8, out: []u8) 
 /// thread-local model, a copy of a library's object) is an error that names
 /// its object. 0, or 1 after errors (reported).
 pub fn link_shared(inputs: []*mut elf.Obj, machine: u32, lib_names: [][]u8, out: []u8) i32 {
-    shared = true;
-    image_base = 0;
     nl.g_gc_exports = true;  // (--gc-sections: what it exports is kept)
-    let rc = link_image(inputs, machine, lib_names, out);
+    let rc = link_image(inputs, machine, lib_names, out, true);
     nl.g_gc_exports = false;
-    shared = false;
-    image_base = EXEC_BASE;
     return rc;
 }
 
-fn link_image(inputs: []*mut elf.Obj, machine: u32, lib_names: [][]u8, out: []u8) i32 {
-    M = machine;
-    libs = u.List.[*mut Lib].empty();
-    dyn_syms = u.List.[u32].empty();
-    plt_syms = u.List.[u32].empty();
-    n_abs_dyn = 0;
-    copies = u.List.[u32].empty();
-    slot_kind = u.List.[u8].empty();
-    local_ifuncs = u.SymMap.[u32].{ keys: u.nil.[usize](), vals: u.nil.[u32](), cap: 0, len: 0 };
-    n_tail_rels = 0;
+fn link_image(inputs: []*mut elf.Obj, machine: u32, lib_names: [][]u8, out: []u8, is_shared: bool) i32 {
+    C = new_ctx(machine, is_shared);
     let all = with_members(inputs);
     for o in all.items() {
         prepare_tls(o);
@@ -2641,9 +2700,9 @@ fn link_image(inputs: []*mut elf.Obj, machine: u32, lib_names: [][]u8, out: []u8
     if not g_c_lib_axiom {
         jstub.g_system_jmp = true;  // (the system's setjmp and longjmp)
     }
-    static_link = needs_nothing(lib_names) and (g_shlibs.len == 0) and not shared;
-    if not shared {
-        nl.objs.push(lstub.build(machine, static_link));  // (the runtime's: an executable's)
+    C.static_link = needs_nothing(lib_names) and (g_shlibs.len == 0) and not C.shared;
+    if not C.shared {
+        nl.objs.push(lstub.build(machine, C.static_link));  // (the runtime's: an executable's)
     }
     nl.objs.push(elf.rets_bounds(machine));
     let loaded = load_libs(lib_names);
@@ -2651,23 +2710,23 @@ fn link_image(inputs: []*mut elf.Obj, machine: u32, lib_names: [][]u8, out: []u8
         return loaded;
     }
     let mut lsm: u32 = 0;
-    if not static_link and not shared {
+    if not C.static_link and not C.shared {
         lsm = nl.gsym_index("__libc_start_main");
         nl.gsyms.at_mut(@as(usize, lsm)).weak = false;
     }
     // (a shared library has no main, and no undefined one in its symbols)
     let mut mn: u32 = 0;
-    if not shared {
+    if not C.shared {
         mn = nl.gsym_index("main");
         nl.gsyms.at_mut(@as(usize, mn)).weak = false;
     }
     collect_symbols();
     check_foreign_refs();
-    if not shared and (nl.gsyms.at(@as(usize, mn)).obj < 0) {
+    if not C.shared and (nl.gsyms.at(@as(usize, mn)).obj < 0) {
         nl.err("no 'main' function");
     }
-    n_imports = dyn_syms.len;
-    if shared {
+    C.n_imports = C.dyn_syms.len;
+    if C.shared {
         export_symbols();
     } else {
         export_referenced();
@@ -2679,17 +2738,17 @@ fn link_image(inputs: []*mut elf.Obj, machine: u32, lib_names: [][]u8, out: []u8
         return 1;
     }
     let mut lsm_slot: i32 = 0;
-    if not static_link and not shared {
+    if not C.static_link and not C.shared {
         lsm_slot = nl.got_slot_g(lsm, 0, 0);
     }
     let ds = dynamic_strings();
     let ly = lay_out(&ds);
-    nl.set_abs("_GLOBAL_OFFSET_TABLE_", got_addr);
-    nl.set_abs("__dso_handle", image_base);
+    nl.set_abs("_GLOBAL_OFFSET_TABLE_", C.got_addr);
+    nl.set_abs("__dso_handle", C.image_base);
     let mut outb = bn.new_bytes();
-    outb.zeros(@truncate(usize, segs[2].off + segs[2].filesz));
+    outb.zeros(@truncate(usize, C.segs[2].off + C.segs[2].filesz));
     let b = outb.view_mut();
-    let rels = write_contents(b, &ly, got_addr + (@as(u64, @bit_cast(u32, lsm_slot)) * 8));
+    let rels = write_contents(b, &ly, C.got_addr + (@as(u64, @bit_cast(u32, lsm_slot)) * 8));
     write_dynamic_tables(b, &ly, &ds, &rels);
     write_headers(b, &ly);
     if nl.errors != 0 {
@@ -2714,7 +2773,7 @@ fn export_symbols() void {
         // refers to it with: nl.GSym.vis_hidden)
         if s.hidden or g.vis_hidden or (s.bind == elf.B_LOCAL) or elf.is_part_name(s.name) or
            u.starts(s.name, "axiom.") or u.starts(s.name, "__start_") or u.starts(s.name, "__stop_") or
-           by_default_version.has(g.name) {
+           C.by_default_version.has(g.name) {
             continue;
         }
         let at = version_at(g.name);
@@ -2744,8 +2803,8 @@ fn export_symbols() void {
                 g.vidx = @int_cast(u32, node) + 2;
             }
         }
-        dyn_syms.push(@int_cast(u32, gi));
-        g.dynidx = @int_cast(u32, dyn_syms.len);
+        C.dyn_syms.push(@int_cast(u32, gi));
+        g.dynidx = @int_cast(u32, C.dyn_syms.len);
         if not s.protected and not g.vis_protected {
             // preemptible (the gABI's symbol preemption: a module loaded
             // before the library, the program among them, may define it):
@@ -2773,8 +2832,8 @@ fn export_symbols() void {
 // through the interfaces the library gives for that).
 fn export_referenced() void {
     let mut any = false;
-    for i in 0..libs.len {
-        if libs.get(i).used and not is_c_runtime(libs.get(i).soname) {
+    for i in 0..C.libs.len {
+        if C.libs.get(i).used and not is_c_runtime(C.libs.get(i).soname) {
             any = true;
         }
     }
@@ -2797,19 +2856,19 @@ fn export_referenced() void {
             continue;
         }
         let mut wanted = all;
-        for i in 0..libs.len {
+        for i in 0..C.libs.len {
             if wanted {
                 break;
             }
-            let l = libs.get(i);
+            let l = C.libs.get(i);
             if l.used and not is_c_runtime(l.soname) and (l.undefs.has(g.name) or (l.syms.get(g.name) != 0)) {
                 wanted = true;
                 break;
             }
         }
         if wanted {
-            dyn_syms.push(@int_cast(u32, gi));
-            g.dynidx = @int_cast(u32, dyn_syms.len);
+            C.dyn_syms.push(@int_cast(u32, gi));
+            g.dynidx = @int_cast(u32, C.dyn_syms.len);
         }
     }
 }
@@ -2848,9 +2907,9 @@ fn dynamic_strings() DynStr {
     let mut dynstr = bn.new_bytes();
     dynstr.u8_(0);
     let mut needed = u.List.[u64].empty();
-    let lib_off = u.newn.[u64](libs.len + 1);
-    for i in 0..libs.len {
-        let l = libs.get(i);
+    let lib_off = u.newn.[u64](C.libs.len + 1);
+    for i in 0..C.libs.len {
+        let l = C.libs.get(i);
         if l.used {
             lib_off[i] = @as(u64, dynstr.len());
             needed.push(lib_off[i]);
@@ -2868,8 +2927,8 @@ fn dynamic_strings() DynStr {
     let mut vn_lib = u.List.[u32].empty();
     let mut vn_name = u.List.[[]u8].empty();
     let mut vn_off = u.List.[u64].empty();
-    for i in 0..dyn_syms.len {
-        let g = nl.gsyms.at_mut(@as(usize, dyn_syms.get(i)));
+    for i in 0..C.dyn_syms.len {
+        let g = nl.gsyms.at_mut(@as(usize, C.dyn_syms.get(i)));
         if u.isnos(g.ver) or (g.ver.len == 0) or (g.lib < 0) {
             continue;
         }
@@ -2890,27 +2949,27 @@ fn dynamic_strings() DynStr {
         g.vidx = found;
     }
     let mut n_vlibs: u64 = 0;
-    for i in 0..libs.len {
+    for i in 0..C.libs.len {
         if versions_of(&vn_lib, i) > 0 {
             n_vlibs += 1;
         }
     }
-    let sym_off = u.newn.[u64](dyn_syms.len + 1);
-    for i in 0..dyn_syms.len {
+    let sym_off = u.newn.[u64](C.dyn_syms.len + 1);
+    for i in 0..C.dyn_syms.len {
         sym_off[i] = @as(u64, dynstr.len());
-        dynstr.put(lib_name(nl.gsyms.at(@as(usize, dyn_syms.get(i))).name));
+        dynstr.put(lib_name(nl.gsyms.at(@as(usize, C.dyn_syms.get(i))).name));
         dynstr.u8_(0);
     }
-    let vd_off = u.newn.[u64](vs_nodes.len + 1);
+    let vd_off = u.newn.[u64](C.vs.nodes.len + 1);
     if n_vd > 0 {
-        for k in 0..vs_nodes.len {
+        for k in 0..C.vs.nodes.len {
             vd_off[k] = @as(u64, dynstr.len());
-            dynstr.put(vs_nodes.get(k).name);
+            dynstr.put(C.vs.nodes.get(k).name);
             dynstr.u8_(0);
         }
     }
     let soname_off = @as(u64, dynstr.len());
-    if shared {
+    if C.shared {
         dynstr.put(g_soname);
         dynstr.u8_(0);
     }
@@ -2988,18 +3047,18 @@ struct Layout {
 // Places everything: the segments (segs), the tables in them, the sections.
 fn lay_out(ds: *DynStr) Layout {
     let mut interp = u.pick(is_x64(), "/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1");
-    if static_link or shared {
+    if C.static_link or C.shared {
         interp = "";
     }
     let has_tls = (nl.class_align(nl.C_TDATA) > 1) or (nl.class_align(nl.C_TBSS) > 1) or
                   (nl.place(nl.C_TDATA, 0) > 0) or (nl.place(nl.C_TBSS, 0) > 0);
     let mut phnum: u64 = 7;
-    if static_link {
+    if C.static_link {
         phnum = 5;  // no PT_INTERP, PT_DYNAMIC
-    } else if shared {
+    } else if C.shared {
         phnum = 6;  // no PT_INTERP
     }
-    if not static_link {
+    if not C.static_link {
         phnum += 1;  // PT_GNU_RELRO
     }
     if has_tls {
@@ -3011,12 +3070,12 @@ fn lay_out(ds: *DynStr) Layout {
         phnum += 1;  // PT_GNU_EH_FRAME
         ehh_size = 12 + (ehh_max * 8);
     }
-    let nsyms = @as(u64, dyn_syms.len) + 1;
+    let nsyms = @as(u64, C.dyn_syms.len) + 1;
     let nbucket = pick_nbuckets(nsyms);
-    let n_rela = @as(u64, n_abs_dyn) + @as(u64, copies.len);
+    let n_rela = @as(u64, C.n_abs_dyn) + @as(u64, C.copies.len);
     let mut n_got_dyn: u64 = 0;
     for i in 0..nl.got_dyn.len {
-        if (nl.got_dyn.get(i) != 0) or shared or (kind_of(i) == SLOT_IREL) {
+        if (nl.got_dyn.get(i) != 0) or C.shared or (kind_of(i) == SLOT_IREL) {
             n_got_dyn += 1;
         }
     }
@@ -3033,32 +3092,32 @@ fn lay_out(ds: *DynStr) Layout {
     let verneed_size = (ds.n_vlibs * 16) + (@as(u64, ds.vn_lib.len) * 16);
     let rela_off = nl.align_up(verneed_off + verneed_size, 8);
     let rela_size = (n_rela + n_got_dyn) * 24;
-    segs[0] = Seg.{ vaddr: image_base, off: 0, filesz: 0, memsz: 0 };
+    C.segs[0] = Seg.{ vaddr: C.image_base, off: 0, filesz: 0, memsz: 0 };
     let mut ehh_addr: u64 = 0;
     if ehh_max > 0 {
-        ehh_addr = nl.align_up(image_base + rela_off + rela_size, 4);
+        ehh_addr = nl.align_up(C.image_base + rela_off + rela_size, 4);
     }
     nl.eh_together = true;
-    let ro_end = nl.place(nl.C_CONST, nl.align_up(image_base + rela_off + rela_size, 4) + ehh_size);
-    segs[0].filesz = ro_end - image_base;
-    segs[0].memsz = segs[0].filesz;
+    let ro_end = nl.place(nl.C_CONST, nl.align_up(C.image_base + rela_off + rela_size, 4) + ehh_size);
+    C.segs[0].filesz = ro_end - C.image_base;
+    C.segs[0].memsz = C.segs[0].filesz;
 
     // Segment 2 (RX): _start, PLT, .text.
-    segs[1] = next_seg(&segs[0], segs[0].filesz);
-    let start = segs[1].vaddr;
-    plt_addr = start + START_SIZE;
-    if shared {
-        plt_addr = start;  // (no _start)
+    C.segs[1] = next_seg(&C.segs[0], C.segs[0].filesz);
+    let start = C.segs[1].vaddr;
+    C.plt_addr = start + START_SIZE;
+    if C.shared {
+        C.plt_addr = start;  // (no _start)
     }
-    let text_end = nl.place(nl.C_TEXT, plt_addr + (@as(u64, plt_syms.len) * 16));
-    segs[1].filesz = text_end - segs[1].vaddr;
-    segs[1].memsz = segs[1].filesz;
+    let text_end = nl.place(nl.C_TEXT, C.plt_addr + (@as(u64, C.plt_syms.len) * 16));
+    C.segs[1].filesz = text_end - C.segs[1].vaddr;
+    C.segs[1].memsz = C.segs[1].filesz;
 
     // Segment 3 (RW): .dynamic, .got, .data, .tdata; .bss after the file.
-    segs[2] = next_seg(&segs[1], segs[1].off + segs[1].filesz);
-    let dyn_addr = segs[2].vaddr;
+    C.segs[2] = next_seg(&C.segs[1], C.segs[1].off + C.segs[1].filesz);
+    let dyn_addr = C.segs[2].vaddr;
     let mut n_dyn = @as(u64, ds.needed.len) + 19;  // (DT_JMPREL, DT_PLTRELSZ, DT_PLTREL among them)
-    if shared {
+    if C.shared {
         n_dyn += 5;  // DT_SONAME, DT_INIT_ARRAY(SZ), DT_FINI_ARRAY(SZ)
     }
     if ds.n_vd > 0 {
@@ -3067,23 +3126,23 @@ fn lay_out(ds: *DynStr) Layout {
     if g_runpath.len > 0 {
         n_dyn += 1;  // DT_RUNPATH
     }
-    got_addr = nl.align_up(dyn_addr + (n_dyn * 16), 8);
-    let got_end = got_addr + (@as(u64, nl.got_dyn.len) * 8);
+    C.got_addr = nl.align_up(dyn_addr + (n_dyn * 16), 8);
+    let got_end = C.got_addr + (@as(u64, nl.got_dyn.len) * 8);
     let mut relro_end: u64 = 0;
     let mut data_start = got_end;
-    if not static_link {
+    if not C.static_link {
         relro_end = nl.align_up(got_end, PAGE);
         data_start = relro_end;
     }
     let data_end = nl.place(nl.C_DATA, data_start);
-    tls_align = nl.class_align(nl.C_TDATA);
-    if nl.class_align(nl.C_TBSS) > tls_align {
-        tls_align = nl.class_align(nl.C_TBSS);
+    C.tls_align = nl.class_align(nl.C_TDATA);
+    if nl.class_align(nl.C_TBSS) > C.tls_align {
+        C.tls_align = nl.class_align(nl.C_TBSS);
     }
-    tls_addr = nl.align_up(data_end, tls_align);
-    let tdata_end = nl.place(nl.C_TDATA, tls_addr);
+    C.tls_addr = nl.align_up(data_end, C.tls_align);
+    let tdata_end = nl.place(nl.C_TDATA, C.tls_addr);
     let tbss_end = nl.place(nl.C_TBSS, tdata_end);
-    tls_memsz = tbss_end - tls_addr;
+    C.tls_memsz = tbss_end - C.tls_addr;
     let mut file_end3 = data_end;
     if has_tls {
         file_end3 = tdata_end;
@@ -3092,24 +3151,24 @@ fn lay_out(ds: *DynStr) Layout {
     // and thread control block; tp is the thread pointer
     let mut main_tls: u64 = 0;
     let mut main_tp: u64 = 0;
-    if static_link {
+    if C.static_link {
         if is_x64() {
             // variant II: the block ends at tp; the TCB (tp itself) follows,
             // 64 bytes of it (code of other compilers reads the stack
             // guard at %fs:0x28: zero, which stays as it is)
-            main_tls = nl.align_up(file_end3, tls_align);
-            main_tp = main_tls + nl.align_up(tls_memsz, tls_align);
+            main_tls = nl.align_up(file_end3, C.tls_align);
+            main_tp = main_tls + nl.align_up(C.tls_memsz, C.tls_align);
             file_end3 = main_tp + 64;
         } else {
             // variant I: the 16-byte TCB at tp, then the block
-            main_tp = nl.align_up(file_end3, @max(tls_align, 16));
-            main_tls = main_tp + nl.align_up(16, tls_align);
-            file_end3 = main_tls + tls_memsz;
+            main_tp = nl.align_up(file_end3, @max(C.tls_align, 16));
+            main_tls = main_tp + nl.align_up(16, C.tls_align);
+            file_end3 = main_tls + C.tls_memsz;
         }
     }
     let bss_end = nl.place(nl.C_BSS, file_end3);
-    segs[2].filesz = file_end3 - segs[2].vaddr;
-    segs[2].memsz = bss_end - segs[2].vaddr;
+    C.segs[2].filesz = file_end3 - C.segs[2].vaddr;
+    C.segs[2].memsz = bss_end - C.segs[2].vaddr;
     return Layout.{ interp: interp, has_tls: has_tls, phnum: phnum, nsyms: nsyms, nbucket: nbucket,
                     interp_off: interp_off, dynsym_off: dynsym_off, dynstr_off: dynstr_off,
                     dynstr_size: @as(u64, ds.b.len()), hash_off: hash_off, versym_off: versym_off,
@@ -3128,29 +3187,29 @@ fn write_contents(b: []mut u8, ly: *Layout, lsm_got: u64) u.List.[DynRel] {
     nl.copy_class(b, nl.C_DATA, file_of);
     nl.copy_class(b, nl.C_TDATA, file_of);
     let main_addr = nl.global_addr("main");
-    if shared {
+    if C.shared {
         // (no start-up and no runtime: the program that loads it has them)
-    } else if static_link {
+    } else if C.static_link {
         // (its IRELATIVE relocations: .rela.dyn's, the only ones it has)
         let mut n_irel: u64 = 0;
-        for i in 0..slot_kind.len {
-            if slot_kind.get(i) == SLOT_IREL {
+        for i in 0..C.slot_kind.len {
+            if C.slot_kind.get(i) == SLOT_IREL {
                 n_irel += 1;
             }
         }
-        let irel = image_base + ly.rela_off;
+        let irel = C.image_base + ly.rela_off;
         lstub.write_start(b, file_of(ly.start), ly.start, nl.global_addr("axiom.start_sp"), ly.main_tp, main_addr, irel,
-                          irel + (n_irel * 24), M);
+                          irel + (n_irel * 24), C.M);
     } else {
         write_start(b, ly.start, main_addr, lsm_got, nl.global_addr("axiom.start_sp"));
     }
-    if not shared {
+    if not C.shared {
         // what the runtime needs to give a new thread its TLS block
         let ti = file_of(nl.global_addr("axiom.tls_info"));
-        bn.w64(b, ti, tls_addr);
-        bn.w64(b, ti + 8, ly.tdata_end - tls_addr);
-        bn.w64(b, ti + 16, tls_memsz);
-        bn.w64(b, ti + 24, tls_align);
+        bn.w64(b, ti, C.tls_addr);
+        bn.w64(b, ti + 8, ly.tdata_end - C.tls_addr);
+        bn.w64(b, ti + 16, C.tls_memsz);
+        bn.w64(b, ti + 24, C.tls_align);
     }
     write_plt(b);
     let mut rels = u.List.[DynRel].empty();
@@ -3159,12 +3218,12 @@ fn write_contents(b: []mut u8, ly: *Layout, lsm_got: u64) u.List.[DynRel] {
     if ly.ehh_addr != 0 {
         write_eh_frame_hdr(b, ly.ehh_addr, ly.ehh_max);
     }
-    if static_link {
+    if C.static_link {
         // the main thread's TLS block starts as the template, relocated (a
         // C thread-local's initial value may hold an address)
-        let tsz = ly.tdata_end - tls_addr;
+        let tsz = ly.tdata_end - C.tls_addr;
         for i in 0..@truncate(usize, tsz) {
-            b[@truncate(usize, file_of(ly.main_tls)) + i] = b[@truncate(usize, file_of(tls_addr)) + i];
+            b[@truncate(usize, file_of(ly.main_tls)) + i] = b[@truncate(usize, file_of(C.tls_addr)) + i];
         }
     }
     let mut glob_dat = @as(u64, elf.R_AARCH64_GLOB_DAT);
@@ -3182,7 +3241,7 @@ fn write_contents(b: []mut u8, ly: *Layout, lsm_got: u64) u.List.[DynRel] {
     let mut jrels = u.List.[DynRel].empty();  // (DT_JMPREL's: JUMP_SLOT, then IRELATIVE)
     let mut irels = u.List.[DynRel].empty();
     for i in 0..nl.got_dyn.len {
-        let at = got_addr + (@as(u64, i) * 8);
+        let at = C.got_addr + (@as(u64, i) * 8);
         let d = nl.got_dyn.get(i);
         let oi = @as(usize, nl.got_obj.get(i));
         let mut addr = nl.sym_addr(oi, nl.got_sym.get(i));
@@ -3201,14 +3260,14 @@ fn write_contents(b: []mut u8, ly: *Layout, lsm_got: u64) u.List.[DynRel] {
         // stub's (an executable's: fixed)
         let ig = ifunc_of(oi, nl.got_sym.get(i));
         let gi = nl.global_of(oi, nl.got_sym.get(i));
-        let canon = (gi >= 0) and nl.gsyms.at(@int_cast(usize, gi)).canon and not shared;
+        let canon = (gi >= 0) and nl.gsyms.at(@int_cast(usize, gi)).canon and not C.shared;
         if (ig >= 0) or canon {
             let mut sg = gi;
             if ig >= 0 {
                 sg = ig;
             }
             addr = stub_addr(@bit_cast(u32, sg));
-            if shared {
+            if C.shared {
                 rels.push(DynRel.{ off: at, info: relative_type(), addend: @bit_cast(i64, addr) });
             }
             bn.w64(b, file_of(at), addr);
@@ -3220,26 +3279,26 @@ fn write_contents(b: []mut u8, ly: *Layout, lsm_got: u64) u.List.[DynRel] {
             // module's block)
             if d != 0 {
                 rels.push(DynRel.{ off: at, info: (@as(u64, d) << 32) | tpoff, addend: 0 });
-            } else if shared {
-                rels.push(DynRel.{ off: at, info: tpoff, addend: @bit_cast(i64, addr - tls_addr) });
+            } else if C.shared {
+                rels.push(DynRel.{ off: at, info: tpoff, addend: @bit_cast(i64, addr - C.tls_addr) });
             } else {
                 bn.w64(b, file_of(at), @bit_cast(u64, tp_offset(addr)));
             }
         } else if d != 0 {
             rels.push(DynRel.{ off: at, info: (@as(u64, d) << 32) | glob_dat, addend: 0 });
-        } else if shared {
+        } else if C.shared {
             rels.push(DynRel.{ off: at, info: relative_type(), addend: @bit_cast(i64, addr) });
             bn.w64(b, file_of(at), addr);
         } else {
             bn.w64(b, file_of(at), addr);
         }
     }
-    for gi in copies.items() {
+    for gi in C.copies.items() {
         let g = nl.gsyms.at(@as(usize, gi));
         let at = nl.sym_addr_in(@as(usize, @bit_cast(u32, g.obj)), g.sym);
         rels.push(DynRel.{ off: at, info: (@as(u64, g.dynidx) << 32) | copy, addend: 0 });
     }
-    n_tail_rels = @as(u64, jrels.len + irels.len);
+    C.n_tail_rels = @as(u64, jrels.len + irels.len);
     for r in jrels.items() {
         rels.push(r);
     }
@@ -3253,8 +3312,8 @@ fn write_contents(b: []mut u8, ly: *Layout, lsm_got: u64) u.List.[DynRel] {
 // .gnu.version_r, .rela.dyn and .dynamic.
 fn write_dynamic_tables(b: []mut u8, ly: *Layout, ds: *DynStr, rels: *u.List.[DynRel]) void {
     bn.put_at(b, ly.interp_off, ly.interp);
-    for i in 0..dyn_syms.len {
-        let g = nl.gsyms.at_mut(@as(usize, dyn_syms.get(i)));
+    for i in 0..C.dyn_syms.len {
+        let g = nl.gsyms.at_mut(@as(usize, C.dyn_syms.get(i)));
         let e = ly.dynsym_off + ((@as(u64, i) + 1) * 24);
         bn.w32(b, e, ds.sym_off[i]);
         let mut bind: u8 = elf.B_GLOBAL;
@@ -3268,7 +3327,7 @@ fn write_dynamic_tables(b: []mut u8, ly: *Layout, ds: *DynStr, rels: *u.List.[Dy
             t = elf.T_TLS;
         }
         b[@truncate(usize, e) + 4] = (bind << 4) | t;
-        if i >= n_imports {
+        if i >= C.n_imports {
             // a shared library's export: defined here
             let sy = nl.objs.get(@as(usize, @bit_cast(u32, g.obj))).syms.get(@as(usize, g.sym));
             let addr = nl.sym_addr_in(@as(usize, @bit_cast(u32, g.obj)), g.sym);
@@ -3278,7 +3337,7 @@ fn write_dynamic_tables(b: []mut u8, ly: *Layout, ds: *DynStr, rels: *u.List.[Dy
                 ty = sy.ty;  // (an indirect function's value: its resolver)
             } else if sy.ty == elf.T_TLS {
                 ty = elf.T_TLS;
-                v = addr - tls_addr;  // (its offset in the module's block)
+                v = addr - C.tls_addr;  // (its offset in the module's block)
             }
             b[@truncate(usize, e) + 4] = (bind << 4) | ty;
             if sy.protected or g.vis_protected {
@@ -3293,23 +3352,23 @@ fn write_dynamic_tables(b: []mut u8, ly: *Layout, ds: *DynStr, rels: *u.List.[Dy
             // undefined, its value the canonical stub: the address every
             // module's references to the function bind to (not the stub's
             // own JUMP_SLOT, which the dynamic linker binds past it)
-            bn.w64(b, e + 8, stub_addr(dyn_syms.get(i)));
+            bn.w64(b, e + 8, stub_addr(C.dyn_syms.get(i)));
         }
         if g.copy {
             // defined here (in .bss: write_file's section 4), so that the
             // libraries bind to the copy
             bn.w16(b, e + 6, 4);
             bn.w64(b, e + 8, nl.sym_addr_in(@as(usize, @bit_cast(u32, g.obj)), g.sym));
-            bn.w64(b, e + 16, libs.get(@int_cast(usize, g.lib)).sizes.get(g.name));
+            bn.w64(b, e + 16, C.libs.get(@int_cast(usize, g.lib)).sizes.get(g.name));
         }
     }
     bn.put_at(b, ly.dynstr_off, ds.b.view());
     bn.w32(b, ly.hash_off, ly.nbucket);    // nbucket
     bn.w32(b, ly.hash_off + 4, ly.nsyms);  // nchain
     let buckets = u.calloc_slice.[u32](@truncate(usize, ly.nbucket));
-    for i in 0..dyn_syms.len {
+    for i in 0..C.dyn_syms.len {
         let sym_idx = @truncate(u32, i + 1);
-        let name = lib_name(nl.gsyms.at(@as(usize, dyn_syms.get(i))).name);
+        let name = lib_name(nl.gsyms.at(@as(usize, C.dyn_syms.get(i))).name);
         let bi = @truncate(usize, elf_hash(name) % ly.nbucket);
         bn.w32(b, ly.hash_off + 8 + ((ly.nbucket + @as(u64, sym_idx)) * 4), @as(u64, buckets[bi]));
         buckets[bi] = sym_idx;
@@ -3318,8 +3377,8 @@ fn write_dynamic_tables(b: []mut u8, ly: *Layout, ds: *DynStr, rels: *u.List.[Dy
         bn.w32(b, ly.hash_off + 8 + (@as(u64, k) * 4), @as(u64, buckets[k]));
     }
     u.free_slice.[u32](buckets);
-    for i in 0..dyn_syms.len {
-        bn.w16(b, ly.versym_off + ((@as(u64, i) + 1) * 2), @as(u64, nl.gsyms.at(@as(usize, dyn_syms.get(i))).vidx));
+    for i in 0..C.dyn_syms.len {
+        bn.w16(b, ly.versym_off + ((@as(u64, i) + 1) * 2), @as(u64, nl.gsyms.at(@as(usize, C.dyn_syms.get(i))).vidx));
     }
     write_verdef(b, ly.verdef_off, ds);
     write_verneed(b, ly.verneed_off, ds);
@@ -3336,39 +3395,39 @@ fn write_dynamic_tables(b: []mut u8, ly: *Layout, ds: *DynStr, rels: *u.List.[Dy
         dy.u64_(1);  // DT_NEEDED
         dy.u64_(ds.needed.get(i));
     }
-    let n_head = @as(u64, rels.len) - n_tail_rels;
+    let n_head = @as(u64, rels.len) - C.n_tail_rels;
     let tags: [9]u64 = [4, 5, 6, 10, 11, 7, 8, 9, 30];
-    let vals: [9]u64 = [image_base + ly.hash_off, image_base + ly.dynstr_off, image_base + ly.dynsym_off,
-                        @as(u64, ds.b.len()), 24, image_base + ly.rela_off, n_head * 24, 24, 8];  // DF_BIND_NOW
+    let vals: [9]u64 = [C.image_base + ly.hash_off, C.image_base + ly.dynstr_off, C.image_base + ly.dynsym_off,
+                        @as(u64, ds.b.len()), 24, C.image_base + ly.rela_off, n_head * 24, 24, 8];  // DF_BIND_NOW
     for i in @as(usize, 0)..9 {
         dy.u64_(tags[i]);
         dy.u64_(vals[i]);
     }
-    if n_tail_rels > 0 {
+    if C.n_tail_rels > 0 {
         dy.u64_(23);  // DT_JMPREL: the JUMP_SLOT and IRELATIVE relocations, after the others
-        dy.u64_(image_base + ly.rela_off + (n_head * 24));
+        dy.u64_(C.image_base + ly.rela_off + (n_head * 24));
         dy.u64_(2);  // DT_PLTRELSZ
-        dy.u64_(n_tail_rels * 24);
+        dy.u64_(C.n_tail_rels * 24);
         dy.u64_(20);  // DT_PLTREL: DT_RELA
         dy.u64_(7);
     }
     if (ds.n_vlibs > 0) or (ds.n_vd > 0) {
         dy.u64_(0x6fff_fff0);  // DT_VERSYM
-        dy.u64_(image_base + ly.versym_off);
+        dy.u64_(C.image_base + ly.versym_off);
     }
     if ds.n_vd > 0 {
         dy.u64_(0x6fff_fffc);  // DT_VERDEF
-        dy.u64_(image_base + ly.verdef_off);
+        dy.u64_(C.image_base + ly.verdef_off);
         dy.u64_(0x6fff_fffd);  // DT_VERDEFNUM
         dy.u64_(ds.n_vd);
     }
     if ds.n_vlibs > 0 {
         dy.u64_(0x6fff_fffe);  // DT_VERNEED
-        dy.u64_(image_base + ly.verneed_off);
+        dy.u64_(C.image_base + ly.verneed_off);
         dy.u64_(0x6fff_ffff);  // DT_VERNEEDNUM
         dy.u64_(ds.n_vlibs);
     }
-    if shared {
+    if C.shared {
         dy.u64_(14);  // DT_SONAME
         dy.u64_(ds.soname_off);
         let ia = nl.global_addr("__init_array_start");
@@ -3412,7 +3471,7 @@ fn verdef_bytes(ds: *DynStr) u64 {
         return 0;
     }
     let mut n: u64 = 28;  // (the base version)
-    for v in vs_nodes.items() {
+    for v in C.vs.nodes.items() {
         n += 28 + (8 * @as(u64, v.deps.len));
     }
     return n;
@@ -3425,12 +3484,12 @@ fn write_verdef(b: []mut u8, at: u64, ds: *DynStr) void {
         return;
     }
     let mut e = at;
-    for k in 0..vs_nodes.len + 1 {
+    for k in 0..C.vs.nodes.len + 1 {
         let mut cnt: u64 = 1;
         let mut name = g_soname;
         let mut name_off = ds.soname_off;
         if k > 0 {
-            let v = vs_nodes.at(k - 1);
+            let v = C.vs.nodes.at(k - 1);
             cnt += @as(u64, v.deps.len);
             name = v.name;
             name_off = ds.vd_off[k - 1];
@@ -3442,7 +3501,7 @@ fn write_verdef(b: []mut u8, at: u64, ds: *DynStr) void {
         bn.w32(b, e + 8, elf_hash(name));
         bn.w32(b, e + 12, 20);  // vd_aux
         let mut next: u64 = 0;
-        if k < vs_nodes.len {
+        if k < C.vs.nodes.len {
             next = 20 + (8 * cnt);
         }
         bn.w32(b, e + 16, next);
@@ -3450,7 +3509,7 @@ fn write_verdef(b: []mut u8, at: u64, ds: *DynStr) void {
         for j in 0..@truncate(usize, cnt) {
             let mut off = name_off;
             if j > 0 {
-                off = ds.vd_off[@int_cast(usize, vs_nodes.at(k - 1).deps.get(j - 1))];
+                off = ds.vd_off[@int_cast(usize, C.vs.nodes.at(k - 1).deps.get(j - 1))];
             }
             bn.w32(b, a, off);
             bn.w32(b, a + 4, pick_u64((j + 1) < @truncate(usize, cnt), 8, 0));
@@ -3464,7 +3523,7 @@ fn write_verdef(b: []mut u8, at: u64, ds: *DynStr) void {
 fn write_verneed(b: []mut u8, at: u64, ds: *DynStr) void {
     let mut vo = at;
     let mut left = ds.n_vlibs;
-    for i in 0..libs.len {
+    for i in 0..C.libs.len {
         let cnt = versions_of(&ds.vn_lib, i);
         if cnt == 0 {
             continue;
@@ -3506,14 +3565,14 @@ fn write_headers(b: []mut u8, ly: *Layout) void {
     let phnum = ly.phnum;
     let mut h = bn.new_bytes();
     h.put("\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00");
-    if shared {
+    if C.shared {
         h.u16_(3);  // ET_DYN
     } else {
         h.u16_(2);  // ET_EXEC
     }
-    h.u16_(@as(u64, M));
+    h.u16_(@as(u64, C.M));
     h.u32_(1);
-    if shared {
+    if C.shared {
         h.u64_(0);  // (no entry point)
     } else {
         h.u64_(ly.start);
@@ -3527,31 +3586,31 @@ fn write_headers(b: []mut u8, ly: *Layout) void {
     h.u16_(64);
     h.u16_(0);
     h.u16_(0);
-    phdr(&mut h, 6, 4, 64, image_base + 64, phnum * 56, phnum * 56, 8);  // PT_PHDR
+    phdr(&mut h, 6, 4, 64, C.image_base + 64, phnum * 56, phnum * 56, 8);  // PT_PHDR
     if ly.interp.len > 0 {
         let n = @as(u64, ly.interp.len) + 1;
-        phdr(&mut h, 3, 4, ly.interp_off, image_base + ly.interp_off, n, n, 1);
+        phdr(&mut h, 3, 4, ly.interp_off, C.image_base + ly.interp_off, n, n, 1);
     }
     let flags: [3]u64 = [4, 5, 6];
     for k in @as(usize, 0)..3 {
-        let sg = segs[k];
+        let sg = C.segs[k];
         phdr(&mut h, 1, flags[k], sg.off, sg.vaddr, sg.filesz, sg.memsz, PAGE);
     }
-    if not static_link {
+    if not C.static_link {
         phdr(&mut h, 2, 6, ly.dyn_off, ly.dyn_addr, ly.n_dyn * 16, ly.n_dyn * 16, 8);  // PT_DYNAMIC
     }
     if ly.has_tls {
-        phdr(&mut h, 7, 4, segs[2].off + (tls_addr - segs[2].vaddr), tls_addr, ly.tdata_end - tls_addr, tls_memsz,
-             tls_align);
+        phdr(&mut h, 7, 4, C.segs[2].off + (C.tls_addr - C.segs[2].vaddr), C.tls_addr, ly.tdata_end - C.tls_addr,
+             C.tls_memsz, C.tls_align);
     }
     if ly.ehh_addr != 0 {
         let n = 12 + (ly.ehh_max * 8);
         phdr(&mut h, 0x6474_e550, 4, file_of(ly.ehh_addr), ly.ehh_addr, n, n, 4);  // PT_GNU_EH_FRAME
     }
     phdr(&mut h, 0x6474_e551, 6, 0, 0, 0, 0, 16);  // PT_GNU_STACK
-    if not static_link {
-        phdr(&mut h, 0x6474_e552, 4, segs[2].off, segs[2].vaddr, ly.relro_end - segs[2].vaddr,
-             ly.relro_end - segs[2].vaddr, 1);  // PT_GNU_RELRO
+    if not C.static_link {
+        phdr(&mut h, 0x6474_e552, 4, C.segs[2].off, C.segs[2].vaddr, ly.relro_end - C.segs[2].vaddr,
+             ly.relro_end - C.segs[2].vaddr, 1);  // PT_GNU_RELRO
     }
     bn.put_at(b, 0, h.view());
 }
@@ -3615,16 +3674,16 @@ fn symbol_table() SymTab {
 
 // The section header (of those write_file makes) an address is in.
 fn section_of(a: u64) u64 {
-    if (a >= segs[1].vaddr) and (a < (segs[1].vaddr + segs[1].memsz)) {
+    if (a >= C.segs[1].vaddr) and (a < (C.segs[1].vaddr + C.segs[1].memsz)) {
         return 1;
     }
-    if (a >= segs[0].vaddr) and (a < (segs[0].vaddr + segs[0].memsz)) {
+    if (a >= C.segs[0].vaddr) and (a < (C.segs[0].vaddr + C.segs[0].memsz)) {
         return 2;
     }
-    if (a >= segs[2].vaddr) and (a < (segs[2].vaddr + segs[2].filesz)) {
+    if (a >= C.segs[2].vaddr) and (a < (C.segs[2].vaddr + C.segs[2].filesz)) {
         return 3;
     }
-    if (a >= segs[2].vaddr) and (a < (segs[2].vaddr + segs[2].memsz)) {
+    if (a >= C.segs[2].vaddr) and (a < (C.segs[2].vaddr + C.segs[2].memsz)) {
         return 4;
     }
     return 0xfff1;  // SHN_ABS
@@ -3639,7 +3698,7 @@ fn write_file(b: []u8, ly: *Layout, out: []u8) i32 {
     shs.put("\x00.text\x00.rodata\x00.data\x00.bss\x00.symtab\x00.strtab\x00.shstrtab\x00.dynamic\x00.dynsym\x00.dynstr\x00");
     let mut tail = bn.new_bytes();
     tail.put(b);
-    nl.tls_start = tls_addr;
+    nl.tls_start = C.tls_addr;
     let mut dbg = nl.debug_sections();
     let dbg_off = u.newn.[u64](dbg.len + 1);
     let dbg_name = u.newn.[u64](dbg.len + 1);
@@ -3669,7 +3728,7 @@ fn write_file(b: []u8, ly: *Layout, out: []u8) i32 {
     }
     if nl.eh_hi > nl.eh_lo {
         let mut ty: u64 = 1;
-        if M == elf.EM_X86_64 {
+        if C.M == elf.EM_X86_64 {
             ty = 0x7000_0001;  // SHT_X86_64_UNWIND (the x86-64 psABI's type for it)
         }
         ehs[neh] = [@as(u64, shs.len()), ty, 2, nl.eh_lo, file_of(nl.eh_lo), (nl.eh_hi - nl.eh_lo) + 4, 0, 0, 8, 0];
@@ -3678,19 +3737,19 @@ fn write_file(b: []u8, ly: *Layout, out: []u8) i32 {
     }
     // (the symbol versions: .gnu.version, .gnu.version_d, .gnu.version_r)
     if (ly.n_vd > 0) or (ly.n_vlibs > 0) {
-        ehs[neh] = [@as(u64, shs.len()), 0x6fff_ffff, 2, image_base + ly.versym_off, ly.versym_off, ly.nsyms * 2, 9, 0,
-                    2, 2];
+        ehs[neh] = [@as(u64, shs.len()), 0x6fff_ffff, 2, C.image_base + ly.versym_off, ly.versym_off, ly.nsyms * 2, 9,
+                    0, 2, 2];
         neh += 1;
         shs.put(".gnu.version\x00");
     }
     if ly.n_vd > 0 {
-        ehs[neh] = [@as(u64, shs.len()), 0x6fff_fffd, 2, image_base + ly.verdef_off, ly.verdef_off, ly.verdef_size, 10,
-                    ly.n_vd, 8, 0];
+        ehs[neh] = [@as(u64, shs.len()), 0x6fff_fffd, 2, C.image_base + ly.verdef_off, ly.verdef_off, ly.verdef_size,
+                    10, ly.n_vd, 8, 0];
         neh += 1;
         shs.put(".gnu.version_d\x00");
     }
     if ly.n_vlibs > 0 {
-        ehs[neh] = [@as(u64, shs.len()), 0x6fff_fffe, 2, image_base + ly.verneed_off, ly.verneed_off, ly.verneed_size,
+        ehs[neh] = [@as(u64, shs.len()), 0x6fff_fffe, 2, C.image_base + ly.verneed_off, ly.verneed_off, ly.verneed_size,
                     10, ly.n_vlibs, 8, 0];
         neh += 1;
         shs.put(".gnu.version_r\x00");
@@ -3702,10 +3761,10 @@ fn write_file(b: []u8, ly: *Layout, out: []u8) i32 {
     // name, type, flags, addr, off, size, link, info, align, entsize
     let shdr: [11][10]u64 = [
         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        [1, 1, 6, segs[1].vaddr, segs[1].off, segs[1].filesz, 0, 0, 16, 0],
-        [7, 1, 2, segs[0].vaddr, segs[0].off, segs[0].filesz, 0, 0, 8, 0],
-        [15, 1, 3, segs[2].vaddr, segs[2].off, segs[2].filesz, 0, 0, 8, 0],
-        [21, 8, 3, segs[2].vaddr + segs[2].filesz, segs[2].off + segs[2].filesz, segs[2].memsz - segs[2].filesz, 0, 0,
+        [1, 1, 6, C.segs[1].vaddr, C.segs[1].off, C.segs[1].filesz, 0, 0, 16, 0],
+        [7, 1, 2, C.segs[0].vaddr, C.segs[0].off, C.segs[0].filesz, 0, 0, 8, 0],
+        [15, 1, 3, C.segs[2].vaddr, C.segs[2].off, C.segs[2].filesz, 0, 0, 8, 0],
+        [21, 8, 3, C.segs[2].vaddr + C.segs[2].filesz, C.segs[2].off + C.segs[2].filesz, C.segs[2].memsz - C.segs[2].filesz, 0, 0,
          8, 0],
         [26, 2, 0, 0, sym_off, @as(u64, st.syms.len()), 6, st.nlocal, 8, 24],
         [34, 3, 0, 0, str_off, @as(u64, st.strs.len()), 0, 0, 1, 0],
@@ -3713,8 +3772,8 @@ fn write_file(b: []u8, ly: *Layout, out: []u8) i32 {
         [52, 6, 3, ly.dyn_addr, ly.dyn_off, ly.n_dyn * 16, 10, 0, 8, 16],
         // (the dynamic symbols and their names, for the tools that read a
         // library's exports by its section headers)
-        [61, 11, 2, image_base + ly.dynsym_off, ly.dynsym_off, ly.nsyms * 24, 10, 1, 8, 24],
-        [69, 3, 2, image_base + ly.dynstr_off, ly.dynstr_off, ly.dynstr_size, 0, 0, 1, 0],
+        [61, 11, 2, C.image_base + ly.dynsym_off, ly.dynsym_off, ly.nsyms * 24, 10, 1, 8, 24],
+        [69, 3, 2, C.image_base + ly.dynstr_off, ly.dynstr_off, ly.dynstr_size, 0, 0, 1, 0],
     ];
     let nsh = 11 + @as(u64, neh) + @as(u64, dbg.len);
     for k in @as(usize, 0)..(11 + neh) {
@@ -3760,4 +3819,48 @@ fn write_file(b: []u8, ly: *Layout, out: []u8) i32 {
         _ = u.chmod(u.cz(out), 0o755);  // (not /dev/null's, which a probe links to)
     }
     return 0;
+}
+
+test "elink: glob_match and version_at" {
+    @expect(glob_match("foo*", "foobar"));
+    @expect(glob_match("*bar", "foobar"));
+    @expect(glob_match("f?o[0-9]", "foo7"));
+    @expect(not glob_match("f?o[0-9]", "foox"));
+    @expect(glob_match("[!a-z]*", "9abc"));
+    @expect(not glob_match("[!a-z]*", "abc"));
+    @expect(glob_match("*", ""));
+    @expect_eq(version_at("foo@VER_1.0"), @as(i64, 3));
+    @expect_eq(version_at("foo@@VER_2"), @as(i64, 3));
+    @expect_eq(version_at("plain"), @as(i64, -1));
+    @expect_eq(version_at("f@[i32]"), @as(i64, -1));
+    @expect_eq(version_at("@VER"), @as(i64, -1));
+    @expect_eq(version_at("foo@"), @as(i64, -1));
+}
+
+test "elink: version script parsing and matching" {
+    let mut vs = new_version_script();
+    let script = "# comment\nV1 { global: api_*; exact; local: *; };\nV2 { global: api_v2; /* block */ } V1;\n";
+    @expect(vs_parse(&mut vs, script, "test.map"));
+    @expect(vs.ok);
+    @expect_eq(vs.nodes.len, @as(usize, 2));
+    @expect_eq(vs.nodes.at(1).deps.len, @as(usize, 1));
+    @expect_eq(vs.nodes.at(1).deps.get(0), @as(i32, 0));
+    // exact literal beats glob and wildcard
+    @expect_eq(vs_match(&vs, "exact"), @as(i32, 0));
+    @expect_eq(vs_match(&vs, "api_v2"), @as(i32, 1));
+    @expect_eq(vs_match(&vs, "api_v1"), @as(i32, 0));
+    @expect_eq(vs_match(&vs, "internal_helper"), VS_LOCAL);
+
+    // Anonymous node hides non-matching symbols and exports matching ones as VS_BASE
+    let mut anon = new_version_script();
+    @expect(vs_parse(&mut anon, "{ global: pub_fn; local: *; };", "anon.map"));
+    @expect_eq(vs_match(&anon, "pub_fn"), VS_BASE);
+    @expect_eq(vs_match(&anon, "priv_fn"), VS_LOCAL);
+
+    // Malformed scripts are rejected
+    let mut bad1 = new_version_script();
+    @expect(not vs_parse(&mut bad1, "V2 { global: a; } MISSING;", "bad.map"));
+    let mut bad2 = new_version_script();
+    @expect(not vs_parse(&mut bad2, "V1 { global: a; }; V1 { global: b; };", "dup.map"));
+    nl.errors = 0;
 }
