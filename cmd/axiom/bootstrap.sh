@@ -159,5 +159,5 @@ if [ "$CROSS" = 1 ]; then
 fi
 
 # The compiler's own unit tests.
-$B/axiom test cmd/axiom/src/util.ax --target=native
+$B/axiom test cmd/axiom/internal/tests/unit/compiler.ax --target=native
 echo "built $B/axiom (--target=$TARGET)"

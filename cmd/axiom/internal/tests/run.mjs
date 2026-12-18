@@ -16,7 +16,7 @@
 //   // header: name.h          generate a C header for the exports (for the C source)
 //
 // Usage: node cmd/axiom/internal/tests/run.mjs [--native] [--filter=substr] [-O2] [--units=module|program] [-g]
-//                                            [--overflow=trap|report] [--list] [--verbose]
+//                                            [--overflow=trap|report] [--list] [--verbose] [--times]
 //
 // The compiler tested is cmd/axiom/build/axiom (cmd/axiom/bootstrap.sh builds
 // it), or $AXIOM.
@@ -378,7 +378,19 @@ function record(name, r, ms, note) {
 // whole section is skipped, called only when a case passes the filter, so
 // an excluded section costs nothing); note (added to each ok line, e.g.
 // "built, not run: no Wine"); timed (false: no duration on the ok lines).
+// Each section's wall time goes in sectionTimes, which the summary reports
+// (the slowest, and with --times all of them).
+const sectionTimes = [];
 async function section(prefix, cases, opts = {}) {
+  const t0 = process.hrtime.bigint(), before = pass + fail + skip;
+  await sectionRun(prefix, cases, opts);
+  const n = pass + fail + skip - before;
+  if (!n) return;
+  const first = Object.keys(cases).find((k) => !filter || (prefix ? `${prefix}: ${k}` : k).includes(filter)) || '';
+  const label = prefix || (/\[[^\]]+\]$/.exec(first) || [])[0] || path.dirname(first);
+  sectionTimes.push({ label, n, ms: Number(process.hrtime.bigint() - t0) / 1e6 });
+}
+async function sectionRun(prefix, cases, opts) {
   const entries = Object.entries(cases).map(([n, fn]) => [prefix ? `${prefix}: ${n}` : n, fn])
     .filter(([n]) => !filter || n.includes(filter));
   if (!entries.length) return;
@@ -2652,8 +2664,16 @@ await section('spec §15.3', {
       const c = spawnSync(compiler, ['version'], { encoding: 'utf8' });
       return c.status === 0 && c.stdout.startsWith(`axiom ${v}`) ? null : `version: ${c.stdout}${c.stderr}`;
     },
-    'cmd/axiom/src/version.ax tests': () => {
-      const c = spawnSync(compiler, ['test', path.join(root, 'cmd/axiom/src/version.ax'), ...targetFlags], { encoding: 'utf8' });
+    // the compiler's unit tests: unit/compiler.ax imports every module of
+    // cmd/axiom/src that has test blocks (so that none is left out)
+    'cmd/axiom/src unit tests': () => {
+      const drv = path.join(root, 'cmd/axiom/internal/tests/unit/compiler.ax');
+      const imported = new Set([...fs.readFileSync(drv, 'utf8').matchAll(/^import "\.\.\/\.\.\/\.\.\/src\/(.*?)"/gm)].map((m) => m[1]));
+      const srcDir = path.join(root, 'cmd/axiom/src');
+      const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(path.join(d, e.name)) : e.name.endsWith('.ax') ? [path.join(d, e.name)] : []);
+      const missing = walk(srcDir).filter((f) => /^test "/m.test(fs.readFileSync(f, 'utf8'))).map((f) => path.relative(srcDir, f)).filter((f) => !imported.has(f));
+      if (missing.length) return `modules with tests that unit/compiler.ax does not import: ${missing.join(', ')}`;
+      const c = spawnSync(compiler, ['test', drv, ...targetFlags], { encoding: 'utf8' });
       return c.status === 0 && /\n\d+ passed, 0 failed/.test(c.stdout) ? null : `${c.stdout}${c.stderr}`;
     },
     // --coverage=afl (spec §16.9): an instrumented program runs as usual, and
@@ -5064,6 +5084,12 @@ if (overflowLog) {
   const sites = fs.existsSync(overflowLog) ? [...new Set(fs.readFileSync(overflowLog, 'utf8').split('\n').filter((l) => l))].sort() : [];
   console.log(`\n${sites.length} sites overflowed${sites.length ? ':' : ''}`);
   for (const l of sites) console.log(`  ${l}`);
+}
+if (sectionTimes.length && !filter) {
+  const all = argv.includes('--times');
+  const byTime = [...sectionTimes].sort((a, b) => b.ms - a.ms);
+  console.log(`\n${all ? 'sections' : 'the slowest sections (--times lists all)'}, by wall time:`);
+  for (const t of all ? byTime : byTime.slice(0, 10)) console.log(`  ${(t.ms / 1000).toFixed(1).padStart(7)} s  ${String(t.n).padStart(5)} tests  ${t.label}`);
 }
 if (skip && !verbose) console.log(`\n${skip} skipped (--verbose names them)`);
 const counts = (p, f, s) => `${p} passed, ${f} failed${s ? `, ${s} skipped` : ''}`;
