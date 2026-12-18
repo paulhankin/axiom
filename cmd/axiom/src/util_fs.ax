@@ -1,0 +1,538 @@
+// =============================================================================
+// util_fs.ax - filesystem helpers and subprocess execution (part of util.ax).
+// =============================================================================
+
+import "std/os/process" as sproc;
+
+// -----------------------------------------------------------------------------
+// Files
+// -----------------------------------------------------------------------------
+// The file's bytes (followed by a NUL), or a nil slice if it can't be read.
+// (Read to the end: /proc files have no size.)
+// The contents of the file on the heap, for the caller to free (free),
+// or nosym() if it cannot be read.
+pub fn read_file_heap(path: []u8) []u8 {
+    let fd = ax_open(path.ptr, path.len, 0);
+    if fd < 0 {
+        return nosym();
+    }
+    let mut cap: usize = 4096;
+    let size = ax_seek(fd, 0, 2);
+    // (the size, as a first guess: a directory's "size" from seeking to its
+    // end can be anything, and the read then fails)
+    if (size > 0) and (size < 0x8000_0000) {
+        cap = @int_cast(usize, size) + 1;
+    }
+    _ = ax_seek(fd, 0, 0);
+    let mut buf = @ptr_cast(*mut u8, malloc(cap + 1));
+    let mut len: usize = 0;
+    loop {
+        if len == cap {
+            cap = cap * 2;
+            buf = @ptr_cast(*mut u8, realloc(@ptr_cast(*mut void, buf), cap + 1));
+        }
+        let n = ax_read(fd, @ptr_from_int(*mut u8, @int_from_ptr(buf) + len), cap - len);
+        if n < 0 {
+            ax_close(fd);
+            free(@ptr_cast(*mut void, buf));
+            return nosym();
+        }
+        if n == 0 {
+            break;
+        }
+        len += @int_cast(usize, n);
+    }
+    ax_close(fd);
+    return @slice_from_ptr(buf, len);
+}
+
+pub fn read_file(path: []u8) []u8 {
+    let d = read_file_heap(path);
+    if isnos(d) {
+        return d;
+    }
+    let out = alloc(d.len + 1);
+    @mem_copy(@slice_from_ptr(out, d.len), d);
+    free_heap(d);
+    return @slice_from_ptr(out, d.len);
+}
+
+pub fn write_file(path: []u8, data: []u8) bool {
+    let fd = ax_open(path.ptr, path.len, 1);
+    if fd < 0 {
+        return false;
+    }
+    let mut off: usize = 0;
+    while off < data.len {
+        let n = ax_write(fd, &data[off], data.len - off);
+        if n <= 0 {
+            ax_close(fd);
+            return false;
+        }
+        off += @int_cast(usize, n);
+    }
+    ax_close(fd);
+    return true;
+}
+
+// stat: [kind (1 file, 2 directory, 3 link), size, mtime, mode], or a
+// negative kind if there is nothing at p.
+fn stat(p: []u8) [4]i64 {
+    let mut out: [4]i64 = [0; 4];
+    if ax_stat(p.ptr, p.len, 1, &mut out[0]) < 0 {
+        out[0] = -1;
+    }
+    return out;
+}
+
+pub fn file_exists(p: []u8) bool {
+    return stat(p)[0] >= 0;
+}
+
+pub fn is_dir(p: []u8) bool {
+    return stat(p)[0] == 2;
+}
+
+pub fn is_real_dir(p: []u8) bool {
+    let mut out: [4]i64 = [0; 4];
+    if ax_stat(p.ptr, p.len, 0, &mut out[0]) < 0 {
+        return false;
+    }
+    return out[0] == 2;
+}
+
+/// Is p a device, a FIFO or a socket (following links): an output that is
+/// written to but not replaced, nor its permissions changed (/dev/null)?
+pub fn is_special(p: []u8) bool {
+    return stat(p)[0] == 4;
+}
+
+pub fn is_file(p: []u8) bool {
+    let k = stat(p)[0];
+    return (k >= 0) and (k != 2);
+}
+
+// Is p a file someone may run?
+pub fn is_executable(p: []u8) bool {
+    let st = stat(p);
+    return (st[0] >= 0) and (st[0] != 2) and ((st[3] & 0o111) != 0);
+}
+
+// p's permission bits, or -1 if there is nothing at p.
+pub fn file_mode(p: []u8) i64 {
+    let st = stat(p);
+    if st[0] < 0 {
+        return -1;
+    }
+    return st[3];
+}
+
+pub fn file_size(p: []u8) i64 {
+    let st = stat(p);
+    if st[0] < 0 {
+        return -1;
+    }
+    return st[1];
+}
+
+// p's modification time (nanoseconds since 1970), or -1 if there is nothing at p.
+/// p's size and modification time ([-1, -1] if there is nothing at p): to
+/// see whether it changed.
+pub fn file_stamp(p: []u8) [2]i64 {
+    let st = stat(p);
+    if st[0] < 0 {
+        return [-1, -1];
+    }
+    return [st[1], st[2]];
+}
+
+pub fn file_mtime(p: []u8) i64 {
+    let st = stat(p);
+    if st[0] < 0 {
+        return -1;
+    }
+    return st[2];
+}
+
+// Sets p's access and modification times to now.
+pub fn touch(p: []u8) bool {
+    let t = wall_ns();
+    return ax_utimes(p.ptr, p.len, t, t) == 0;
+}
+
+pub fn readlink(p: []u8) []u8 {
+    let mut buf: [4096]u8 = [0; 4096];
+    let n = ax_readlink(p.ptr, p.len, &mut buf[0], 4096);
+    if (n <= 0) or (n > 4096) {
+        return nosym();
+    }
+    return dup(buf[0..@int_cast(usize, n)]);
+}
+
+// The length of p's Windows drive ("C:" before a separator), or 0.
+fn drive_len(p: []u8) usize {
+    if (p.len < 3) or not on_windows() {
+        return 0;
+    }
+    let l = p[0] | 0x20;
+    if (l >= 'a') and (l <= 'z') and (p[1] == ':') and ((p[2] == '/') or (p[2] == '\\')) {
+        return 2;
+    }
+    return 0;
+}
+
+// Is a byte a path separator ('/', and on Windows also '\\')?
+fn is_sep(c: u8) bool {
+    return (c == '/') or ((c == '\\') and on_windows());
+}
+
+pub fn on_windows() bool {
+    return ax_os() == 3;
+}
+
+// realpath(3): absolute, without "." or ".." or symbolic links; a nil slice
+// if p does not exist. (A Windows path keeps its drive: "C:/a/b".)
+pub fn real_path(p: []u8) []u8 {
+    if not file_exists(p) {
+        return nosym();
+    }
+    let mut todo = List.[[]u8].empty();  // components, last first
+    let mut root: []u8 = "";
+    let mut d = drive_len(p);
+    push_parts(&mut todo, p[d..]);
+    if d > 0 {
+        root = p[0..d];
+    } else if (p.len == 0) or not is_sep(p[0]) {
+        let c = cwd();
+        d = drive_len(c);
+        root = c[0..d];
+        push_parts(&mut todo, c[d..]);
+    }
+    let mut out = List.[[]u8].empty();
+    let mut links: i32 = 0;
+    while todo.len > 0 {
+        let c = todo.pop();
+        if (c.len == 0) or str_eq(c, ".") {
+            continue;
+        }
+        if str_eq(c, "..") {
+            if out.len > 0 {
+                _ = out.pop();
+            }
+            continue;
+        }
+        out.push(c);
+        let here = join_parts(root, &out);
+        let mut lst: [4]i64 = [0; 4];
+        if ax_stat(here.ptr, here.len, 0, &mut lst[0]) < 0 {
+            return nosym();
+        }
+        if lst[0] == 3 {
+            links += 1;
+            if links > 40 {
+                return nosym();
+            }
+            let t = readlink(here);
+            if isnos(t) {
+                return nosym();
+            }
+            _ = out.pop();
+            let td = drive_len(t);
+            if td > 0 {
+                root = t[0..td];
+            }
+            if (td > 0) or ((t.len > 0) and is_sep(t[0])) {
+                out.clear();
+            }
+            push_parts(&mut todo, t[td..]);
+        }
+    }
+    let r = join_parts(root, &out);
+    free(@ptr_cast(*mut void, todo.data));
+    free(@ptr_cast(*mut void, out.data));
+    return r;
+}
+
+// Pushes p's components on a stack, so that the first is popped first.
+fn push_parts(todo: *mut List.[[]u8], p: []u8) void {
+    let mut end = p.len;
+    let mut i = p.len;
+    while i > 0 {
+        if is_sep(p[i - 1]) {
+            if end > i {
+                todo.push(p[i..end]);
+            }
+            end = i - 1;
+        }
+        i -= 1;
+    }
+    if end > 0 {
+        todo.push(p[0..end]);
+    }
+}
+
+fn join_parts(root: []u8, parts: *List.[[]u8]) []u8 {
+    let mut b = Buf.init();
+    b.s(root);
+    if parts.len == 0 {
+        b.c('/');
+        return b.done();
+    }
+    for i in 0..parts.len {
+        b.c('/');
+        b.s(parts.get(i));
+    }
+    return b.done();
+}
+
+pub fn cwd() []u8 {
+    let mut buf: [4096]u8 = [0; 4096];
+    let n = ax_getcwd(&mut buf[0], 4096);
+    if (n <= 0) or (n > 4096) {
+        return "";
+    }
+    return dup(buf[0..@int_cast(usize, n)]);
+}
+
+// The temporary directory: $TMPDIR, $TEMP or $TMP, else /tmp.
+pub fn tmp_dir() []u8 {
+    let mut names = ["TMPDIR", "TEMP", "TMP"];  // (the last two Windows's)
+    for nm in names {
+        let t = env(nm);
+        if not isnos(t) and (t.len > 0) {
+            return t;
+        }
+    }
+    return "/tmp";
+}
+
+let mut tmp_seq: u32 = 0;
+
+pub fn unique_suffix() []u8 {
+    let seq = @atomic_add(&mut tmp_seq, 1);
+    return f2("%s.%s", idec(getpid()), udec(@as(u64, seq)));
+}
+
+// A new directory under the temporary directory that only this user can
+// enter, for the executables and files that `axiom test` and `axiom profile`
+// write and then run: a predictable name in a shared /tmp could be taken over
+// by another user. mkdir never follows a symbolic link and fails on a name
+// that exists, so a name someone else took is skipped. Nil if none is made.
+pub fn private_tmp_dir(prefix: []u8) []u8 {
+    for k in @as(u64, 0)..100 {
+        let suf = unique_suffix();
+        let tag = hex16(@bit_cast(u64, now_ns()) +% (k * 7919));
+        let dir = f4("%s/%s%s-%s", tmp_dir(), prefix, suf, tag);
+        if ax_mkdir(dir.ptr, dir.len, 0o700) == 0 {
+            return dir;
+        }
+    }
+    return nosym();
+}
+
+// Makes the directory path, which must not exist yet: false if it does (or
+// it cannot be made). One process of several racing to make it succeeds.
+pub fn mkdir_new(path: []u8) bool {
+    return ax_mkdir(path.ptr, path.len, 0o755) == 0;
+}
+
+pub fn rmdir(path: []u8) i32 {
+    return ax_remove(path.ptr, path.len, 1);
+}
+
+pub fn env(name: []u8) []u8 {
+    let n = ax_getenv(name.ptr, name.len, nil.[u8](), 0);
+    if n < 0 {
+        return nosym();
+    }
+    let buf = alloc(@int_cast(usize, n) + 1);
+    _ = ax_getenv(name.ptr, name.len, buf, @int_cast(usize, n));
+    return @slice_from_ptr(buf, @int_cast(usize, n));
+}
+
+// A number from the environment (read like c_parse_int: a sign, decimal,
+// hex or octal), or dflt if the variable is unset or not a number.
+pub fn env_num(name: []u8, dflt: i64) i64 {
+    let e = env(name);
+    if isnos(e) {
+        return dflt;
+    }
+    let r = c_parse_int(e);
+    if r.end == 0 {
+        return dflt;
+    }
+    let v = @bit_cast(i64, r.value & 0x7FFF_FFFF_FFFF_FFFF);
+    if r.neg {
+        return -v;
+    }
+    return v;
+}
+
+pub fn mkdirs(path: []u8) void {
+    for i in 1..path.len {
+        if path[i] == '/' {
+            _ = ax_mkdir(path.ptr, i, 493);
+        }
+    }
+    _ = ax_mkdir(path.ptr, path.len, 493);
+}
+
+// Directory entries (names, without "." and ".."), sorted.
+pub fn list_dir(path: []u8, out: *mut List.[[]u8]) bool {
+    let mut cap: usize = 4096;
+    loop {
+        let buf = @slice_from_ptr(alloc(cap), cap);
+        let n = ax_readdir(path.ptr, path.len, buf.ptr, cap);
+        if n < 0 {
+            return false;
+        }
+        let need = @int_cast(usize, n);
+        if need > cap {
+            cap = need + 1024;
+            continue;
+        }
+        let first = out.len;
+        let mut i: usize = 0;
+        while i < need {
+            // a kind byte, then the name and a NUL
+            let mut e = i + 1;
+            while (e < need) and (buf[e] != 0) {
+                e += 1;
+            }
+            let name = buf[i + 1..e];
+            if not str_eq(name, ".") and not str_eq(name, "..") {
+                out.push(dup(name));
+            }
+            i = e + 1;
+        }
+        sort.[[]u8](out.items_mut()[first..], str_cmp);
+        return true;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Processes
+// -----------------------------------------------------------------------------
+// What becomes of a child's standard output (run_process).
+pub const OUT_INHERIT: i32 = 0;
+pub const OUT_CAPTURE: i32 = 1;  // into Ran.out
+pub const OUT_STDERR: i32 = 2;   // copied to our standard error
+pub const OUT_NULL: i32 = 3;     // standard output and error to /dev/null
+
+pub struct Ran {
+    pub status: i32,  // the exit status; 128 + the signal; 127 if it could not run
+    pub out: []u8,
+}
+
+// The first of `names` that is an executable file (a name with a "/" as it
+// is, others looked for in PATH), or nosym().
+pub fn find_tool(names: [][]u8) []u8 {
+    // (Windows: PATH is ;-separated, a program is a .exe, and files have no
+    // execute permission to look at)
+    let win = on_windows();
+    let mut sep: u8 = ':';
+    if win {
+        sep = ';';
+    }
+    for name in names {
+        if (find(name, '/') >= 0) or (win and (find(name, '\\') >= 0)) {
+            if (is_file(name) and is_executable(name)) or (win and is_file(name)) {
+                return name;
+            }
+            if win and is_file(cat2(name, ".exe")) {
+                return cat2(name, ".exe");
+            }
+            continue;
+        }
+        let path = env("PATH");
+        if isnos(path) {
+            continue;
+        }
+        let mut p: usize = 0;
+        while p < path.len {
+            let rest = path[p..];
+            let e = find(rest, sep);
+            let mut len = rest.len;
+            if e >= 0 {
+                len = @int_cast(usize, e);
+            }
+            if len == 0 {
+                if e < 0 {
+                    break;
+                }
+                p += 1;
+                continue;
+            }
+            let cand = f2("%s/%s", rest[0..len], name);
+            if win and is_file(cat2(cand, ".exe")) {
+                return cat2(cand, ".exe");
+            }
+            if (is_file(cand) and is_executable(cand)) or (win and is_file(cand)) {
+                return name;
+            }
+            if e < 0 {
+                break;
+            }
+            p += len + 1;
+        }
+    }
+    return nosym();
+}
+
+// Runs args as run_process does, with no extra environment; its exit status.
+pub fn run_status(args: [][]u8, out_mode: i32) i32 {
+    return run_process(args, no_strs(), out_mode).status;
+}
+
+// Runs args with its standard output captured (into Ran.out).
+pub fn run_capture(args: [][]u8) Ran {
+    return run_process(args, no_strs(), OUT_CAPTURE);
+}
+
+// Runs args (a program without a "/" is looked for in PATH), with env_sets
+// ("NAME=value") added to the environment, and waits for it.
+pub fn run_process(args: [][]u8, env_sets: [][]u8, out_mode: i32) Ran {
+    flush_out();
+    let mut r = Ran.{ status: 127, out: "" };
+    let mut cmd = sproc.Command.init(args[0]);
+    defer cmd.deinit();
+    cmd.args(args[1..]) catch return r;
+    for kv in env_sets {
+        let k = find(kv, '=');
+        if k > 0 {
+            cmd.set_env(kv[0..@int_cast(usize, k)], kv[@int_cast(usize, k) + 1..]) catch return r;
+        }
+    }
+    if (out_mode == OUT_CAPTURE) or (out_mode == OUT_STDERR) {
+        cmd.stdout(sproc.Stdio.PIPE);
+    } else if out_mode == OUT_NULL {
+        cmd.stdout(sproc.Stdio.NULL);
+        cmd.stderr(sproc.Stdio.NULL);
+    }
+    let mut child = cmd.spawn() catch return r;
+    if (out_mode == OUT_CAPTURE) or (out_mode == OUT_STDERR) {
+        let mut b = Buf.init();
+        let mut chunk: [8192]u8 = [0; 8192];
+        loop {
+            let n = child.stdout.read(chunk[..]) catch 0;
+            if n == 0 {
+                break;
+            }
+            if out_mode == OUT_STDERR {
+                write_all(2, chunk[0..n]);
+            } else {
+                b.s(chunk[0..n]);
+            }
+        }
+        r.out = b.done();
+    }
+    let st = child.wait() catch {
+        r.status = -1;
+        return r;
+    };
+    r.status = st.code;
+    if st.signal != 0 {
+        r.status = 128 + st.signal;
+    }
+    return r;
+}

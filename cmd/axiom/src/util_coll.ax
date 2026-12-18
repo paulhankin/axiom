@@ -1,0 +1,561 @@
+// =============================================================================
+// util_coll.ax - heap slices, growable List, SymMap, U64Map, and merge sort
+// (part of util.ax).
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Heap slices (malloc'd, freed with free_slice) for tables that grow and
+// shrink, unlike the arena's.
+// -----------------------------------------------------------------------------
+pub fn nil_slice[T]() []mut T {
+    return @slice_from_ptr(nil.[T](), 0);
+}
+
+pub fn calloc_slice[T](n: usize) []mut T {
+    let p = calloc(@max(n, 1), @size_of(T));
+    if isvnil(p) {
+        die("out of memory");
+    }
+    return @slice_from_ptr(@ptr_cast(*mut T, p), n);
+}
+
+pub fn free_slice[T](s: []mut T) void {
+    if s.len != 0 {
+        free(@ptr_cast(*mut void, s.ptr));
+    }
+}
+
+// A permanent copy of `s` (see perm_alloc), followed by a NUL.
+pub fn perm_dup(s: []u8) []u8 {
+    let p = perm_alloc(s.len + 1);
+    let d = @slice_from_ptr(p, s.len);
+    @mem_copy(d, s);
+    return d;
+}
+
+// A copy of `s` in the arena, followed by a NUL (so `.ptr` is a C string).
+pub fn dup(s: []u8) []u8 {
+    let p = alloc(s.len + 1);
+    let d = @slice_from_ptr(p, s.len);
+    @mem_copy(d, s);
+    return d;
+}
+
+// A copy of `s` on the heap, followed by a NUL, for the caller to free
+// (free).
+pub fn heap_dup(s: []u8) []u8 {
+    let p = @ptr_cast(*mut u8, malloc(s.len + 1));
+    let d = @slice_from_ptr(p, s.len);
+    @mem_copy(d, s);
+    @slice_from_ptr(p, s.len + 1)[s.len] = 0;
+    return d;
+}
+
+// Frees a slice from read_file_heap or heap_dup.
+pub fn free_heap(s: []u8) void {
+    free(@ptr_from_int(*mut void, @int_from_ptr(s.ptr)));
+}
+
+pub fn nosym() []u8 {
+    return @slice_from_ptr(@ptr_from_int(*u8, 0), 0);
+}
+
+pub fn isnos(s: []u8) bool {
+    return @int_from_ptr(s.ptr) == 0;
+}
+
+// A C string for `s`: a NUL-terminated arena copy.
+pub fn cz(s: []u8) *u8 {
+    return dup(s).ptr;
+}
+
+pub fn from_c(p: *u8) []u8 {
+    return @slice_from_ptr(p, strlen(p));
+}
+
+// -----------------------------------------------------------------------------
+// Growable lists (heap-backed; a zeroed List is empty and valid).
+// -----------------------------------------------------------------------------
+pub struct List[T] {
+    pub data: *mut T,
+    pub len: usize,
+    pub cap: usize,
+
+    pub fn empty() Self {
+        return Self.{ data: nil.[T](), len: 0, cap: 0 };
+    }
+
+    pub fn push(self: *mut Self, x: T) void {
+        if self.len == self.cap {
+            // (most lists are short: an instruction's operands, a phi's
+            // inputs; but at least 16 bytes, for byte buffers)
+            let mut ncap: usize = @max(16 / @max(@size_of(T), 1), 2);
+            if self.cap != 0 {
+                ncap = self.cap * 2;
+            }
+            self.set_cap(ncap);
+        }
+        let s = @slice_from_ptr(self.data, self.len + 1);
+        s[self.len] = x;
+        self.len += 1;
+    }
+
+    // Room for n items in all, exactly (for a list whose size is known).
+    pub fn reserve(self: *mut Self, n: usize) void {
+        if n <= self.cap {
+            return;
+        }
+        self.set_cap(n);
+    }
+
+    // Room for n more items, doubling the capacity as push does.
+    pub fn room(self: *mut Self, n: usize) void {
+        if n <= (self.cap - self.len) {
+            return;
+        }
+        if n > (USIZE_MAX - self.len) {
+            die("out of memory");
+        }
+        let need = self.len + n;
+        let mut ncap: usize = @max(16 / @max(@size_of(T), 1), 2);
+        if self.cap != 0 {
+            if self.cap > (USIZE_MAX / 2) {
+                ncap = need;
+            } else {
+                ncap = self.cap * 2;
+            }
+        }
+        while ncap < need {
+            if ncap > (USIZE_MAX / 2) {
+                ncap = need;
+                break;
+            }
+            ncap = ncap * 2;
+        }
+        self.set_cap(ncap);
+    }
+
+    // Appends n items and returns their slots, for the caller to fill in.
+    pub fn extend(self: *mut Self, n: usize) []mut T {
+        self.room(n);
+        let s = @slice_from_ptr(self.data, self.len + n);
+        let slots = s[self.len..];
+        self.len += n;
+        return slots;
+    }
+
+    // Reallocates the items to hold ncap of them.
+    fn set_cap(self: *mut Self, ncap: usize) void {
+        if (@size_of(T) != 0) and (ncap > (USIZE_MAX / @size_of(T))) {
+            die("out of memory");
+        }
+        let p = realloc(@ptr_cast(*mut void, self.data), ncap * @size_of(T));
+        if isvnil(p) {
+            die("out of memory");
+        }
+        self.data = @ptr_cast(*mut T, p);
+        self.cap = ncap;
+    }
+
+    pub fn items(self: *Self) []T {
+        return @slice_from_ptr(self.data, self.len);
+    }
+
+    pub fn items_mut(self: *mut Self) []mut T {
+        return @slice_from_ptr(self.data, self.len);
+    }
+
+    pub fn at(self: *Self, i: usize) *T {
+        let s = @slice_from_ptr(self.data, self.len);
+        return &s[i];
+    }
+
+    pub fn at_mut(self: *mut Self, i: usize) *mut T {
+        let s = @slice_from_ptr(self.data, self.len);
+        return &mut s[i];
+    }
+
+    pub fn get(self: *Self, i: usize) T {
+        let s = @slice_from_ptr(self.data, self.len);
+        return s[i];
+    }
+
+    pub fn set(self: *mut Self, i: usize, x: T) void {
+        let s = @slice_from_ptr(self.data, self.len);
+        s[i] = x;
+    }
+
+    pub fn last(self: *Self) T {
+        return self.get(self.len - 1);
+    }
+
+    pub fn pop(self: *mut Self) T {
+        self.len -= 1;
+        let s = @slice_from_ptr(self.data, self.len + 1);
+        return s[self.len];
+    }
+
+    // Frees the items; the list is not used again.
+    pub fn deinit(self: *mut Self) void {
+        free(@ptr_cast(*mut void, self.data));
+    }
+
+    pub fn clear(self: *mut Self) void {
+        self.len = 0;
+    }
+
+    // A copy of the list, with items of its own (as many as it holds).
+    pub fn copy(self: *Self) Self {
+        let mut c = Self.empty();
+        if self.len > 0 {
+            c.set_cap(self.len);
+            @mem_copy(@slice_from_ptr(c.data, self.len), @slice_from_ptr(self.data, self.len));
+            c.len = self.len;
+        }
+        return c;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// SymMap: interned-string -> V hash map. A missing key reads as a zeroed V.
+// -----------------------------------------------------------------------------
+fn ptr_hash(p: usize) usize {
+    let mut x = @as(u64, p);
+    x = x ^ (x >> 33);
+    x = x *% 0xff51afd7ed558ccd;
+    x = x ^ (x >> 33);
+    return @truncate(usize, x);
+}
+
+// A missing key's value (zeroes), for a map without a table.
+let NO_VALUE: [64]u64 = [0; 64];
+
+pub struct SymMap[V] {
+    pub keys: *mut usize,
+    pub vals: *mut V,
+    pub cap: usize,
+    pub len: usize,
+
+    fn grow(self: *mut Self) void {
+        let mut ncap: usize = 16;
+        if self.cap != 0 {
+            ncap = self.cap * 2;
+        }
+        let nk = @slice_from_ptr(@ptr_cast(*mut usize, calloc(ncap, @size_of(usize))), ncap);
+        let nv = @slice_from_ptr(@ptr_cast(*mut V, calloc(ncap, @size_of(V))), ncap);
+        let ok = @slice_from_ptr(self.keys, self.cap);
+        let ov = @slice_from_ptr(self.vals, self.cap);
+        for i in 0..self.cap {
+            if ok[i] == 0 {
+                continue;
+            }
+            let mut j = ptr_hash(ok[i]) & (ncap - 1);
+            while nk[j] != 0 {
+                j = (j + 1) & (ncap - 1);
+            }
+            nk[j] = ok[i];
+            nv[j] = ov[i];
+        }
+        free(@ptr_cast(*mut void, self.keys));
+        free(@ptr_cast(*mut void, self.vals));
+        self.keys = nk.ptr;
+        self.vals = nv.ptr;
+        self.cap = ncap;
+    }
+
+    fn slot(self: *mut Self, k: []u8) usize {
+        if self.cap == 0 {
+            self.grow();
+        }
+        let key = @int_from_ptr(k.ptr);
+        let ks = @slice_from_ptr(self.keys, self.cap);
+        let mut j = ptr_hash(key) & (self.cap - 1);
+        while (ks[j] != 0) and (ks[j] != key) {
+            j = (j + 1) & (self.cap - 1);
+        }
+        return j;
+    }
+
+    // (reading a map never writes it, even one without a table yet: worker
+    // threads read the main thread's)
+    pub fn get(self: *mut Self, k: []u8) V {
+        if (self.cap == 0) and (@size_of(V) <= @size_of([64]u64)) {
+            return @ptr_cast(*V, &NO_VALUE[0]).*;
+        }
+        let j = self.slot(k);
+        let vs = @slice_from_ptr(self.vals, self.cap);
+        return vs[j];
+    }
+
+    pub fn has(self: *mut Self, k: []u8) bool {
+        if self.cap == 0 {
+            return false;
+        }
+        let j = self.slot(k);
+        let ks = @slice_from_ptr(self.keys, self.cap);
+        return ks[j] != 0;
+    }
+
+    pub fn put(self: *mut Self, k: []u8, v: V) void {
+        if ((self.len + 1) * 2) >= self.cap {
+            self.grow();
+        }
+        let j = self.slot(k);
+        let ks = @slice_from_ptr(self.keys, self.cap);
+        let vs = @slice_from_ptr(self.vals, self.cap);
+        if ks[j] == 0 {
+            ks[j] = @int_from_ptr(k.ptr);
+            self.len += 1;
+        }
+        vs[j] = v;
+    }
+
+    // A copy of the map, with tables of its own.
+    pub fn copy(self: *Self) Self {
+        let mut c = Self.{ keys: nil.[usize](), vals: nil.[V](), cap: self.cap, len: self.len };
+        if self.cap > 0 {
+            c.keys = @ptr_cast(*mut usize, calloc(self.cap, @size_of(usize)));
+            c.vals = @ptr_cast(*mut V, calloc(self.cap, @size_of(V)));
+            @mem_copy(@slice_from_ptr(c.keys, self.cap), @slice_from_ptr(self.keys, self.cap));
+            @mem_copy(@slice_from_ptr(c.vals, self.cap), @slice_from_ptr(self.vals, self.cap));
+        }
+        return c;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// U64Map: u64 -> u64 hash map whose values are not 0 (a missing key reads
+// as 0, and putting 0 is not allowed). No string is made for a key.
+// -----------------------------------------------------------------------------
+pub struct U64Map {
+    pub keys: *mut u64,
+    pub vals: *mut u64,
+    pub cap: usize,
+    pub len: usize,
+
+    pub fn empty() U64Map {
+        return U64Map.{ keys: nil.[u64](), vals: nil.[u64](), cap: 0, len: 0 };
+    }
+
+    fn grow(self: *mut Self) void {
+        let mut ncap: usize = 64;
+        if self.cap != 0 {
+            ncap = self.cap * 2;
+        }
+        let nk = @slice_from_ptr(@ptr_cast(*mut u64, calloc(ncap, 8)), ncap);
+        let nv = @slice_from_ptr(@ptr_cast(*mut u64, calloc(ncap, 8)), ncap);
+        let ok = @slice_from_ptr(self.keys, self.cap);
+        let ov = @slice_from_ptr(self.vals, self.cap);
+        for i in 0..self.cap {
+            if ov[i] == 0 {
+                continue;
+            }
+            let mut j = ptr_hash(@truncate(usize, ok[i])) & (ncap - 1);
+            while nv[j] != 0 {
+                j = (j + 1) & (ncap - 1);
+            }
+            nk[j] = ok[i];
+            nv[j] = ov[i];
+        }
+        free(@ptr_cast(*mut void, self.keys));
+        free(@ptr_cast(*mut void, self.vals));
+        self.keys = nk.ptr;
+        self.vals = nv.ptr;
+        self.cap = ncap;
+    }
+
+    fn slot_ro(self: *Self, k: u64) usize {
+        let ks = @slice_from_ptr(self.keys, self.cap);
+        let vs = @slice_from_ptr(self.vals, self.cap);
+        let mut j = ptr_hash(@truncate(usize, k)) & (self.cap - 1);
+        while (vs[j] != 0) and (ks[j] != k) {
+            j = (j + 1) & (self.cap - 1);
+        }
+        return j;
+    }
+
+    fn slot(self: *mut Self, k: u64) usize {
+        if self.cap == 0 {
+            self.grow();
+        }
+        let ks = @slice_from_ptr(self.keys, self.cap);
+        let vs = @slice_from_ptr(self.vals, self.cap);
+        let mut j = ptr_hash(@truncate(usize, k)) & (self.cap - 1);
+        while (vs[j] != 0) and (ks[j] != k) {
+            j = (j + 1) & (self.cap - 1);
+        }
+        return j;
+    }
+
+    pub fn get(self: *Self, k: u64) u64 {
+        if self.len == 0 {
+            return 0;
+        }
+        let j = self.slot_ro(k);
+        return @slice_from_ptr(self.vals, self.cap)[j];
+    }
+
+    pub fn put(self: *mut Self, k: u64, v: u64) void {
+        if ((self.len + 1) * 2) >= self.cap {
+            self.grow();
+        }
+        let j = self.slot(k);
+        let ks = @slice_from_ptr(self.keys, self.cap);
+        let vs = @slice_from_ptr(self.vals, self.cap);
+        if vs[j] == 0 {
+            self.len += 1;
+        }
+        ks[j] = k;
+        vs[j] = v;
+    }
+
+    pub fn deinit(self: *mut Self) void {
+        free(@ptr_cast(*mut void, self.keys));
+        free(@ptr_cast(*mut void, self.vals));
+        self.* = U64Map.empty();
+    }
+
+    // Takes k out (backward-shift deletion: no marks of removed keys).
+    pub fn del(self: *mut Self, k: u64) void {
+        if self.len == 0 {
+            return;
+        }
+        let mut j = self.slot(k);
+        let ks = @slice_from_ptr(self.keys, self.cap);
+        let vs = @slice_from_ptr(self.vals, self.cap);
+        if vs[j] == 0 {
+            return;
+        }
+        vs[j] = 0;
+        self.len -= 1;
+        let m = self.cap - 1;
+        let mut i = j;
+        loop {
+            i = (i + 1) & m;
+            if vs[i] == 0 {
+                return;
+            }
+            // (the entry at i stays unless its home is cyclically outside (j, i])
+            let h = ptr_hash(@truncate(usize, ks[i])) & m;
+            let stays = (((i -% h) & m) < ((i -% j) & m));
+            if not stays {
+                ks[j] = ks[i];
+                vs[j] = vs[i];
+                vs[i] = 0;
+                j = i;
+            }
+        }
+    }
+
+    pub fn copy(self: *Self) U64Map {
+        let mut c = U64Map.{ keys: nil.[u64](), vals: nil.[u64](), cap: self.cap, len: self.len };
+        if self.cap > 0 {
+            c.keys = @ptr_cast(*mut u64, calloc(self.cap, 8));
+            c.vals = @ptr_cast(*mut u64, calloc(self.cap, 8));
+            @mem_copy(@slice_from_ptr(c.keys, self.cap), @slice_from_ptr(self.keys, self.cap));
+            @mem_copy(@slice_from_ptr(c.vals, self.cap), @slice_from_ptr(self.vals, self.cap));
+        }
+        return c;
+    }
+}
+
+// A map key for an object's identity.
+pub fn addr_key(p: usize) []u8 {
+    return intern(udec(@as(u64, p)));
+}
+
+// -----------------------------------------------------------------------------
+// Sorting: a stable merge sort. `cmp` returns <0, 0 or >0 like qsort's.
+// -----------------------------------------------------------------------------
+// Sorts xs into increasing order: insertion for a few, else by bytes from
+// the lowest (as many as the largest value has).
+pub fn sort_usize(xs: []mut usize) void {
+    let n = xs.len;
+    if n < 32 {
+        for i in @as(usize, 1)..n {
+            let x = xs[i];
+            let mut j = i;
+            while (j > 0) and (xs[j - 1] > x) {
+                xs[j] = xs[j - 1];
+                j -= 1;
+            }
+            xs[j] = x;
+        }
+        return;
+    }
+    let mut top: usize = 0;
+    for x in xs {
+        top = top | x;
+    }
+    let tmp = @slice_from_ptr(@ptr_cast(*mut usize, malloc(n * @size_of(usize))), n);
+    let mut src = xs;
+    let mut dst = tmp;
+    let mut shift: u32 = 0;
+    while (shift < 64) and ((top >> shift) != 0) {
+        let mut count: [257]usize = [0; 257];
+        for x in src {
+            count[((x >> shift) & 0xff) + 1] += 1;
+        }
+        for d in @as(usize, 1)..257 {
+            count[d] += count[d - 1];
+        }
+        for x in src {
+            let d = (x >> shift) & 0xff;
+            dst[count[d]] = x;
+            count[d] += 1;
+        }
+        let t = src;
+        src = dst;
+        dst = t;
+        shift += 8;
+    }
+    if src.ptr != xs.ptr {
+        for i in 0..n {
+            xs[i] = src[i];
+        }
+    }
+    free(@ptr_cast(*mut void, tmp.ptr));
+}
+
+pub fn sort[T](xs: []mut T, cmp: fn(T, T) i32) void {
+    if xs.len < 2 {
+        return;
+    }
+    let tmp = @slice_from_ptr(@ptr_cast(*mut T, malloc(xs.len * @size_of(T))), xs.len);
+    merge_sort(xs, tmp, cmp);
+    free(@ptr_cast(*mut void, tmp.ptr));
+}
+
+fn merge_sort[T](xs: []mut T, tmp: []mut T, cmp: fn(T, T) i32) void {
+    let n = xs.len;
+    if n < 2 {
+        return;
+    }
+    let h = n / 2;
+    merge_sort(xs[0..h], tmp[0..h], cmp);
+    merge_sort(xs[h..n], tmp[h..n], cmp);
+    let mut i: usize = 0;
+    let mut j = h;
+    let mut k: usize = 0;
+    while (i < h) and (j < n) {
+        if cmp(xs[j], xs[i]) < 0 {
+            tmp[k] = xs[j];
+            j += 1;
+        } else {
+            tmp[k] = xs[i];
+            i += 1;
+        }
+        k += 1;
+    }
+    while i < h {
+        tmp[k] = xs[i];
+        i += 1;
+        k += 1;
+    }
+    while j < n {
+        tmp[k] = xs[j];
+        j += 1;
+        k += 1;
+    }
+    @mem_copy(xs, tmp[0..n]);
+}

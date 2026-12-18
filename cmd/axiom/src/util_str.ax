@@ -1,0 +1,648 @@
+// =============================================================================
+// util_str.ax - string building (Buf), formatting, and interned strings
+// (part of util.ax).
+// =============================================================================
+
+import "std/fmt" as sfmt;
+import "std/sync" as sync;
+
+// -----------------------------------------------------------------------------
+// String building
+// -----------------------------------------------------------------------------
+pub struct Buf {
+    pub b: List.[u8],
+
+    pub fn init() Buf {
+        return Buf.{ b: List.[u8].empty() };
+    }
+
+    pub fn s(self: *mut Buf, x: []u8) void {
+        let d = self.b.extend(x.len);
+        @mem_copy(d, x);
+    }
+
+    pub fn c(self: *mut Buf, x: u8) void {
+        self.b.push(x);
+    }
+
+    pub fn len(self: *Buf) usize {
+        return self.b.len;
+    }
+
+    pub fn view(self: *Buf) []u8 {
+        return self.b.items();
+    }
+
+    // An arena copy (NUL-terminated); the buffer is released.
+    pub fn done(self: *mut Buf) []u8 {
+        let r = dup(self.b.items());
+        free(@ptr_cast(*mut void, self.b.data));
+        self.b.data = nil.[u8]();
+        self.b.len = 0;
+        self.b.cap = 0;
+        return r;
+    }
+}
+
+pub fn cat2(a: []u8, b: []u8) []u8 {
+    let p = alloc(a.len + b.len + 1);
+    let d = @slice_from_ptr(p, a.len + b.len);
+    @mem_copy(d[0..a.len], a);
+    @mem_copy(d[a.len..], b);
+    return d;
+}
+
+pub fn cat3(a: []u8, b: []u8, c: []u8) []u8 {
+    return cat2(cat2(a, b), c);
+}
+
+// Formatting: every `%s` takes the next argument, `%%` is a percent sign.
+pub fn fmtv(f: []u8, args: [][]u8) []u8 {
+    let mut b = Buf.init();
+    let mut k: usize = 0;
+    let mut i: usize = 0;
+    while i < f.len {
+        let ch = f[i];
+        if (ch == '%') and ((i + 1) < f.len) {
+            let n = f[i + 1];
+            if n == 's' {
+                b.s(args[k]);
+                k += 1;
+                i += 2;
+                continue;
+            }
+            if n == '%' {
+                b.c('%');
+                i += 2;
+                continue;
+            }
+        }
+        b.c(ch);
+        i += 1;
+    }
+    return b.done();
+}
+
+pub fn f1(f: []u8, a: []u8) []u8 {
+    let v = [a];
+    return fmtv(f, v[..]);
+}
+
+pub fn f2(f: []u8, a: []u8, b: []u8) []u8 {
+    let v = [a, b];
+    return fmtv(f, v[..]);
+}
+
+pub fn f3(f: []u8, a: []u8, b: []u8, c: []u8) []u8 {
+    let v = [a, b, c];
+    return fmtv(f, v[..]);
+}
+
+pub fn f4(f: []u8, a: []u8, b: []u8, c: []u8, d: []u8) []u8 {
+    let v = [a, b, c, d];
+    return fmtv(f, v[..]);
+}
+
+pub fn f5(f: []u8, a: []u8, b: []u8, c: []u8, d: []u8, e: []u8) []u8 {
+    let v = [a, b, c, d, e];
+    return fmtv(f, v[..]);
+}
+
+pub fn f6(f: []u8, a: []u8, b: []u8, c: []u8, d: []u8, e: []u8, g: []u8) []u8 {
+    let v = [a, b, c, d, e, g];
+    return fmtv(f, v[..]);
+}
+
+pub fn udec(v0: u64) []u8 {
+    let mut buf: [24]u8 = [0; 24];
+    let mut n: usize = 24;
+    let mut v = v0;
+    loop {
+        n -= 1;
+        buf[n] = '0' + @truncate(u8, v % 10);
+        v = v / 10;
+        if v == 0 {
+            break;
+        }
+    }
+    return dup(buf[n..]);
+}
+
+pub fn dec(v: i64) []u8 {
+    if v < 0 {
+        return cat2("-", udec(0 -% @bit_cast(u64, v)));
+    }
+    return udec(@bit_cast(u64, v));
+}
+
+pub fn idec(v: i32) []u8 {
+    return dec(@as(i64, v));
+}
+
+pub fn zdec(v: usize) []u8 {
+    return udec(@as(u64, v));
+}
+
+pub fn hex16(v: u64) []u8 {
+    let digits = "0123456789abcdef";
+    let mut buf: [16]u8 = [0; 16];
+    for i in @as(usize, 0)..16 {
+        buf[15 - i] = digits[@truncate(usize, (v >> @truncate(u32, i * 4)) & 15)];
+    }
+    return dup(buf[..]);
+}
+
+// Formats one float with a printf conversion: "%.1f", "%7.1f" (fixed, with
+// a width and a precision) or "%g".
+pub fn ffmt(f: []u8, v: f64) []u8 {
+    if str_eq(f, "%g") {
+        return gfmt(v);
+    }
+    // %[width][.precision]f
+    let mut i: usize = 1;
+    let mut width: usize = 0;
+    while (i < f.len) and (f[i] >= '0') and (f[i] <= '9') {
+        width = (width * 10) + @as(usize, f[i] - '0');
+        i += 1;
+    }
+    let mut prec: usize = 6;
+    if (i < f.len) and (f[i] == '.') {
+        prec = 0;
+        i += 1;
+        while (i < f.len) and (f[i] >= '0') and (f[i] <= '9') {
+            prec = (prec * 10) + @as(usize, f[i] - '0');
+            i += 1;
+        }
+    }
+    let s = fixed(v, prec);
+    if s.len >= width {
+        return s;
+    }
+    let mut b = Buf.init();
+    for _k in s.len..width {
+        b.c(' ');
+    }
+    b.s(s);
+    return b.done();
+}
+
+// v with prec digits after the point, correctly rounded (ties to even).
+fn fixed(v: f64, prec: usize) []u8 {
+    let mut buf: [400]u8 = [0; 400];
+    let spec = cat3("{:.", zdec(prec), "f}");
+    let r = sfmt.bufprint(buf[..], spec, [sfmt.float(v)]) catch return "?";
+    return dup(r);
+}
+
+// C's %g: 6 significant digits, in fixed or exponent notation (exponent of
+// at least two digits), without trailing zeros.
+fn gfmt(v: f64) []u8 {
+    if v != v {
+        return "nan";
+    }
+    if (v > 1.7976931348623157e308) or (v < -1.7976931348623157e308) {
+        return pick(v > 0.0, "inf", "-inf");
+    }
+    if v == 0.0 {
+        return pick(@bit_cast(u64, v) == 0, "0", "-0");
+    }
+    // the exponent after rounding to 6 digits
+    let mut buf: [400]u8 = [0; 400];
+    let es = sfmt.bufprint(buf[..], "{:.5e}", [sfmt.float(v)]) catch return "?";
+    let e = find(es, 'e');
+    let mut x: i64 = 0;
+    let mut k = @int_cast(usize, e) + 1;
+    let mut neg = false;
+    if (es[k] == '+') or (es[k] == '-') {
+        neg = es[k] == '-';
+        k += 1;
+    }
+    while k < es.len {
+        x = (x * 10) + @as(i64, es[k] - '0');
+        k += 1;
+    }
+    if neg {
+        x = -x;
+    }
+    if (x < -4) or (x >= 6) {
+        let m = strip_zeros(es[0..@int_cast(usize, e)]);
+        let mut b = Buf.init();
+        b.s(m);
+        b.s(pick(x < 0, "e-", "e+"));
+        let ax = @abs(x);
+        if ax < 10 {
+            b.c('0');
+        }
+        b.s(dec(ax));
+        return b.done();
+    }
+    return strip_zeros(fixed(v, @int_cast(usize, 5 - x)));
+}
+
+fn strip_zeros(s: []u8) []u8 {
+    if find(s, '.') < 0 {
+        return dup(s);
+    }
+    let mut n = s.len;
+    while s[n - 1] == '0' {
+        n -= 1;
+    }
+    if s[n - 1] == '.' {
+        n -= 1;
+    }
+    return dup(s[0..n]);
+}
+
+pub fn pick(c: bool, a: []u8, b: []u8) []u8 {
+    if c {
+        return a;
+    }
+    return b;
+}
+
+pub fn str_eq(a: []u8, b: []u8) bool {
+    return @mem_eq(a, b);
+}
+
+// strcmp on the bytes (as unsigned), treating the slice end as NUL.
+pub fn str_cmp(a: []u8, b: []u8) i32 {
+    let mut i: usize = 0;
+    loop {
+        let mut ca: u8 = 0;
+        let mut cb: u8 = 0;
+        if i < a.len {
+            ca = a[i];
+        }
+        if i < b.len {
+            cb = b[i];
+        }
+        if ca != cb {
+            return @as(i32, ca) - @as(i32, cb);
+        }
+        if ca == 0 {
+            return 0;
+        }
+        i += 1;
+    }
+}
+
+pub fn starts(s: []u8, p: []u8) bool {
+    return (s.len >= p.len) and @mem_eq(s[0..p.len], p);
+}
+
+// Whether p occurs in s.
+pub fn contains(s: []u8, p: []u8) bool {
+    if p.len > s.len {
+        return false;
+    }
+    for i in 0..(s.len - p.len + 1) {
+        if str_eq(s[i..i + p.len], p) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn ends(s: []u8, p: []u8) bool {
+    return (s.len >= p.len) and @mem_eq(s[s.len - p.len..], p);
+}
+
+// Index of the last `c` in `s`, or -1.
+// The last component of a path.
+pub fn basename(p: []u8) []u8 {
+    let s = rfind(p, '/');
+    if s >= 0 {
+        return p[@int_cast(usize, s) + 1..];
+    }
+    return p;
+}
+
+/// The libraries' directory (`lib/`, spec §4.1) for the standard library in
+/// `std_dir`: the directory named lib beside it.
+pub fn lib_dir_of(std_dir: []u8) []u8 {
+    let mut d = std_dir;
+    while (d.len > 1) and (d[d.len - 1] == '/') {
+        d = d[..d.len - 1];
+    }
+    let s = rfind(d, '/');
+    if s < 0 {
+        return "lib";
+    }
+    return cat2(d[..@int_cast(usize, s) + 1], "lib");
+}
+
+pub fn rfind(s: []u8, c: u8) i64 {
+    let mut i = s.len;
+    while i > 0 {
+        i -= 1;
+        if s[i] == c {
+            return @int_cast(i64, i);
+        }
+    }
+    return -1;
+}
+
+pub fn find(s: []u8, c: u8) i64 {
+    for i in 0..s.len {
+        if s[i] == c {
+            return @int_cast(i64, i);
+        }
+    }
+    return -1;
+}
+
+pub fn is_digit(c: u8) bool {
+    return (c >= '0') and (c <= '9');
+}
+
+pub fn is_alnum(c: u8) bool {
+    return ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or is_digit(c);
+}
+
+// atoi / atol: optional sign, decimal digits; stops at the first non-digit.
+pub fn atol(s: []u8) i64 {
+    let mut i: usize = 0;
+    let mut neg = false;
+    if (i < s.len) and ((s[i] == '-') or (s[i] == '+')) {
+        neg = s[i] == '-';
+        i += 1;
+    }
+    let mut v: i64 = 0;
+    while (i < s.len) and is_digit(s[i]) {
+        v = (v *% 10) +% @as(i64, s[i] - '0');
+        i += 1;
+    }
+    if neg {
+        return 0 -% v;
+    }
+    return v;
+}
+
+// C's strtoll / strtoull with base 0 (0x hex, leading-0 octal, decimal).
+pub struct CInt {
+    value: u64,  // magnitude, clamped to u64 max
+    neg: bool,
+    end: usize,  // bytes consumed (0: no conversion)
+    big: bool,   // magnitude exceeded u64
+}
+
+fn digit_val(c: u8) u32 {
+    if is_digit(c) {
+        return @as(u32, c - '0');
+    }
+    if (c >= 'a') and (c <= 'f') {
+        return @as(u32, c - 'a') + 10;
+    }
+    if (c >= 'A') and (c <= 'F') {
+        return @as(u32, c - 'A') + 10;
+    }
+    return 99;
+}
+
+pub fn c_parse_int(s: []u8) CInt {
+    let mut r = CInt.{ value: 0, neg: false, end: 0, big: false };
+    let mut i: usize = 0;
+    while (i < s.len) and ((s[i] == ' ') or (s[i] == '\t') or (s[i] == '\n')) {
+        i += 1;
+    }
+    if (i < s.len) and ((s[i] == '-') or (s[i] == '+')) {
+        r.neg = s[i] == '-';
+        i += 1;
+    }
+    let mut base: u32 = 10;
+    if (i < s.len) and (s[i] == '0') {
+        if ((i + 2) < s.len) and ((s[i + 1] == 'x') or (s[i + 1] == 'X')) and (digit_val(s[i + 2]) < 16) {
+            base = 16;
+            i += 2;
+        } else {
+            base = 8;
+        }
+    }
+    let start = i;
+    while (i < s.len) and (digit_val(s[i]) < base) {
+        let d = @as(u64, digit_val(s[i]));
+        if r.value > ((0xFFFF_FFFF_FFFF_FFFF - d) / @as(u64, base)) {
+            r.big = true;
+        } else {
+            r.value = (r.value * @as(u64, base)) + d;
+        }
+        i += 1;
+    }
+    if r.big {
+        r.value = 0xFFFF_FFFF_FFFF_FFFF;
+    }
+    if i == start {
+        r.end = 0;
+        r.value = 0;
+        r.neg = false;
+    } else {
+        r.end = i;
+    }
+    return r;
+}
+
+// strtoll(s, &end, 0): the value (clamped); `ovf` reports ERANGE.
+pub fn c_strtoll(s: []u8) CStrtoll {
+    let p = c_parse_int(s);
+    let mut r = CStrtoll.{ v: 0, end: p.end, ovf: false };
+    if p.neg {
+        if p.big or (p.value > 0x8000_0000_0000_0000) {
+            r.v = -9223372036854775807 - 1;
+            r.ovf = true;
+        } else {
+            r.v = 0 -% @bit_cast(i64, p.value);
+        }
+    } else {
+        if p.big or (p.value > 0x7FFF_FFFF_FFFF_FFFF) {
+            r.v = 9223372036854775807;
+            r.ovf = true;
+        } else {
+            r.v = @bit_cast(i64, p.value);
+        }
+    }
+    return r;
+}
+
+pub struct CStrtoll {
+    pub v: i64,
+    pub end: usize,
+    ovf: bool,
+}
+
+// strtoull(s, &end, 0) as a signed 64-bit pattern.
+pub fn c_strtoull(s: []u8) CStrtoll {
+    let p = c_parse_int(s);
+    let mut r = CStrtoll.{ v: 0, end: p.end, ovf: p.big };
+    let mut u = p.value;
+    if p.neg and not p.big {
+        u = 0 -% u;
+    }
+    r.v = @bit_cast(i64, u);
+    return r;
+}
+
+// A decimal float literal's value, correctly rounded (0 if malformed).
+pub fn parse_f64(s: []u8) f64 {
+    return sfmt.parse_float(s) catch 0.0;
+}
+
+// The same as an f32, rounded once (not through f64).
+pub fn parse_f32(s: []u8) f32 {
+    return sfmt.parse_float32(s) catch 0.0;
+}
+
+// Splits s at sep into at most `max` pieces (the last keeps the rest).
+pub fn split(s: []u8, sep: u8, max: usize) List.[[]u8] {
+    let mut out = List.[[]u8].empty();
+    let mut rest = s;
+    while out.len < max {
+        let t = find(rest, sep);
+        if (t < 0) or ((out.len + 1) == max) {
+            out.push(rest);
+            break;
+        }
+        out.push(rest[0..@int_cast(usize, t)]);
+        rest = rest[@int_cast(usize, t) + 1..];
+    }
+    return out;
+}
+
+// The decimal in s as a u32 (0 if none).
+pub fn to_u32(s: []u8) u32 {
+    return @truncate(u32, @bit_cast(u64, atol(s)));
+}
+
+// -----------------------------------------------------------------------------
+// Interned strings: equal contents => the same pointer. A Sym is a []u8 whose
+// bytes are followed by a NUL; the absent Sym (C's NULL) has a 0 pointer.
+// -----------------------------------------------------------------------------
+struct InternEntry {
+    s: []u8,
+    hash: u64,
+}
+
+let mut itab: *mut InternEntry = @ptr_from_int(*mut InternEntry, 0);
+let mut itab_cap: usize = 0;
+let mut itab_len: usize = 0;
+
+pub fn hash_fnv(s: []u8) u64 {
+    let mut h: u64 = 1469598103934665603;
+    for c in s {
+        h = (h ^ @as(u64, c)) *% 1099511628211;
+    }
+    return h;
+}
+
+// While the threads that optimize a module's functions at once run
+// (ir.shared_begin), the table is theirs to share: each holds the lock.
+pub let mut intern_shared: bool = false;
+let mut intern_lock: sync.Mutex = sync.MUTEX_INIT;
+
+pub fn intern(s: []u8) []u8 {
+    if in_worker {
+        let h = hash_fnv(s);
+        let found = intern_find(itab, itab_cap, h, s);
+        if not isnos(found) {
+            return found;
+        }
+        return intern_local(s, h);
+    }
+    if intern_shared {
+        intern_lock.lock();
+        let r = intern_main(s);
+        intern_lock.unlock();
+        return r;
+    }
+    return intern_main(s);
+}
+
+fn intern_main(s: []u8) []u8 {
+    if (itab_len * 2) >= itab_cap {
+        let mut ncap: usize = 4096;
+        if itab_cap != 0 {
+            ncap = itab_cap * 2;
+        }
+        let nt = @slice_from_ptr(@ptr_cast(*mut InternEntry, calloc(ncap, @size_of(InternEntry))), ncap);
+        let old = @slice_from_ptr(itab, itab_cap);
+        for i in 0..itab_cap {
+            if isnos(old[i].s) {
+                continue;
+            }
+            let mut j = @truncate(usize, old[i].hash) & (ncap - 1);
+            while not isnos(nt[j].s) {
+                j = (j + 1) & (ncap - 1);
+            }
+            nt[j] = old[i];
+        }
+        free(@ptr_cast(*mut void, itab));
+        itab = nt.ptr;
+        itab_cap = ncap;
+    }
+    let t = @slice_from_ptr(itab, itab_cap);
+    let h = hash_fnv(s);
+    let mut j = @truncate(usize, h) & (itab_cap - 1);
+    while not isnos(t[j].s) {
+        if (t[j].hash == h) and @mem_eq(t[j].s, s) {
+            return t[j].s;
+        }
+        j = (j + 1) & (itab_cap - 1);
+    }
+    t[j] = InternEntry.{ s: perm_dup(s), hash: h };
+    itab_len += 1;
+    return t[j].s;
+}
+
+fn intern_find(tab: *mut InternEntry, cap: usize, h: u64, s: []u8) []u8 {
+    if cap == 0 {
+        return nosym();
+    }
+    let t = @slice_from_ptr(tab, cap);
+    let mut j = @truncate(usize, h) & (cap - 1);
+    while not isnos(t[j].s) {
+        if (t[j].hash == h) and @mem_eq(t[j].s, s) {
+            return t[j].s;
+        }
+        j = (j + 1) & (cap - 1);
+    }
+    return nosym();
+}
+
+// A worker thread's strings that the process's table does not have.
+threadlocal let mut ltab: *mut InternEntry = @ptr_from_int(*mut InternEntry, 0);
+threadlocal let mut ltab_cap: usize = 0;
+threadlocal let mut ltab_len: usize = 0;
+
+fn intern_local(s: []u8, h: u64) []u8 {
+    if (ltab_len * 2) >= ltab_cap {
+        let mut ncap: usize = 1024;
+        if ltab_cap != 0 {
+            ncap = ltab_cap * 2;
+        }
+        let nt = @slice_from_ptr(@ptr_cast(*mut InternEntry, calloc(ncap, @size_of(InternEntry))), ncap);
+        let old = @slice_from_ptr(ltab, ltab_cap);
+        for i in 0..ltab_cap {
+            if isnos(old[i].s) {
+                continue;
+            }
+            let mut j = @truncate(usize, old[i].hash) & (ncap - 1);
+            while not isnos(nt[j].s) {
+                j = (j + 1) & (ncap - 1);
+            }
+            nt[j] = old[i];
+        }
+        free(@ptr_cast(*mut void, ltab));
+        ltab = nt.ptr;
+        ltab_cap = ncap;
+    }
+    let t = @slice_from_ptr(ltab, ltab_cap);
+    let mut j = @truncate(usize, h) & (ltab_cap - 1);
+    while not isnos(t[j].s) {
+        if (t[j].hash == h) and @mem_eq(t[j].s, s) {
+            return t[j].s;
+        }
+        j = (j + 1) & (ltab_cap - 1);
+    }
+    t[j] = InternEntry.{ s: perm_dup(s), hash: h };
+    ltab_len += 1;
+    return t[j].s;
+}
