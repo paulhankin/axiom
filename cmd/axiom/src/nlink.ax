@@ -1987,3 +1987,139 @@ fn tls_relax_check(x: i64) void {
         err("thread-local offset out of range (32 bits)");
     }
 }
+
+fn test_class_of(s: *elf.Sec) SecClass {
+    if s.kind == elf.S_TEXT {
+        return C_TEXT;
+    }
+    if s.kind == elf.S_DATA {
+        return C_DATA;
+    }
+    if s.kind == elf.S_BSS {
+        return C_BSS;
+    }
+    return C_CONST;
+}
+
+test "nlink: helpers (align_up, platform libs, c_ident)" {
+    @expect_eq(align_up(0, 16), @as(u64, 0));
+    @expect_eq(align_up(1, 16), @as(u64, 16));
+    @expect_eq(align_up(16, 16), @as(u64, 16));
+    @expect_eq(align_up(17, 16), @as(u64, 32));
+    @expect_eq(align_up(7, 1), @as(u64, 7));
+    @expect(is_windows_dll("kernel32.dll"));
+    @expect(not is_windows_dll("libc.so.6"));
+    @expect(is_apple_lib("libSystem.B.dylib"));
+    @expect(not is_apple_lib("libm.so"));
+    @expect(c_ident("foo_bar1"));
+    @expect(not c_ident("1bad"));
+    @expect(not c_ident("a.b"));
+    @expect(not c_ident(""));
+}
+
+test "nlink: synthetic layout, weak override, and --gc-sections" {
+    let o1 = elf.new_obj(elf.EM_X86_64);
+    let t1 = elf.add_sec(o1, ".text.main", elf.S_TEXT, 16);
+    o1.secs.get(@int_cast(usize, t1)).data.u32_(0x909090c3);
+    let dead = elf.add_sec(o1, ".text.dead", elf.S_TEXT, 16);
+    o1.secs.get(@int_cast(usize, dead)).data.u32_(0xcccccccc);
+    let helper_ref = elf.ext_sym(o1, "helper", false);
+    o1.secs.get(@int_cast(usize, t1)).relocs.push(elf.Rel.{
+        off: 0,
+        ty: elf.R_X86_64_PLT32,
+        sym: helper_ref,
+        addend: -4,
+    });
+    _ = elf.add_sym(o1, elf.Sym.{
+        name: "main",
+        sec: t1,
+        value: 0,
+        size: 4,
+        bind: elf.B_GLOBAL,
+        ty: elf.T_FUNC,
+        hidden: false,
+        protected: false,
+    });
+    _ = elf.add_sym(o1, elf.Sym.{
+        name: "dead_fn",
+        sec: dead,
+        value: 0,
+        size: 4,
+        bind: elf.B_GLOBAL,
+        ty: elf.T_FUNC,
+        hidden: false,
+        protected: false,
+    });
+    // Weak definition of helper in o1; strong definition in o2 must win.
+    let wsec = elf.add_sec(o1, ".text.weak_helper", elf.S_TEXT, 8);
+    o1.secs.get(@int_cast(usize, wsec)).data.u32_(0x90909090);
+    _ = elf.add_sym(o1, elf.Sym.{
+        name: "helper",
+        sec: wsec,
+        value: 0,
+        size: 4,
+        bind: elf.B_WEAK,
+        ty: elf.T_FUNC,
+        hidden: false,
+        protected: false,
+    });
+
+    let o2 = elf.new_obj(elf.EM_X86_64);
+    let t2 = elf.add_sec(o2, ".text.helper", elf.S_TEXT, 32);
+    o2.secs.get(@int_cast(usize, t2)).data.u64_(0x90909090909090c3);
+    _ = elf.add_sym(o2, elf.Sym.{
+        name: "helper",
+        sec: t2,
+        value: 0,
+        size: 8,
+        bind: elf.B_GLOBAL,
+        ty: elf.T_FUNC,
+        hidden: false,
+        protected: false,
+    });
+
+    let prev_gc = g_gc_sections;
+    g_gc_sections = true;
+    let ins: [2]*mut elf.Obj = [o1, o2];
+    begin(ins[..]);
+    define_globals();
+    classify(test_class_of);
+    let end = place(C_TEXT, 0x401000);
+    g_gc_sections = prev_gc;
+
+    @expect_eq(errors, @as(u32, 0));
+    let main_addr = global_addr("main");
+    let helper_addr = global_addr("helper");
+    @expect(main_addr >= 0x401000);
+    @expect(helper_addr >= 0x401000);
+    @expect_eq(helper_addr & 31, @as(u64, 0));  // 32-byte aligned strong definition from o2
+    @expect(end > helper_addr);
+    // dead_fn was unreachable from main and collected by --gc-sections
+    @expect_eq(sec_cls.get(0)[@int_cast(usize, dead)], SecClass.NONE);
+    @expect_eq(sec_cls.get(0)[@int_cast(usize, t1)], C_TEXT);
+    @expect_eq(sec_cls.get(1)[@int_cast(usize, t2)], C_TEXT);
+    elf.release(o1);
+    elf.release(o2);
+}
+
+test "nlink: aarch64 adrp, imm12, and branch relocation math" {
+    let mut b = bn.new_bytes();
+    b.u32_(0x9000_0000);  // adrp x0, 0
+    b.u32_(0x9100_0000);  // add x0, x0, #0
+    b.u32_(0x9400_0000);  // bl 0
+    let buf = b.view_mut();
+    errors = 0;
+    // adrp from pc=0x401000 to target=0x403234: page delta = +2 pages
+    a64_adrp(buf, 0, 0x401000, 0x403234);
+    let adrp_w = rd32(buf, 0);
+    let immlo = (adrp_w >> 29) & 3;
+    let immhi = (adrp_w >> 5) & 0x7ffff;
+    @expect_eq((immhi << 2) | immlo, @as(u64, 2));
+    // add imm12 = 0x234
+    a64_imm12(buf, 4, 0x234);
+    @expect_eq((rd32(buf, 4) >> 10) & 0xfff, @as(u64, 0x234));
+    // bl from pc=0x401008 to target=0x401028: +8 instructions
+    a64_branch(buf, 8, 0x401008, 0x401028);
+    @expect_eq(rd32(buf, 8) & 0x03ff_ffff, @as(u64, 8));
+    @expect_eq(errors, @as(u32, 0));
+}
