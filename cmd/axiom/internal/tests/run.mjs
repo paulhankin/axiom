@@ -52,6 +52,8 @@ import zlib from 'zlib';
 import os from 'os';
 import { Worker } from 'worker_threads';
 import { createHost } from '../../../../std/internal/runtime/host.mjs';
+import { createSuite, directives, files, hostCpuHas, spawnAsync } from './harness.mjs';
+import lspSection from './sections/lsp.mjs';
 import { checkMachO } from './macho.mjs';
 import { checkPDB } from './pdb.mjs';
 import { checkPE, checkPEFile } from './pe.mjs';
@@ -140,54 +142,7 @@ process.env.AXIOM_CHECK_IR ??= '1';
 // slower too: give each test a minute.
 const testTimeout = ['--timeout=60000'];
 
-// spawnSync's result ({ status, signal, stdout, stderr, error }; text), as a
-// promise. Honors cwd, env, input and timeout.
-function spawnAsync(cmd, args, opts = {}) {
-  const { timeout, encoding, maxBuffer, input, ...rest } = opts;
-  return new Promise((resolve) => {
-    const out = [], err = [];
-    let error, timer, done = false;
-    const finish = (status, signal) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve({ status, signal, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'), error });
-    };
-    let p;
-    try { p = spawn(cmd, args, { ...rest, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] }); } catch (e) { error = e; finish(null, null); return; }
-    if (input !== undefined) { p.stdin.on('error', () => {}); p.stdin.end(input); }
-    p.stdout.on('data', (b) => out.push(b));
-    p.stderr.on('data', (b) => err.push(b));
-    p.on('error', (e) => { error = e; if (p.pid === undefined) finish(null, null); });
-    p.on('close', finish);
-    if (timeout) timer = setTimeout(() => { error = Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }); p.kill('SIGTERM'); }, timeout);
-  });
-}
 const spawnExeAsync = (exe, args, opts) => execWrap.length ? spawnAsync(execWrap[0], [...execWrap.slice(1), exe, ...args], opts) : spawnAsync(exe, args, opts);
-
-function files(dir) {
-  return fs.readdirSync(dir).filter(f => f.endsWith('.ax')).map(f => path.join(dir, f)).sort();
-}
-
-function directives(src) {
-  const d = { expect: [], trap: false, errors: [], warnings: [], flags: [], x64Flags: [], wasmFlags: [], wasmOnly: false, nativeOnly: false, linuxOnly: false, links: [], header: null };
-  for (const [i, line] of src.split('\n').entries()) {
-    let m;
-    if ((m = line.match(/\/\/ expect: ?(.*)$/))) d.expect.push(m[1]);
-    else if ((m = line.match(/\/\/ expect-warning: (W\d+)/))) d.warnings.push(`${m[1]} at line ${i + 1}`);
-    else if (/\/\/ expect-trap\b/.test(line)) d.trap = true;
-    else if ((m = line.match(/\/\/ expect-error: (E\d+)/))) d.errors.push(m[1]);
-    else if ((m = line.match(/\/\/ flags: (.*)$/))) d.flags.push(...m[1].trim().split(/\s+/));
-    else if ((m = line.match(/\/\/ x86-64-flags: (.*)$/))) d.x64Flags.push(...m[1].trim().split(/\s+/));
-    else if ((m = line.match(/\/\/ wasm-flags: (.*)$/))) d.wasmFlags.push(...m[1].trim().split(/\s+/));
-    else if (/\/\/ wasm-only\b/.test(line)) d.wasmOnly = true;
-    else if (/\/\/ native-only\b/.test(line)) d.nativeOnly = true;
-    else if (/\/\/ linux-only\b/.test(line)) d.linuxOnly = true;
-    else if ((m = line.match(/\/\/ link: (\S+)/))) d.links.push(m[1]);
-    else if ((m = line.match(/\/\/ header: (\S+)/))) d.header = m[1];
-  }
-  return d;
-}
 
 async function runWasm(file) {
   // Output from the test print helpers (env) and from fd 1 (std/io) is
@@ -347,88 +302,7 @@ async function runNative(exe) {
 }
 
 console.log(`compiler ${path.relative(root, compiler)}, ${native ? `native (${nativeTarget || 'this machine'}${execWrap.length ? `, run with ${execWrap.join(' ')}` : ''})` : 'wasm32'}${axFlags().length ? `, ${axFlags().join(' ')}` : ''}, ${jobs} jobs`);
-let pass = 0, fail = 0, skip = 0;
-const failures = [], skips = [];
-// the C front end's group (see the top of this file)
-const isCTest = (name) => /cmd\/axiom\/internal\/tests\/c\//.test(name) || /^C[ :]/.test(name) || /: C[ :]/.test(name);
-let cPass = 0, cFail = 0, cSkip = 0;
-
-// One result: r is null (passed), a string (the problem), { skip: true,
-// reason }, or { problem, stderr } (stderr is shown, as the program wrote it).
-function record(name, r, ms, note) {
-  const inC = isCTest(name);
-  if (r && r.skip) {
-    skip++;
-    if (inC) cSkip++;
-    skips.push(`${name}${r.reason ? `: ${r.reason}` : ''}`);
-    if (verbose) console.log(`skip ${name}${r.reason ? ` (${r.reason})` : ''}`);
-    return;
-  }
-  if (r && typeof r === 'object') {
-    if (r.stderr) process.stderr.write(r.stderr);
-    r = r.problem;
-  }
-  if (r) { fail++; if (inC) cFail++; failures.push(`FAIL ${name}: ${r}`); console.log(`FAIL ${name}`); }
-  else { pass++; if (inC) cPass++; console.log(`ok   ${name}${ms === undefined ? '' : ` (${ms.toFixed(0)} ms)`}${note ? ` (${note})` : ''}`); }
-}
-
-// A section of the suite. `cases` maps names (after `prefix: `, when there
-// is one) to functions, sync or async. Options: parallel (run `jobs` at a
-// time, reporting in order); supported (a function: null, or the reason the
-// whole section is skipped, called only when a case passes the filter, so
-// an excluded section costs nothing); note (added to each ok line, e.g.
-// "built, not run: no Wine"); timed (false: no duration on the ok lines).
-// Each section's wall time goes in sectionTimes, which the summary reports
-// (the slowest, and with --times all of them).
-const sectionTimes = [];
-async function section(prefix, cases, opts = {}) {
-  const t0 = process.hrtime.bigint(), before = pass + fail + skip;
-  await sectionRun(prefix, cases, opts);
-  const n = pass + fail + skip - before;
-  if (!n) return;
-  const first = Object.keys(cases).find((k) => !filter || (prefix ? `${prefix}: ${k}` : k).includes(filter)) || '';
-  const label = prefix || (/\[[^\]]+\]$/.exec(first) || [])[0] || path.dirname(first);
-  sectionTimes.push({ label, n, ms: Number(process.hrtime.bigint() - t0) / 1e6 });
-}
-async function sectionRun(prefix, cases, opts) {
-  const entries = Object.entries(cases).map(([n, fn]) => [prefix ? `${prefix}: ${n}` : n, fn])
-    .filter(([n]) => !filter || n.includes(filter));
-  if (!entries.length) return;
-  if (listOnly) { for (const [n] of entries) console.log(n); return; }
-  if (buildOnly && !opts.buildOnly) {
-    for (const [n] of entries) record(n, { skip: true, reason: 'a build-only run (AXIOM_NATIVE_EXEC=none)' });
-    return;
-  }
-  const unsupported = opts.supported ? await opts.supported() : null;
-  if (unsupported) { for (const [n] of entries) record(n, { skip: true, reason: unsupported }); return; }
-  const timed = opts.timed !== false;
-  const run = async ([name, fn]) => {
-    const t0 = process.hrtime.bigint();
-    let r;
-    try { r = await fn(); } catch (e) { r = `threw: ${e && e.stack ? e.stack : e}`; }
-    return { name, r, ms: timed ? Number(process.hrtime.bigint() - t0) / 1e6 : undefined };
-  };
-  const show = ({ name, r, ms }) => record(name, r, ms, opts.note);
-  if (!opts.parallel) {
-    for (const e of entries) show(await run(e));
-    return;
-  }
-  // `jobs` at a time, reported in order
-  const results = new Array(entries.length), done = new Array(entries.length).fill(false);
-  let next = 0, shown = 0;
-  const worker = async () => {
-    while (next < entries.length) {
-      const i = next++;
-      results[i] = await run(entries[i]);
-      done[i] = true;
-      while (shown < entries.length && done[shown]) show(results[shown++]);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(jobs, entries.length) }, worker));
-}
-// A map of cases from files: name (relative to the repository, with a tag)
-// to fn(file).
-const byFile = (list, tag, fn) => Object.fromEntries(list.map((f) => [`${path.relative(root, f)}${tag ? ` ${tag}` : ''}`, () => fn(f)]));
+const { section, byFile, summary } = createSuite({ root, filter, listOnly, verbose, buildOnly, jobs, allTimes: argv.includes('--times') });
 const hostRun = (out) => (native ? spawnExe(out, [], { encoding: 'utf8' })
   : spawnSync(process.execPath, [path.join(root, 'std/internal/runtime/host.mjs'), out], { encoding: 'utf8' }));
 const targetFlags = native ? [nativeTarget] : [];
@@ -486,18 +360,6 @@ const checkJson = async (f) => {
 };
 const onlyWasm = () => (native ? 'checked by the run without --native' : null);
 
-// Whether this processor has an extension, by its /proc/cpuinfo name
-// (avx512f, avx2, ...). Where there is no /proc/cpuinfo it is assumed to.
-let hostCpuFlags = null;
-const hostCpuHas = (name) => {
-  if (hostCpuFlags === null) {
-    try {
-      const m = /^(?:flags|Features)\s*:\s*(.*)$/m.exec(fs.readFileSync('/proc/cpuinfo', 'utf8'));
-      hostCpuFlags = m ? new Set(m[1].trim().split(/\s+/)) : undefined;
-    } catch { hostCpuFlags = undefined; }
-  }
-  return hostCpuFlags === undefined || hostCpuFlags.has(name);
-};
 await section('', byFile(idiomFiles, 'one error', async (f) => {
   const want = directives(fs.readFileSync(f, 'utf8')).errors;
   if (want.length !== 1) return 'the file must name exactly one expected error';
@@ -4890,147 +4752,8 @@ if (!skipPlatform && !native) {
   });
 }
 
-// axiom lsp answers in-process, keeping what it checked for the session
-// (lsp.ax, modload.ax's kept modules): every answer must be what `axiom ide`
-// (which checks everything afresh, one process per question) gives for the
-// same buffers, through edits in the editor and on disk.
-await section('axiom lsp', {
-  'answers as axiom ide does, through edits': async () => {
-    const dir = path.join(tmp, 'lsp');
-    fs.rmSync(dir, { recursive: true, force: true });
-    const put = (n, t) => { fs.mkdirSync(path.dirname(path.join(dir, n)), { recursive: true }); fs.writeFileSync(path.join(dir, n), t); };
-    put('axiom.toml', '[package]\nname = "lspcase"\nversion = "0.1.0"\n');
-    put('src/lib.ax', 'import "std/str" as str;\n\n/// A pair.\npub struct Pair {\n    a: i32,  // the first\n    b: i32,\n}\n\npub fn sum(p: Pair) i32 {\n    return p.a + p.b;\n}\n\npub fn trimmed(s: []u8) []u8 {\n    return str.trim(s);\n}\n');
-    // (names an error it does not declare: kept, it would be wrong for a program without main.ax)
-    put('src/far.ax', 'pub fn fail() !void {\n    return error.Elsewhere;\n}\n');
-    put('src/other.ax', 'import "far.ax" as far;\n\npub fn g() void {\n    far.fail() catch {};\n}\n');
-    put('src/half.ax', 'import "lib.ax" as lib;\n\npub fn half(p: *lib.Pair) i32 {\n    let q = p.*;\n    return lib.sum(q) / 2;\n}\n');
-    const mainText = 'import "lib.ax" as lib;\nimport "half.ax" as half;\nimport "far.ax" as far;\nimport "std/encoding/json" as json;\n\nerror { Elsewhere }\n\nfn twice(x: i32) i32 {\n    let p = lib.Pair.{ a: x, b: x };\n    return lib.sum(p);\n}\n\npub fn main() void {\n    let t = lib.trimmed("  x ");\n    _ = t;\n    _ = twice(21);\n    let hp = lib.Pair.{ a: 1, b: 2 };\n    _ = half.half(&hp);\n    far.fail() catch {};\n    let v = json.Value.Null;\n    _ = v;\n}\n';
-    put('src/main.ax', mainText);
-    const main = path.join(dir, 'src/main.ax'), lib = path.join(dir, 'src/lib.ax'), other = path.join(dir, 'src/other.ax');
-    const halfAx = path.join(dir, 'src/half.ax');
-    const opts = ['--target=x86_64'];
-    const p = spawn(compiler, ['lsp', ...opts], { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'] });
-    let buf = Buffer.alloc(0), err = '', id = 0;
-    const waits = new Map(), diags = new Map();
-    let diagWait = null;
-    p.stderr.on('data', (d) => { err += d; });
-    p.stdin.on('error', () => {});
-    p.stdout.on('data', (d) => {
-      buf = Buffer.concat([buf, d]);
-      for (;;) {
-        const h = buf.indexOf('\r\n\r\n');
-        if (h < 0) return;
-        const n = +/Content-Length: (\d+)/i.exec(buf.subarray(0, h).toString())[1];
-        if (buf.length < h + 4 + n) return;
-        const m = JSON.parse(buf.subarray(h + 4, h + 4 + n).toString());
-        buf = buf.subarray(h + 4 + n);
-        if (m.id !== undefined && waits.has(m.id)) { waits.get(m.id)(m); waits.delete(m.id); }
-        if (m.method === 'textDocument/publishDiagnostics') {
-          diags.set(m.params.uri, m.params.diagnostics);
-          if (diagWait && diagWait.uri === m.params.uri) { const w = diagWait; diagWait = null; w.done(); }
-        }
-      }
-    });
-    const send = (o) => { const b = Buffer.from(JSON.stringify(o)); p.stdin.write(`Content-Length: ${b.length}\r\n\r\n`); p.stdin.write(b); };
-    const request = (method, params) => new Promise((res) => { waits.set(++id, res); send({ jsonrpc: '2.0', id, method, params }); });
-    const timeout = (pr, what) => Promise.race([pr, new Promise((_, rej) => setTimeout(() => rej(new Error(`no ${what}: ${err}`)), 60000))]);
-    const published = (f) => timeout(new Promise((done) => { diagWait = { uri: 'file://' + f, done }; }), `diagnostics for ${f}`);
-    const docs = new Map();
-    const ideInput = () => {
-      const parts = [];
-      for (const [d, t] of docs) { const b = Buffer.from(t); parts.push(Buffer.from(`${d}\n${b.length}\n`), b); }
-      return Buffer.concat(parts);
-    };
-    const ideArgs = (f, q, more) => ['ide', f, `--query=${q}`, ...more, ...opts];
-    const ideResult = (r) => r.status === 0 && r.stdout.length ? JSON.parse(r.stdout) : null;
-    const ide = (f, q, more) => ideResult(spawnSync(compiler, ideArgs(f, q, more), { cwd: dir, input: ideInput(), encoding: 'utf8' }));
-    // (the same, without waiting: at most `jobs` at a time, each on the
-    // documents as they are when it is asked)
-    let ideRunning = 0;
-    const ideQueue = [];
-    const ideNext = () => {
-      while (ideRunning < jobs && ideQueue.length) {
-        const [args, input, done] = ideQueue.shift();
-        ideRunning++;
-        spawnAsync(compiler, args, { cwd: dir, input, encoding: 'utf8' }).then((r) => { ideRunning--; done(ideResult(r)); ideNext(); });
-      }
-    };
-    const ideLater = (f, q, more) => new Promise((done) => { ideQueue.push([ideArgs(f, q, more), ideInput(), done]); ideNext(); });
-    let version = 1;
-    const open = async (f) => { const t = fs.readFileSync(f, 'utf8'); docs.set(f, t); const w = published(f); send({ jsonrpc: '2.0', method: 'textDocument/didOpen', params: { textDocument: { uri: 'file://' + f, languageId: 'axiom', version: 1, text: t } } }); await w; };
-    const edit = async (f, t) => { docs.set(f, t); const w = published(f); send({ jsonrpc: '2.0', method: 'textDocument/didChange', params: { textDocument: { uri: 'file://' + f, version: ++version }, contentChanges: [{ text: t }] } }); await w; };
-    const save = async (f) => { const w = published(f); send({ jsonrpc: '2.0', method: 'textDocument/didSave', params: { textDocument: { uri: 'file://' + f } } }); await w; };
-    const problems = [];
-    const same = (what, got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) problems.push(`${what}:\n  lsp: ${JSON.stringify(got)}\n  ide: ${JSON.stringify(want)}`); };
-    const checkDiags = (f, what) => same(`${what}: diagnostics of ${path.basename(f)}`, diags.get('file://' + f), ide(f, 'diagnostics', []));
-    // (the server's answer now; the comparison with axiom ide's goes in
-    // pending, which everywhere awaits before the documents change)
-    const pending = [];
-    const ask = async (f, q, pos, what) => {
-      const params = { textDocument: { uri: 'file://' + f } }, more = [];
-      if (pos) { params.position = pos; more.push(`--pos=${pos.line}:${pos.character}`); }
-      if (q === 'rename') { params.newName = 'renamed'; more.push('--new-name=renamed'); }
-      if (q === 'references') params.context = { includeDeclaration: true };
-      const r = await timeout(request('textDocument/' + q, params), q);
-      pending.push(ideLater(f, q, more).then((want) =>
-        same(`${what}: ${q} at ${pos ? `${pos.line}:${pos.character}` : ''} in ${path.basename(f)}`, q === 'rename' && want === null && r.error ? null : r.result, want)));
-    };
-    // every name and every '.' and '(' of a document
-    const everywhere = async (f, what, every = 1) => {
-      const lines = docs.get(f).split('\n');
-      let k = 0;
-      await ask(f, 'documentSymbol', null, what);
-      for (let i = 0; i < lines.length; i++) {
-        for (const m of lines[i].matchAll(/[A-Za-z_]\w*|[.(]/g)) {
-          if (k++ % every) continue;
-          const pos = { line: i, character: m.index + (m[0].length > 1 ? 1 : 1) };
-          for (const q of ['hover', 'definition', 'typeDefinition', 'documentHighlight', 'completion', 'signatureHelp']) await ask(f, q, pos, what);
-          if (m[0].length > 1) { await ask(f, 'references', pos, what); await ask(f, 'rename', pos, what); }
-        }
-      }
-      await Promise.all(pending.splice(0));
-    };
-    try {
-      await timeout(request('initialize', {}), 'initialize');
-      await open(main);
-      checkDiags(main, 'opened');
-      await everywhere(main, 'opened', 2);
-      // (by now the session keeps std/ and the files not open)
-      await everywhere(main, 'again', 4);
-      // a kept module opened (and not edited) stays kept: completion after
-      // '.' puts a name into its text, so that run does not take it
-      await open(halfAx);
-      await everywhere(halfAx, 'a kept module opened');
-      await edit(main, mainText.replace('    return lib.sum(p);', '    let q = p.a * 2;\n    return lib.sum(p) + q;'));
-      checkDiags(main, 'a body edited');
-      await everywhere(main, 'a body edited', 3);
-      await edit(main, mainText.replace('fn twice(x: i32) i32', 'fn twice(x: i64) bool'));
-      checkDiags(main, 'a signature edited');
-      // a kept module changed on disk, then one changed in the editor
-      put('src/lib.ax', fs.readFileSync(lib, 'utf8').replace('pub fn sum(p: Pair) i32', 'pub fn sum(p: *Pair) i32'));
-      await save(main);
-      checkDiags(main, 'lib.ax changed on disk');
-      await open(lib);
-      await edit(lib, docs.get(lib).replace('pub fn sum(p: *Pair) i32', 'pub fn sum(p: Pair) i32'));
-      await edit(main, mainText);
-      checkDiags(main, 'lib.ax changed in the editor');
-      await everywhere(main, 'lib.ax changed in the editor', 3);
-      // far.ax checked with main.ax (which declares its error) is not kept
-      await open(other);
-      checkDiags(other, 'other.ax, without the declaration of far.ax\'s error');
-      await everywhere(other, 'other.ax', 2);
-      await timeout(request('shutdown', null), 'shutdown');
-      send({ jsonrpc: '2.0', method: 'exit', params: null });
-      const code = await timeout(new Promise((r) => p.on('close', r)), 'exit');
-      if (code !== 0) problems.push(`exit status ${code}: ${err}`);
-    } catch (e) {
-      p.kill();
-      return String(e);
-    }
-    return problems.length ? problems.slice(0, 5).join('\n') + (problems.length > 5 ? `\n(${problems.length} in all)` : '') : null;
-  },
-});
+// axiom lsp: sections/lsp.mjs
+await lspSection({ compiler, tmp, jobs, section });
 
 // The node host itself (std/internal/runtime/host.mjs), driven without a program.
 if (!native) {
@@ -5078,22 +4801,11 @@ if (!native) {
 }
 
 if (listOnly) process.exit(0);
-for (const f of failures) console.log('\n' + f);
-if (overflowLog) {
-  // (--overflow=report: each site once, however many programs reported it)
-  const sites = fs.existsSync(overflowLog) ? [...new Set(fs.readFileSync(overflowLog, 'utf8').split('\n').filter((l) => l))].sort() : [];
-  console.log(`\n${sites.length} sites overflowed${sites.length ? ':' : ''}`);
-  for (const l of sites) console.log(`  ${l}`);
-}
-if (sectionTimes.length && !filter) {
-  const all = argv.includes('--times');
-  const byTime = [...sectionTimes].sort((a, b) => b.ms - a.ms);
-  console.log(`\n${all ? 'sections' : 'the slowest sections (--times lists all)'}, by wall time:`);
-  for (const t of all ? byTime : byTime.slice(0, 10)) console.log(`  ${(t.ms / 1000).toFixed(1).padStart(7)} s  ${String(t.n).padStart(5)} tests  ${t.label}`);
-}
-if (skip && !verbose) console.log(`\n${skip} skipped (--verbose names them)`);
-const counts = (p, f, s) => `${p} passed, ${f} failed${s ? `, ${s} skipped` : ''}`;
-console.log(`\nthe language: ${counts(pass - cPass, fail - cFail, skip - cSkip)}`);
-console.log(`the C front end (an experiment, docs/c.md): ${counts(cPass, cFail, cSkip)}`);
-console.log(`\n${counts(pass, fail, skip)}`);
-process.exit(fail > cFail ? 1 : fail ? 3 : 0);
+process.exit(summary(() => {
+  if (overflowLog) {
+    // (--overflow=report: each site once, however many programs reported it)
+    const sites = fs.existsSync(overflowLog) ? [...new Set(fs.readFileSync(overflowLog, 'utf8').split('\n').filter((l) => l))].sort() : [];
+    console.log(`\n${sites.length} sites overflowed${sites.length ? ':' : ''}`);
+    for (const l of sites) console.log(`  ${l}`);
+  }
+}));
