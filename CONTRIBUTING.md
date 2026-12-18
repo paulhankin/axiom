@@ -44,9 +44,11 @@ WebAssembly and natively) on every push to `main` and every pull request.
 
 `cmd/axiom/internal/tests/run.mjs` drives everything. Its options: `--native` (build
 and run native code instead of WebAssembly), `-O2`, `--units=module|program`, `-g`,
-`--filter=<text>`, `--list` (print the names of the tests that would run, without
-running them), `--verbose` (name the tests skipped, and why) and `--times` (the wall
-time of every section, not only the ten slowest, which every full run prints).
+`--filter=<text>`, `--quick` (skip the C front end, `lib/`, debug-information
+and object-format matrices, and LSP for a fast core check), `--list` (print the
+names of the tests that would run, without running them), `--verbose` (name the
+tests skipped, and why) and `--times` (the wall time of every section, not only
+the ten slowest, which every full run prints).
 `AXIOM_TEST_JOBS` sets the number of tests run at a time. What every section
 shares (running tests at a time, `--filter`, counting, the summary, reading
 directives) is in `harness.mjs`; sections that stand alone go in `sections/`,

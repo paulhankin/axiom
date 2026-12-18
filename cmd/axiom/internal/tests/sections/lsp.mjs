@@ -145,5 +145,5 @@ export default async function lspSection({ compiler, tmp, jobs, section }) {
       }
       return problems.length ? problems.slice(0, 5).join('\n') + (problems.length > 5 ? `\n(${problems.length} in all)` : '') : null;
     },
-  });
+  }, { slow: true });
 }

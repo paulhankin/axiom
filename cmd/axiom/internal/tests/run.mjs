@@ -93,6 +93,7 @@ const spawnExe = (exe, args, opts) => execWrap.length ? spawnSync(execWrap[0], [
 const filter = (argv.find(a => a.startsWith('--filter=')) || '').slice(9);
 const listOnly = argv.includes('--list');
 const verbose = argv.includes('--verbose');
+const quick = argv.includes('--quick');
 const extraFlags = argv.filter(a => /^-O[0-3]$/.test(a) || /^--units=(module|program)$/.test(a) || a === '-g');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'axiom-tests-'));
 // The C host files native builds link (--link=), for Linux compiled once here
@@ -302,7 +303,7 @@ async function runNative(exe) {
 }
 
 console.log(`compiler ${path.relative(root, compiler)}, ${native ? `native (${nativeTarget || 'this machine'}${execWrap.length ? `, run with ${execWrap.join(' ')}` : ''})` : 'wasm32'}${axFlags().length ? `, ${axFlags().join(' ')}` : ''}, ${jobs} jobs`);
-const { section, byFile, summary } = createSuite({ root, filter, listOnly, verbose, buildOnly, jobs, allTimes: argv.includes('--times') });
+const { section, byFile, summary } = createSuite({ root, filter, listOnly, verbose, buildOnly, quick, jobs, allTimes: argv.includes('--times') });
 const hostRun = (out) => (native ? spawnExe(out, [], { encoding: 'utf8' })
   : spawnSync(process.execPath, [path.join(root, 'std/internal/runtime/host.mjs'), out], { encoding: 'utf8' }));
 const targetFlags = native ? [nativeTarget] : [];
@@ -463,7 +464,7 @@ await section('', byFile(cFiles, '[c-pp]', async (f) => {
   if (c.status !== 0) return `preprocessing failed:\n${c.stdout}${c.stderr}`;
   const want = fs.readFileSync(f.replace(/\.c$/, '.pp'), 'utf8');
   return want === c.stdout ? null : `output mismatch\n--- expected\n${want}--- got\n${c.stdout}`;
-}), { parallel: true });
+}), { parallel: true, slow: true });
 
 // C programs (docs/c-frontend.md): each cmd/axiom/internal/tests/c/run/*.c is
 // built (for wasm32, or with --native for this machine, at the suite's
@@ -557,8 +558,8 @@ const cRunTest = async (f) => {
   if (!problem && want !== got) problem = `output mismatch\n--- expected\n${want}\n--- got\n${got}`;
   return { problem, stderr: r.stderr };
 };
-await section('', byFile(cRunFiles, '[c]', cRunTest), { parallel: true, buildOnly: true, note: buildNote });
-await section('', byFile(cFilesIn(path.join(root, 'cmd/axiom/internal/tests/c/prog')), '[c-prog]', cRunTest), { parallel: true, buildOnly: true, note: buildNote });
+await section('', byFile(cRunFiles, '[c]', cRunTest), { parallel: true, buildOnly: true, note: buildNote, slow: true });
+await section('', byFile(cFilesIn(path.join(root, 'cmd/axiom/internal/tests/c/prog')), '[c-prog]', cRunTest), { parallel: true, buildOnly: true, note: buildNote, slow: true });
 
 // C and Axiom in one program (docs/c.md): each directory of
 // cmd/axiom/internal/tests/c/mix/ is a test. Its main.ax (an Axiom program
@@ -632,7 +633,7 @@ const cMixTest = async (dir) => {
   if (r.status !== status) return { problem: `exit status ${r.status} (signal ${r.signal}), expected ${status}; output:\n${got.join('\n')}`, stderr: r.stderr };
   return { problem: want === got.join('\n') ? null : `output mismatch\n--- expected\n${want}\n--- got\n${got.join('\n')}`, stderr: r.stderr };
 };
-await section('', byFile(cMixDirs, '[c-mix]', cMixTest), { parallel: true, buildOnly: true, note: buildNote });
+await section('', byFile(cMixDirs, '[c-mix]', cMixTest), { parallel: true, buildOnly: true, note: buildNote, slow: true });
 
 // Linking with the objects, archives and shared libraries of the platform's
 // toolchain, and with the compiler's own objects (docs/c.md, "Objects and
@@ -842,7 +843,7 @@ const cLinkTest = async (dir) => {
   }
   return null;
 };
-await section('', byFile(cLinkDirs, '[c-link]', cLinkTest), { parallel: true, buildOnly: true, note: buildNote });
+await section('', byFile(cLinkDirs, '[c-link]', cLinkTest), { parallel: true, buildOnly: true, note: buildNote, slow: true });
 
 // The cc command (docs/c.md, "The cc command"): each directory of
 // cmd/axiom/internal/tests/c/cc/ is a test, natively on Linux: its test.sh
@@ -862,7 +863,7 @@ const cCcTest = async (dir) => {
   if (r.error && r.error.code === 'ETIMEDOUT') return `timed out after ${compileTimeout / 1000} s`;
   return r.status === 0 ? null : `test.sh: exit status ${r.status}:\n${r.stdout}${r.stderr}`;
 };
-await section('', byFile(cCcDirs, '[c-cc]', cCcTest), { parallel: true });
+await section('', byFile(cCcDirs, '[c-cc]', cCcTest), { parallel: true, slow: true });
 
 // The hosted C library (docs/c.md, "The C library"): each
 // cmd/axiom/internal/tests/c/lib/<part>/*.c is a hosted C program, built
@@ -971,7 +972,7 @@ const cLibTest = async (f) => {
   for (const t of dv('expect-stderr')) if (!stderr.includes(t)) return { problem: `no '${t}' in the program's stderr`, stderr };
   return { problem: want.join('\n') === got.join('\n') ? null : `output mismatch\n--- expected\n${want.join('\n')}\n--- got\n${got.join('\n')}`, stderr: dv('expect-stderr').length ? '' : stderr };
 };
-await section('', byFile(cLibFiles, '[c-lib]', cLibTest), { parallel: true, buildOnly: true, note: buildNote });
+await section('', byFile(cLibFiles, '[c-lib]', cLibTest), { parallel: true, buildOnly: true, note: buildNote, slow: true });
 // The C library's index (lib/c/lib/index: which unit defines each name, for
 // loading the library on demand) is what cmd/internal/tools/gen_c_lib_index.mjs
 // writes from the sources.
@@ -1002,7 +1003,7 @@ await section('', {
       { encoding: 'utf8', env: { ...process.env, AXIOM: compiler }, timeout: 10 * compileTimeout });
     return r.status === 0 ? null : `${r.stdout}${r.stderr}`;
   },
-});
+}, { slow: true });
 
 // The C driver (main.ax: c_option, c_options, check_c_options, build_c;
 // c/cc.ax): every option, several translation units, and the errors of
@@ -1775,7 +1776,7 @@ await section('C programs', {
     return d.span.start_line === 7 && d.presumed_file === 'gen.y' && d.presumed_line === 100 ? null : `got ${JSON.stringify(d)}`;
   },
   ...cDriverCases(),
-});
+}, { slow: true });
 
 // `axiom test`: the standard library's and the libraries' own tests must
 // pass (under the address sanitizer, axiom test's default; the core's, std/,
@@ -1811,7 +1812,7 @@ const stdFiles = allStdFiles.filter((f) => {
   return hasTestBlock(r) || (partTargets.get(r) || []).some(hasTestBlock);
 });
 const coreSet = new Set(coreFiles.map((f) => path.resolve(f)));
-await section('', byFile([...stdFiles, ...files(path.join(root, 'cmd/axiom/internal/tests/testing'))], '[axiom test]', async (f) => {
+const runAxiomTest = async (f) => {
   const src = fs.readFileSync(f, 'utf8');
   const d = directives(src);
   if (coreSet.has(path.resolve(f)) && !d.flags.some((x) => x.startsWith('--overflow='))) d.flags.push('--overflow=trap');
@@ -1837,7 +1838,12 @@ await section('', byFile([...stdFiles, ...files(path.join(root, 'cmd/axiom/inter
     if (line && t.failure.span.start_line !== Number(line)) return `"${tname}": expected line ${line}, got ${t.failure.span.start_line}`;
   }
   return json.tests.length !== want.length ? `expected ${want.length} tests, got ${json.tests.length}` : null;
-}), { parallel: true, buildOnly: true, note: buildNote });
+};
+const libDir = path.join(root, 'lib') + path.sep;
+const stdOnlyFiles = stdFiles.filter((f) => !path.resolve(f).startsWith(libDir));
+const libOnlyFiles = stdFiles.filter((f) => path.resolve(f).startsWith(libDir));
+await section('', byFile([...stdOnlyFiles, ...files(path.join(root, 'cmd/axiom/internal/tests/testing'))], '[axiom test]', runAxiomTest), { parallel: true, buildOnly: true, note: buildNote });
+await section('', byFile(libOnlyFiles, '[axiom test]', runAxiomTest), { parallel: true, buildOnly: true, note: buildNote, slow: true });
 
 // Stack traces (spec §16.4): `// stack:` and `// errors:` lines in
 // cmd/axiom/internal/tests/traces/traces.ax give the expected frames of each failing test, and
@@ -3050,7 +3056,7 @@ await section('spec §4.1', {
     }
     return null;
   };
-  await section('C parser', cases, { parallel: true, timed: false });
+  await section('C parser', cases, { parallel: true, timed: false, slow: true });
 }
 
 // `axiom fmt` (spec §16.5). Each
@@ -3826,7 +3832,7 @@ if (!skipPlatform) {
       return null;
     };
   }
-  await section('debug information', dcases, { parallel: true });
+  await section('debug information', dcases, { parallel: true, slow: true });
 }
 
 // macOS (spec §14.1). cmd/axiom/internal/tests/macho.mjs checks
@@ -4070,6 +4076,7 @@ if (!skipPlatform) {
   }, {
     note: onMac ? '' : 'built, not run: no Mac',
     timed: false,
+    slow: true,
   });
 }
 
@@ -4404,6 +4411,7 @@ if (!skipPlatform) {
   }, {
     note: wine ? '' : 'built, not run: no Wine',
     timed: false,
+    slow: true,
   });
 }
 
@@ -4626,7 +4634,7 @@ if (!skipPlatform && !native) {
   for (const d of objfmtDirs) {
     for (const t of Object.keys(triples)) cases[`${path.relative(root, d)} [objfmt ${t}]`] = () => objfmtTest(d, t);
   }
-  await section('objfmt', cases, { parallel: true });
+  await section('objfmt', cases, { parallel: true, slow: true });
 }
 
 // Packages (spec §4.6): builds from a package directory, dependency

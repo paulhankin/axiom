@@ -75,7 +75,7 @@ export const isCTest = (name) => /cmd\/axiom\/internal\/tests\/c\//.test(name) |
 // the C front end did). root: the repository (byFile's names are relative
 // to it); filter, listOnly, verbose, buildOnly, jobs: run.mjs's options;
 // allTimes: list every section's time, not only the slowest.
-export function createSuite({ root, filter, listOnly, verbose, buildOnly, jobs, allTimes }) {
+export function createSuite({ root, filter, listOnly, verbose, buildOnly, quick = false, jobs, allTimes }) {
   let pass = 0, fail = 0, skip = 0;
   const failures = [], skips = [];
   let cPass = 0, cFail = 0, cSkip = 0;
@@ -122,6 +122,10 @@ export function createSuite({ root, filter, listOnly, verbose, buildOnly, jobs, 
       .filter(([n]) => !filter || n.includes(filter));
     if (!entries.length) return;
     if (listOnly) { for (const [n] of entries) console.log(n); return; }
+    if (quick && opts.slow && !filter) {
+      for (const [n] of entries) record(n, { skip: true, reason: 'slow (--quick)' });
+      return;
+    }
     if (buildOnly && !opts.buildOnly) {
       for (const [n] of entries) record(n, { skip: true, reason: 'a build-only run (AXIOM_NATIVE_EXEC=none)' });
       return;
