@@ -37,6 +37,9 @@ suite before pushing; run `difftest.sh` after a change to the front end, the opt
 or a backend. `node cmd/axiom/internal/tests/run.mjs --filter=<text>` runs
 the tests whose path contains `text`.
 
+`.github/workflows/ci.yml` runs the bootstrap, `axiom fmt --check` and the suite (for
+WebAssembly and natively) on every push to `main` and every pull request.
+
 ## The suite
 
 `cmd/axiom/internal/tests/run.mjs` drives everything. Its options: `--native` (build
