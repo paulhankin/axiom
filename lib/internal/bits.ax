@@ -1,0 +1,197 @@
+// =============================================================================
+// lib/internal/bits.ax - shared MSB-first and LSB-first bit readers over byte
+// slices, for compression, archive, image, and audio codecs.
+// =============================================================================
+
+pub error BitsError { UnexpectedEof }
+
+/// A most-significant-bit-first bit reader (used by bzip2, FLAC, AAC, JPEG,
+/// AV1, MP3, etc.) backed by a 64-bit accumulator.
+pub struct MsbReader {
+    pub s: []u8,
+    pub i: usize,
+    pub acc: u64,
+    pub n: u32,
+
+    pub fn init(s: []u8) MsbReader {
+        return MsbReader.{ s: s, i: 0, acc: 0, n: 0 };
+    }
+
+    /// Ensures at least k bits (k <= 56) are buffered in `acc`.
+    pub fn need(self: *mut MsbReader, k: u32) BitsError!void {
+        while self.n < k {
+            if self.i >= self.s.len {
+                return error.UnexpectedEof;
+            }
+            self.acc = (self.acc << 8) | @as(u64, self.s[self.i]);
+            self.i += 1;
+            self.n += 8;
+        }
+    }
+
+    /// Reads k bits (0 <= k <= 32), MSB first.
+    pub fn read(self: *mut MsbReader, k: u32) BitsError!u32 {
+        if k == 0 {
+            return 0;
+        }
+        self.need(k)!;
+        self.n -= k;
+        let mask = (@as(u64, 1) << @as(u64, k)) - 1;
+        return @truncate(u32, (self.acc >> @as(u64, self.n)) & mask);
+    }
+
+    /// Reads a single bit.
+    pub fn bit(self: *mut MsbReader) BitsError!bool {
+        return (self.read(1)!) != 0;
+    }
+
+    /// Peeks at the next k bits (0 <= k <= 32) without consuming them.
+    pub fn peek(self: *mut MsbReader, k: u32) BitsError!u32 {
+        if k == 0 {
+            return 0;
+        }
+        self.need(k)!;
+        let mask = (@as(u64, 1) << @as(u64, k)) - 1;
+        return @truncate(u32, (self.acc >> @as(u64, self.n - k)) & mask);
+    }
+
+    /// Discards k buffered bits (caller must ensure `self.n >= k`).
+    pub fn skip(self: *mut MsbReader, k: u32) void {
+        self.n -= k;
+    }
+
+    /// Discards 0..7 bits to align to the next byte boundary.
+    pub fn align(self: *mut MsbReader) void {
+        self.n -= self.n % 8;
+    }
+
+    /// Total unread bits remaining in the stream.
+    pub fn bits_left(self: *MsbReader) usize {
+        return ((self.s.len - self.i) * 8) + @as(usize, self.n);
+    }
+
+    /// Whether fewer than 8 bits remain in the stream.
+    pub fn at_end(self: *MsbReader) bool {
+        return (self.i >= self.s.len) and (self.n < 8);
+    }
+}
+
+/// A least-significant-bit-first bit reader (used by deflate, brotli, WebP,
+/// Vorbis, etc.) backed by a 64-bit accumulator.
+pub struct LsbReader {
+    pub s: []u8,
+    pub i: usize,
+    pub acc: u64,
+    pub n: u32,
+
+    pub fn init(s: []u8) LsbReader {
+        return LsbReader.{ s: s, i: 0, acc: 0, n: 0 };
+    }
+
+    /// Ensures at least k bits (k <= 56) are buffered in `acc`.
+    pub fn need(self: *mut LsbReader, k: u32) BitsError!void {
+        while self.n < k {
+            if self.i >= self.s.len {
+                return error.UnexpectedEof;
+            }
+            self.acc |= @as(u64, self.s[self.i]) << @as(u64, self.n);
+            self.i += 1;
+            self.n += 8;
+        }
+    }
+
+    /// Reads k bits (0 <= k <= 32), LSB first.
+    pub fn read(self: *mut LsbReader, k: u32) BitsError!u32 {
+        if k == 0 {
+            return 0;
+        }
+        self.need(k)!;
+        let mask = (@as(u64, 1) << @as(u64, k)) - 1;
+        let v = @truncate(u32, self.acc & mask);
+        self.acc >>= @as(u64, k);
+        self.n -= k;
+        return v;
+    }
+
+    /// Reads a single bit.
+    pub fn bit(self: *mut LsbReader) BitsError!bool {
+        return (self.read(1)!) != 0;
+    }
+
+    /// Peeks at the next k bits (0 <= k <= 32) without consuming them.
+    pub fn peek(self: *mut LsbReader, k: u32) BitsError!u32 {
+        if k == 0 {
+            return 0;
+        }
+        self.need(k)!;
+        let mask = (@as(u64, 1) << @as(u64, k)) - 1;
+        return @truncate(u32, self.acc & mask);
+    }
+
+    /// Discards k buffered bits (caller must ensure `self.n >= k`).
+    pub fn skip(self: *mut LsbReader, k: u32) void {
+        self.acc >>= @as(u64, k);
+        self.n -= k;
+    }
+
+    /// Discards 0..7 bits to align to the next byte boundary.
+    pub fn align(self: *mut LsbReader) void {
+        let drop = self.n % 8;
+        self.acc >>= @as(u64, drop);
+        self.n -= drop;
+    }
+
+    /// Total unread bits remaining in the stream.
+    pub fn bits_left(self: *LsbReader) usize {
+        return ((self.s.len - self.i) * 8) + @as(usize, self.n);
+    }
+
+    /// Whether fewer than 8 bits remain in the stream.
+    pub fn at_end(self: *LsbReader) bool {
+        return (self.i >= self.s.len) and (self.n < 8);
+    }
+}
+
+test "bits: MsbReader reads, peeks, aligns, and detects EOF" {
+    let data: [6]u8 = [0b1011_0100, 0b1100_1010, 0x12, 0x34, 0x56, 0x78];
+    let mut r = MsbReader.init(data[..]);
+    @expect_eq(r.bits_left(), @as(usize, 48));
+    @expect(not r.at_end());
+    @expect_eq(r.read(0)!, @as(u32, 0));
+    @expect(r.bit()!);
+    @expect(not r.bit()!);
+    @expect_eq(r.peek(6)!, @as(u32, 0b110100));
+    @expect_eq(r.read(4)!, @as(u32, 0b1101));
+    @expect_eq(r.read(6)!, @as(u32, 0b001100));
+    r.align();
+    @expect_eq(r.read(32)!, @as(u32, 0x12345678));
+    @expect(r.at_end());
+    @expect_eq(r.bits_left(), @as(usize, 0));
+    let mut eof = false;
+    r.need(1) catch {
+        eof = true;
+    };
+    @expect(eof);
+}
+
+test "bits: LsbReader reads, peeks, aligns, and detects EOF" {
+    let data: [6]u8 = [0b1011_0100, 0b1100_1010, 0x78, 0x56, 0x34, 0x12];
+    let mut r = LsbReader.init(data[..]);
+    @expect_eq(r.bits_left(), @as(usize, 48));
+    @expect_eq(r.read(0)!, @as(u32, 0));
+    @expect(not r.bit()!);
+    @expect(not r.bit()!);
+    @expect(r.bit()!);
+    @expect_eq(r.peek(5)!, @as(u32, 0b10110));
+    @expect_eq(r.read(3)!, @as(u32, 0b110));
+    @expect_eq(r.read(6)!, @as(u32, 0b101010));
+    r.align();
+    @expect_eq(r.read(32)!, @as(u32, 0x12345678));
+    @expect(r.at_end());
+    @expect_eq(r.bits_left(), @as(usize, 0));
+    let mut eof = false;
+    r.need(1) catch {
+        eof = true;
+    };
+    @expect(eof);
+}
