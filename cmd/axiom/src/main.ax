@@ -68,6 +68,7 @@ import "header.ax" as header;
 import "ide.ax" as ide;
 import "isel.ax" as isel;
 import "jstub.ax" as jstub;
+import "lexer.ax" as lx;
 import "lifetime.ax" as lifetime;
 import "linkin.ax" as linkin;
 import "lsp.ax" as lsp;
@@ -2399,8 +2400,60 @@ fn all_rt_modules(rt: []u8, threads: bool, out: *mut u.List.[[]u8]) void {
     }
 }
 
+// Scans C source text for a whole identifier matching one of the <threads.h>
+// entry points, skipping comments and string/character literals.
+fn c_names_threads(t: []u8) bool {
+    let mut i: usize = 0;
+    while i < t.len {
+        let c = t[i];
+        if (c == '/') and ((i + 1) < t.len) and (t[i + 1] == '/') {
+            i += 2;
+            while (i < t.len) and (t[i] != '\n') {
+                i += 1;
+            }
+        } else if (c == '/') and ((i + 1) < t.len) and (t[i + 1] == '*') {
+            i += 2;
+            while (i + 1) < t.len {
+                if (t[i] == '*') and (t[i + 1] == '/') {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+        } else if (c == '"') or (c == '\'') {
+            let q = c;
+            i += 1;
+            while i < t.len {
+                if t[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if t[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+        } else if (c == '_') or ((c | 0x20) >= 'a' and (c | 0x20) <= 'z') {
+            let start = i;
+            i += 1;
+            while (i < t.len) and lx.is_ident_char(t[i]) {
+                i += 1;
+            }
+            let w = t[start..i];
+            if u.str_eq(w, "thrd_create") or u.str_eq(w, "thrd_exit") or u.str_eq(w, "thrd_join") or
+               u.str_eq(w, "thrd_detach") {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    return false;
+}
+
 // Whether the program's C sources name a thread function of <threads.h>
-// (thrd_create, thrd_exit, thrd_join, thrd_detach), read as text.
+// (thrd_create, thrd_exit, thrd_join, thrd_detach).
 fn threads_named(o: *Options) bool {
     let mut srcs = u.List.[[]u8].empty();
     srcs.push(o.input);
@@ -2415,10 +2468,8 @@ fn threads_named(o: *Options) bool {
         if u.isnos(t) {
             continue;
         }
-        for n in ["thrd_create", "thrd_exit", "thrd_join", "thrd_detach"] {
-            if u.contains(t, n) {
-                return true;
-            }
+        if c_names_threads(t) {
+            return true;
         }
     }
     return false;
@@ -2429,7 +2480,7 @@ fn threads_named(o: *Options) bool {
 // The names that the extern "C" blocks of the program's own Axiom modules
 // declare (the C library's functions they may call): of the Axiom program
 // (sema has run), or of the modules beside a C program (--link=file.ax,
-// read as text: `fn name(` in an extern "C" block).
+// lexed for `extern "C" { ... fn name ... }` and `extern "C" fn name`).
 fn extern_c_names(o: *Options, out: *mut u.List.[[]u8]) void {
     if u.notnil(modl.g_prog) {
         // (the declarations of extern blocks are the program's host_fns)
@@ -2447,29 +2498,47 @@ fn extern_c_names(o: *Options, out: *mut u.List.[[]u8]) void {
         }
     }
     for k in 0..o.ax_links.len {
-        let t = u.read_file(o.ax_links.get(k));
+        let p = o.ax_links.get(k);
+        let t = u.read_file(p);
         if u.isnos(t) {
             continue;
         }
-        let mut i: usize = 0;
-        let mut inside = false;
-        while i < t.len {
-            if not inside and u.starts(t[i..], "extern \"C\"") {
-                inside = true;
-            } else if inside and (t[i] == '}') {
-                inside = false;
-            } else if inside and u.starts(t[i..], "fn ") {
-                let mut j = i + 3;
-                while (j < t.len) and
-                      ((t[j] == '_') or ((t[j] | 0x20) >= 'a' and (t[j] | 0x20) <= 'z') or
-                       (t[j] >= '0' and t[j] <= '9')) {
-                    j += 1;
+        let sf = u.new.[u.SourceFile]();
+        sf.path = p;
+        sf.text = t;
+        let toks = lx.lex_file(sf);
+        let mut ti: usize = 0;
+        while ti < toks.len {
+            let tk = toks.get(ti);
+            if (tk.kind == lx.KW_EXTERN) and ((ti + 1) < toks.len) and (toks.get(ti + 1).kind == lx.TK_STRING) and
+               u.str_eq(toks.get(ti + 1).str, "C") {
+                ti += 2;
+                if (ti < toks.len) and (toks.get(ti).kind == lx.TK_LBRACE) {
+                    ti += 1;
+                    let mut depth: i32 = 1;
+                    while (ti < toks.len) and (depth > 0) {
+                        let k2 = toks.get(ti).kind;
+                        if k2 == lx.TK_LBRACE {
+                            depth += 1;
+                        } else if k2 == lx.TK_RBRACE {
+                            depth -= 1;
+                        } else if (depth == 1) and (k2 == lx.KW_FN) and ((ti + 1) < toks.len) and
+                                  (toks.get(ti + 1).kind == lx.TK_IDENT) {
+                            out.push(toks.get(ti + 1).name);
+                            ti += 1;
+                        }
+                        ti += 1;
+                    }
+                    continue;
                 }
-                out.push(t[i + 3..j]);
-                i = j;
-                continue;
+                if (ti < toks.len) and (toks.get(ti).kind == lx.KW_FN) and ((ti + 1) < toks.len) and
+                   (toks.get(ti + 1).kind == lx.TK_IDENT) {
+                    out.push(toks.get(ti + 1).name);
+                    ti += 2;
+                    continue;
+                }
             }
-            i += 1;
+            ti += 1;
         }
     }
 }
