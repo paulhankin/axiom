@@ -186,14 +186,14 @@ fn find_std(argv0: []u8) []u8 {
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
-fn strip_ph(base: []u8) []u8 {
+fn strip_ph(o: *Options, base: []u8) []u8 {
     if (base.len > 3) and u.ends(base, ".ax") {
         return base[0..base.len - 3];
     }
     if (base.len > 2) and u.ends(base, ".c") {
         return base[0..base.len - 2];
     }
-    if g_c_objects and is_link_input(base) {
+    if o.c_objects and is_link_input(base) {
         // (a C program of objects: named after the first, x.o or libx.a)
         let mut i = base.len;
         while (i > 1) and (base[i - 1] != '.') {
@@ -364,10 +364,8 @@ fn run_cache(args: [][]u8) i32 {
 }
 
 // --warn=W0320: public items without documentation (doc.ax)
-let mut g_warn_undocumented: bool = false;
 // W0711 (on; --no-warn=W0711 turns it off): slices and pointers used after
 // their memory was freed or may have moved (lifetime.ax)
-let mut g_warn_lifetimes: bool = true;
 
 // axiom new <name> [--format=agent-json]
 fn run_new(args: [][]u8) i32 {
@@ -417,6 +415,22 @@ struct Options {
     verbose: bool,
     folded_path: []u8,
     prog_args: u.List.[[]u8],  // profile: after `--`
+    warn_undocumented: bool,
+    warn_lifetimes: bool,
+    c_object: bool,
+    cabi_path: []u8,
+    cabi_dir: []u8,
+    own_inputs: bool,
+    gc_choice: i32,
+    c_lib_system: bool,
+    no_package: bool,
+    soname: []u8,
+    c_named: u.List.[[]u8],
+    cc_objs: u.List.[[]u8],
+    c_objects: bool,
+    obj_main: []u8,
+    build_tmp_dir: []u8,
+    rt_needed: u.List.[[]u8],
 }
 
 fn new_options(cmd: []u8) Options {
@@ -435,73 +449,65 @@ fn new_options(cmd: []u8) Options {
                      c_inputs: u.List.[[]u8].empty(), c_freestanding: false, header_path: u.nosym(),
                      test_filter: u.nosym(), test_timeout: u.nosym(), show_output: false, test_keep: u.nosym(),
                      sanitize_given: false, overflow_given: false, prof_hz: 999, units_mode: -1, verbose: false,
-                     folded_path: u.nosym(), prog_args: u.List.[[]u8].empty() };
+                     folded_path: u.nosym(), prog_args: u.List.[[]u8].empty(), warn_undocumented: false,
+                     warn_lifetimes: true, c_object: false, cabi_path: "", cabi_dir: "", own_inputs: false,
+                     gc_choice: -1, c_lib_system: false, no_package: false, soname: "", c_named: u.List.[[]u8].empty(),
+                     cc_objs: u.List.[[]u8].empty(), c_objects: false, obj_main: "", build_tmp_dir: "",
+                     rt_needed: u.List.[[]u8].empty() };
 }
 
 // An object of C code alone (build_c): no runtime, so no system call stubs.
-let mut g_c_object: bool = false;
 
 // The C unit of the wrappers of the program's C functions that take or
 // return structures by value (header.ax: cabi_source), if it has any: a
 // file in a private directory, removed after the build.
-let mut g_cabi_path: []u8 = "";
-let mut g_cabi_dir: []u8 = "";
 
 // Writes the wrappers' C unit (g_cabi_path) if the checked program needs
 // one. False after an error (reported).
-fn cabi_unit(o: *Options) bool {
+fn cabi_unit(o: *mut Options) bool {
     if not header.has_cabi() {
         return true;
     }
-    g_cabi_dir = u.private_tmp_dir("axiom-cabi-");
-    if u.isnos(g_cabi_dir) {
+    o.cabi_dir = u.private_tmp_dir("axiom-cabi-");
+    if u.isnos(o.cabi_dir) {
         dg.emit_fatal(o.json, "E9001", "cannot make a private directory for the C wrappers");
         return false;
     }
-    g_cabi_path = u.cat2(g_cabi_dir, "/cabi.c");
-    if not u.write_file(g_cabi_path, header.cabi_source()) {
-        dg.emit_fatal(o.json, "E9001", u.f1("cannot write %s", g_cabi_path));
+    o.cabi_path = u.cat2(o.cabi_dir, "/cabi.c");
+    if not u.write_file(o.cabi_path, header.cabi_source()) {
+        dg.emit_fatal(o.json, "E9001", u.f1("cannot write %s", o.cabi_path));
         return false;
     }
     return true;
 }
 
-fn remove_cabi_unit() void {
-    if not u.isnos(g_cabi_dir) and (g_cabi_dir.len > 0) {
-        _ = u.unlink(u.cz(g_cabi_path));
-        _ = u.rmdir(g_cabi_dir);
-        g_cabi_dir = "";
+fn remove_cabi_unit(o: *mut Options) void {
+    if not u.isnos(o.cabi_dir) and (o.cabi_dir.len > 0) {
+        _ = u.unlink(u.cz(o.cabi_path));
+        _ = u.rmdir(o.cabi_dir);
+        o.cabi_dir = "";
     }
 }
 
 // The objects and libraries the executable is linked with are read
 // (load_link_inputs) and our own linker links them.
-let mut g_own_inputs: bool = false;
 // --gc-sections (1), --no-gc-sections (0), or neither (-1: as the build has
 // it, generate)
-let mut g_gc_choice: i32 = -1;
 // --c-lib=system: the system's C library is the program's (docs/c.md).
-let mut g_c_lib_system: bool = false;
 // --no-package: objects and libraries alone are a C program even in a
 // package's directory (objects_program; axiom cc's links).
-let mut g_no_package: bool = false;
 // --soname=<name>: an ELF shared library's DT_SONAME (default: its file's
 // name).
-let mut g_soname: []u8 = "";
 // --c-source=<path>: the inputs that are C sources whatever their names
 // (is_c_source).
-let mut g_c_named: u.List.[[]u8] = u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 };
 // Objects compiled from --link=<file.c> (cc_compile, own_cc_compile; removed
 // after the link).
-let mut g_cc_objs: u.List.[[]u8] = u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 };
 
 // A C program of objects and libraries alone (objects_program): o.input
 // is the first of them (which names the output), and there is no source.
-let mut g_c_objects: bool = false;
 
 // The name the C start-up calls for main when an object defines it
 // (object_main), for the archive members to take (link_refs).
-let mut g_obj_main: []u8 = "";
 
 // Is the build a C program of objects and libraries alone (docs/c.md, "The
 // command line")? `axiom build` given no source (and no --link=<file.ax>)
@@ -512,14 +518,14 @@ let mut g_obj_main: []u8 = "";
 // of them, or nosym.
 fn objects_program(o: *Options) []u8 {
     if not u.isnos(o.input) or not u.str_eq(o.cmd, "build") or (o.ax_links.len > 0) or
-       (u.file_exists("axiom.toml") and not g_no_package) {
+       (u.file_exists("axiom.toml") and not o.no_package) {
         return u.nosym();
     }
     for k in 0..o.link_inputs.len {
         // (by its name, or any input given with --link= that is no source:
         // an object or library whatever its name, x.lo)
         let p = o.link_inputs.get(k);
-        if is_link_input(p) or not (is_c_source(p) or is_ax_source(p)) {
+        if is_link_input(p) or not (is_c_source(o, p) or is_ax_source(p)) {
             return p;
         }
     }
@@ -529,7 +535,7 @@ fn objects_program(o: *Options) []u8 {
 // Is the program a C program (its first input a C source, or objects
 // alone)?
 fn c_program(o: *Options) bool {
-    return is_c_source(o.input) or g_c_objects;
+    return is_c_source(o, o.input) or o.c_objects;
 }
 
 // Does the program have C, in its units or in objects it is linked with
@@ -561,20 +567,20 @@ fn own_inputs(o: *Options) bool {
 // an error (reported).
 fn load_link_inputs(o: *mut Options) bool {
     // (the system's C library: its archive part, linkin.g_system_libc)
-    linkin.g_system_libc = g_c_lib_system and (tg.g_os == tg.OS_LINUX) and not ty.g_target.is_wasm;
+    linkin.g_system_libc = o.c_lib_system and (tg.g_os == tg.OS_LINUX) and not ty.g_target.is_wasm;
     if not own_inputs(o) and not (linkin.g_system_libc and u.str_eq(o.emit, "exe") and o.build) {
         return true;
     }
     let mut paths = u.List.[[]u8].empty();
     for k in 0..o.link_inputs.len {
         let p = o.link_inputs.get(k);
-        if is_c_source(p) and ty.g_target.is_wasm {
+        if is_c_source(o, p) and ty.g_target.is_wasm {
             let obj = clang_compile(o, p, k);
             if u.isnos(obj) {
                 return false;
             }
             paths.push(obj);
-        } else if is_c_source(p) {
+        } else if is_c_source(o, p) {
             let mut obj: []u8 = "";
             if tg.g_os == tg.OS_LINUX {
                 obj = cc_compile(o, p, k);
@@ -593,36 +599,35 @@ fn load_link_inputs(o: *mut Options) bool {
         dg.emit_fatal(o.json, "E9004", "linking failed");
         return false;
     }
-    g_own_inputs = true;
+    o.own_inputs = true;
     cfront.set_init_arrays(true);
     return true;
 }
 
 // A private temporary directory for intermediate objects of this build.
-let mut g_build_tmp_dir: []u8 = "";
 
-fn build_tmp_file(o: *Options, name: []u8) []u8 {
-    if g_build_tmp_dir.len == 0 {
-        g_build_tmp_dir = u.private_tmp_dir("axiom-tmp-");
-        if u.isnos(g_build_tmp_dir) {
-            g_build_tmp_dir = "";
+fn build_tmp_file(o: *mut Options, name: []u8) []u8 {
+    if o.build_tmp_dir.len == 0 {
+        o.build_tmp_dir = u.private_tmp_dir("axiom-tmp-");
+        if u.isnos(o.build_tmp_dir) {
+            o.build_tmp_dir = "";
             dg.emit_fatal(o.json, "E9001", "cannot make a private temporary directory");
             return u.nosym();
         }
     }
-    return u.f2("%s/%s", g_build_tmp_dir, name);
+    return u.f2("%s/%s", o.build_tmp_dir, name);
 }
 
-fn remove_build_tmp_dir() void {
-    if not u.isnos(g_build_tmp_dir) and (g_build_tmp_dir.len > 0) {
-        _ = u.remove_tree(g_build_tmp_dir);
-        g_build_tmp_dir = "";
+fn remove_build_tmp_dir(o: *mut Options) void {
+    if not u.isnos(o.build_tmp_dir) and (o.build_tmp_dir.len > 0) {
+        _ = u.remove_tree(o.build_tmp_dir);
+        o.build_tmp_dir = "";
     }
 }
 
 // Compiles C source p (--link=) with the system's C compiler into an
 // object; its path, or nosym after an error (reported).
-fn cc_compile(o: *Options, p: []u8, k: usize) []u8 {
+fn cc_compile(o: *mut Options, p: []u8, k: usize) []u8 {
     let names = system_cc_names();
     let cc = u.find_tool(names[..]);
     if u.isnos(cc) {
@@ -648,7 +653,7 @@ fn cc_compile(o: *Options, p: []u8, k: usize) []u8 {
         dg.emit_fatal(o.json, "E9004", u.f1("the system's C compiler failed on %s", p));
         return u.nosym();
     }
-    g_cc_objs.push(obj);
+    o.cc_objs.push(obj);
     return obj;
 }
 
@@ -659,7 +664,7 @@ fn cc_compile(o: *Options, p: []u8, k: usize) []u8 {
 // the build's target, with -O2 and the build's C options (--c-std, --c-lib,
 // -D, -U, -I, ...), --std, --cpu and --features: an object in the target's
 // format, of the program's C dialect, ABI and C library.
-fn own_cc_compile(o: *Options, p: []u8, k: usize) []u8 {
+fn own_cc_compile(o: *mut Options, p: []u8, k: usize) []u8 {
     let obj = build_tmp_file(o, u.f2("c%s.%s.o", u.zdec(k), u.unique_suffix()));
     if u.isnos(obj) {
         return u.nosym();
@@ -694,13 +699,13 @@ fn own_cc_compile(o: *Options, p: []u8, k: usize) []u8 {
         dg.emit_fatal(o.json, "E9004", u.f1("compiling %s (--link=) failed", p));
         return u.nosym();
     }
-    g_cc_objs.push(obj);
+    o.cc_objs.push(obj);
     return obj;
 }
 
 // Compiles C source p (--link=) for WebAssembly with clang; the object's
 // path, or nosym after an error (reported).
-fn clang_compile(o: *Options, p: []u8, k: usize) []u8 {
+fn clang_compile(o: *mut Options, p: []u8, k: usize) []u8 {
     let cc_names = ["clang", "clang-18", "/usr/lib/llvm-18/bin/clang", "/opt/homebrew/opt/llvm@18/bin/clang",
                     "/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm@18/bin/clang",
                     "/usr/local/opt/llvm/bin/clang"];
@@ -733,7 +738,7 @@ fn clang_compile(o: *Options, p: []u8, k: usize) []u8 {
         dg.emit_fatal(o.json, "E9004", u.f1("clang failed on %s", p));
         return u.nosym();
     }
-    g_cc_objs.push(obj);
+    o.cc_objs.push(obj);
     return obj;
 }
 
@@ -770,7 +775,7 @@ fn c_option(o: *mut Options, a: []u8) bool {
     }
     if u.str_eq(a, "--c-lib=system") or u.str_eq(a, "--c-lib=axiom") {
         o.c_args.push(a);
-        g_c_lib_system = u.str_eq(a, "--c-lib=system");
+        o.c_lib_system = u.str_eq(a, "--c-lib=system");
         return true;
     }
     if u.starts(a, "--c-system-include=") {
@@ -1111,7 +1116,7 @@ fn c_options(o: *Options, c: *mut cop.COptions) bool {
             ((tg.g_os == tg.OS_LINUX) and not tg.is_wasm() and (tg.g_pic or u.str_eq(o.emit, "shared")));
     c.pie = tg.is_darwin() and not u.str_eq(o.emit, "obj") and not u.str_eq(o.emit, "lib") and
             not u.str_eq(o.emit, "shared");
-    if g_c_lib_system {
+    if o.c_lib_system {
         return system_c_lib(o, c, &mut sys_dirs);
     }
     return true;
@@ -1247,8 +1252,8 @@ fn trim_slashes(d: []u8) []u8 {
 
 // Is `path` a C source (its name ends in .c), or an assembly source (.s,
 // .S: a translation unit of a C program too, cfront.check_asm)?
-fn is_c_source(path: []u8) bool {
-    for p in g_c_named.items() {
+fn is_c_source(o: *Options, path: []u8) bool {
+    for p in o.c_named.items() {
         if u.str_eq(p, path) {
             return true;
         }
@@ -1342,7 +1347,7 @@ fn check_c_options(o: *mut Options) bool {
         dg.emit_fatal(o.json, "E9001", u.f1("--emit=%s takes one C source", o.emit));
         return false;
     }
-    if g_c_objects and not u.str_eq(o.emit, "exe") and not u.str_eq(o.emit, "lib") and not u.str_eq(o.emit, "shared") {
+    if o.c_objects and not u.str_eq(o.emit, "exe") and not u.str_eq(o.emit, "lib") and not u.str_eq(o.emit, "shared") {
         dg.emit_fatal(o.json, "E9001",
                       u.f1("--emit=%s takes a source: objects and libraries alone link into an executable, a static library (--emit=lib) or a shared library (--emit=shared)",
                            o.emit));
@@ -1438,11 +1443,11 @@ fn parse_options(o: *mut Options, args: [][]u8) bool {
         } else if u.str_eq(a, "--format=human") {
             o.json = false;
         } else if u.str_eq(a, "--warn=W0320") {
-            g_warn_undocumented = true;
+            o.warn_undocumented = true;
         } else if u.str_eq(a, "--warn=W0711") {
-            g_warn_lifetimes = true;  // (on by default; accepted as before)
+            o.warn_lifetimes = true;  // (on by default; accepted as before)
         } else if u.str_eq(a, "--no-warn=W0711") {
-            g_warn_lifetimes = false;
+            o.warn_lifetimes = false;
         } else if u.starts(a, "--std=") {
             o.std_dir = a[6..];
         } else if u.str_eq(a, "--function-sections") {
@@ -1455,10 +1460,10 @@ fn parse_options(o: *mut Options, args: [][]u8) bool {
             tg.g_unwind_tables = false;
         } else if u.str_eq(a, "--gc-sections") {
             nl.g_gc_sections = true;
-            g_gc_choice = 1;
+            o.gc_choice = 1;
         } else if u.str_eq(a, "--no-gc-sections") {
             nl.g_gc_sections = false;
-            g_gc_choice = 0;
+            o.gc_choice = 0;
         } else if u.str_eq(a, "--pic") {
             tg.g_pic = true;  // (code for a shared library: target.ax)
         } else if u.str_eq(a, "--macos-tls=platform") {
@@ -1498,11 +1503,11 @@ fn parse_options(o: *mut Options, args: [][]u8) bool {
                 o.link_inputs.push(p);
             }
         } else if u.starts(a, "--soname=") and (a.len > 9) {
-            g_soname = a[9..];
+            o.soname = a[9..];
         } else if u.starts(a, "--version-script=") and (a.len > 17) {
             el.g_version_script = a[17..];
         } else if u.str_eq(a, "--no-package") {
-            g_no_package = true;  // (axiom cc: objects alone are a C program, axiom.toml or not)
+            o.no_package = true;  // (axiom cc: objects alone are a C program, axiom.toml or not)
         } else if u.str_eq(a, "--allow-undefined") {
             el.g_allow_undefined = true;
         } else if u.str_eq(a, "--export-dynamic") {
@@ -1512,7 +1517,7 @@ fn parse_options(o: *mut Options, args: [][]u8) bool {
         } else if u.starts(a, "--c-source=") and (a.len > 11) {
             // (an input that is a C source whatever its name)
             let p = a[11..];
-            g_c_named.push(p);
+            o.c_named.push(p);
             if u.isnos(o.input) {
                 o.input = p;
             } else {
@@ -1551,9 +1556,9 @@ fn parse_options(o: *mut Options, args: [][]u8) bool {
             o.link_inputs.push(a);  // an object or library to link (linkin.ax)
         } else if u.isnos(o.input) {
             o.input = a;
-        } else if is_c_source(a) {
+        } else if is_c_source(o, a) {
             o.c_inputs.push(a);  // another translation unit of the program
-        } else if is_c_source(o.input) and is_ax_source(a) {
+        } else if is_c_source(o, o.input) and is_ax_source(a) {
             o.ax_links.push(a);  // an Axiom module of a C program
         } else {
             dg.emit_fatal(o.json, "E9001", u.f1("unexpected argument '%s'", a));
@@ -1850,9 +1855,9 @@ fn run_lsp(args: [][]u8) i32 {
 
 // The commands that compile: build, check, test, profile and ide.
 fn compile(args: [][]u8) i32 {
-    defer remove_cabi_unit();
-    defer remove_build_tmp_dir();
     let mut o = new_options(args[1]);
+    defer remove_cabi_unit(&mut o);
+    defer remove_build_tmp_dir(&mut o);
     cx.g_test_mode = o.testing;
     if not o.build and not u.str_eq(o.cmd, "check") and not o.ide_mode {
         usage();
@@ -1866,7 +1871,7 @@ fn compile(args: [][]u8) i32 {
     }
     let first_obj = objects_program(&o);
     if not u.isnos(first_obj) {
-        g_c_objects = true;
+        o.c_objects = true;
         o.input = first_obj;
     }
     let mut pkg_files = u.List.[[]u8].empty();
@@ -1896,7 +1901,7 @@ fn compile(args: [][]u8) i32 {
     if u.isnos(o.std_dir) {
         o.std_dir = find_std(args[0]);
     }
-    if is_c_source(o.input) and o.ide_mode {
+    if is_c_source(&o, o.input) and o.ide_mode {
         // (axiom lsp asks only about Axiom sources; nothing to answer here)
         return fatal(o.json, "E9001", u.f1("axiom ide answers about Axiom sources, and '%s' is a C source", o.input));
     }
@@ -1924,7 +1929,7 @@ fn compile(args: [][]u8) i32 {
     if o.build and not runtime_sources(&o, &mut pkg_files) {
         return 2;
     }
-    if has_c(&o) and u.str_eq(o.emit, "exe") and not o.c_freestanding and not g_c_lib_system {
+    if has_c(&o) and u.str_eq(o.emit, "exe") and not o.c_freestanding and not o.c_lib_system {
         // the C library's run-time layer (c_library)
         let rt = u.cat2(c_dir(o.std_dir), "/rt");
         let start = pkg_files.len;
@@ -1947,10 +1952,10 @@ fn compile(args: [][]u8) i32 {
     }
     let so = sema.SemaOptions.{ std_dir: o.std_dir, extra_files: pkg_files.items() };
     let mut ok = sema.run(o.input, &so);
-    if g_warn_undocumented {
+    if o.warn_undocumented {
         doc.warn_undocumented();
     }
-    if g_warn_lifetimes {
+    if o.warn_lifetimes {
         lifetime.warn_lifetimes();
     }
     u.phase("parse and check");
@@ -1961,17 +1966,17 @@ fn compile(args: [][]u8) i32 {
     if ok and not load_link_inputs(&mut o) {
         return 1;
     }
-    if ok and not cabi_unit(&o) {
+    if ok and not cabi_unit(&mut o) {
         return 1;
     }
-    if ok and (has_c(&o) or (g_cabi_path.len > 0)) {
+    if ok and (has_c(&o) or (o.cabi_path.len > 0)) {
         // C units beside the Axiom program (or objects that are C's) (after the header, which they
         // may include)
         let mut c = u.new.[cop.COptions]();
         if not c_options(&o, c) {
             return 2;
         }
-        ok = check_c_units(&o, c, true);
+        ok = check_c_units(&mut o, c, true);
         o.units_mode = 0;  // (the units join the program's module)
     }
     if not ok or not o.build {
@@ -1997,7 +2002,7 @@ fn build_c(o: *mut Options, c: *cop.COptions) i32 {
         return fatal(o.json, "E9001", u.f1("axiom %s does not take a C source", o.cmd));
     }
     let mut ok = true;
-    if not g_c_objects {
+    if not o.c_objects {
         ok = check_unit(o.input, c);
     }
     for k in 0..o.c_inputs.len {
@@ -2012,9 +2017,9 @@ fn build_c(o: *mut Options, c: *cop.COptions) i32 {
         ok = c_library(o, c, &mut lib_modules);
     }
     if ok {
-        ok = cfront.link_check(o.build and exe and not g_c_objects);
+        ok = cfront.link_check(o.build and exe and not o.c_objects);
     }
-    if ok and g_c_objects and o.build and exe and not cfront.has_main() {
+    if ok and o.c_objects and o.build and exe and not cfront.has_main() {
         dg.emit_fatal(o.json, "C3063", "the program has no function main (no object or library given defines one)");
         return 1;
     }
@@ -2026,7 +2031,7 @@ fn build_c(o: *mut Options, c: *cop.COptions) i32 {
         return 1;
     }
     let shared = u.str_eq(o.emit, "shared");
-    if shared and not g_c_lib_system and not o.c_freestanding {
+    if shared and not o.c_lib_system and not o.c_freestanding {
         return fatal(o.json, "E9001",
                      "--emit=shared takes C units with --c-lib=system or --c-freestanding (the compiler's C library, and the runtime it needs, are an executable's)");
     }
@@ -2034,7 +2039,7 @@ fn build_c(o: *mut Options, c: *cop.COptions) i32 {
         return fatal(o.json, "E9001", "--emit=shared takes C units alone (the Axiom runtime is an executable's)");
     }
     let object = (not exe and not cfront.has_main()) or shared;
-    g_c_object = object;
+    o.c_object = object;
     cgm.g_bare_object = object and (o.ax_links.len == 0);
     let start = u.f2("%s/internal/runtime/%s", o.std_dir, u.pick(object, "c_object.ax", "c_start.ax"));
     if not u.file_exists(start) {
@@ -2086,8 +2091,8 @@ fn build_c(o: *mut Options, c: *cop.COptions) i32 {
 // as a unit's (with the arguments, the constructors, and exit with main's
 // value). A unit's main and an object's, or two objects', are C3064. False
 // after an error (reported).
-fn object_main(o: *Options, c: *cop.COptions) bool {
-    if not g_own_inputs {
+fn object_main(o: *mut Options, c: *cop.COptions) bool {
+    if not o.own_inputs {
         return true;
     }
     let m = linkin.find_main();
@@ -2116,8 +2121,8 @@ fn object_main(o: *Options, c: *cop.COptions) bool {
                            m.second));
         return false;
     }
-    g_obj_main = linkin.take_main(m);
-    cfront.set_object_main(g_obj_main, m.nargs, m.kind == linkin.MAIN_START, c);
+    o.obj_main = linkin.take_main(m);
+    cfront.set_object_main(o.obj_main, m.nargs, m.kind == linkin.MAIN_START, c);
     return true;
 }
 
@@ -2141,15 +2146,15 @@ fn has_rt(ps: *u.List.[[]u8], name: []u8) bool {
 // (into *modules) as a library's, whose exports are generated only when
 // referred to (codegen.ax: lazy_export). Either directory may be absent.
 // False after an error (reported).
-fn c_library(o: *Options, c: *cop.COptions, modules: *mut u.List.[[]u8]) bool {
+fn c_library(o: *mut Options, c: *cop.COptions, modules: *mut u.List.[[]u8]) bool {
     let ok = c_library_units(o, c);
-    if o.c_freestanding or g_c_lib_system {
+    if o.c_freestanding or o.c_lib_system {
         return ok;
     }
     let rt = u.cat2(c_dir(o.std_dir), "/rt");
     let start = modules.len;
-    for k in 0..g_rt_needed.len {
-        modules.push(g_rt_needed.get(k));
+    for k in 0..o.rt_needed.len {
+        modules.push(o.rt_needed.get(k));
     }
     if modules.len > start {
         let r = u.real_path(rt);
@@ -2165,8 +2170,8 @@ fn c_library(o: *Options, c: *cop.COptions, modules: *mut u.List.[[]u8]) bool {
 fn link_refs(o: *Options, ext: *mut u.List.[[]u8]) void {
     let mut roots = u.List.[[]u8].empty();
     cfront.all_refs(&mut roots);
-    if g_obj_main.len > 0 {
-        roots.push(g_obj_main);  // (the start-up's call: an archive member's main)
+    if o.obj_main.len > 0 {
+        roots.push(o.obj_main);  // (the start-up's call: an archive member's main)
     }
     extern_c_names(o, &mut roots);
     linkin.refs(roots.items(), ext);
@@ -2181,17 +2186,17 @@ fn link_refs(o: *Options, ext: *mut u.List.[[]u8]) void {
 // too. The run-time modules (<std>/c/rt/) whose exports are used are
 // recorded in g_rt_needed (c_library adds them). False after an error
 // (reported).
-fn c_library_units(o: *Options, c: *cop.COptions) bool {
+fn c_library_units(o: *mut Options, c: *cop.COptions) bool {
     let mut ok = true;
     let lo = cfront.lib_options(c);
-    g_rt_needed = u.List.[[]u8].empty();
-    if not has_c(o) and not is_c_source(o.input) {
+    o.rt_needed = u.List.[[]u8].empty();
+    if not has_c(o) and not is_c_source(o, o.input) {
         // (only the wrappers of C functions with structures by value:
         // what the code generators call by name, as for a freestanding
         // program)
         return c_string_units(o, lo);
     }
-    if g_c_lib_system {
+    if o.c_lib_system {
         // the system's C library is the program's: none of this one (what
         // the objects linked with the program refer to is the system's,
         // or the program's units', which keep it)
@@ -2210,7 +2215,7 @@ fn c_library_units(o: *Options, c: *cop.COptions) bool {
             ok = cfront.check(srcs.get(k), lo, true) and ok;
         }
         let rt = u.cat2(c_dir(o.std_dir), "/rt");
-        all_rt_modules(rt, true, &mut g_rt_needed);
+        all_rt_modules(rt, true, &mut o.rt_needed);
         return ok;
     }
     // the index: "D name path" (path, under <std>/c/, defines name) and
@@ -2271,7 +2276,7 @@ fn c_library_units(o: *Options, c: *cop.COptions) bool {
         }
         // and what the program's Axiom modules declare in extern "C" blocks
         extern_c_names(o, &mut work);
-        if not is_c_source(o.input) {
+        if not is_c_source(o, o.input) {
             // (an Axiom program's main runs exit's handlers when it returns;
             // a test binary flushes the streams after each test)
             work.push("__axc_exit_handlers");
@@ -2309,7 +2314,7 @@ fn c_library_units(o: *Options, c: *cop.COptions) bool {
             if o.c_freestanding {
                 continue;
             }
-            g_rt_needed.push(u.f2("%s/%s", c_dir(o.std_dir), rt_stand_in(path, &alts)));
+            o.rt_needed.push(u.f2("%s/%s", c_dir(o.std_dir), rt_stand_in(path, &alts)));
             for q in 0..needs.len / 2 {
                 if u.str_eq(needs.get(2 * q), path) {
                     work.push(needs.get(2 * q + 1));
@@ -2403,7 +2408,7 @@ fn threads_named(o: *Options) bool {
         srcs.push(o.c_inputs.get(k));
     }
     for k in 0..srcs.len {
-        if not is_c_source(srcs.get(k)) or cfront.is_asm_source(srcs.get(k)) {
+        if not is_c_source(o, srcs.get(k)) or cfront.is_asm_source(srcs.get(k)) {
             continue;
         }
         let t = u.read_file(srcs.get(k));
@@ -2420,7 +2425,6 @@ fn threads_named(o: *Options) bool {
 }
 
 // The run-time modules of the C library that the units use (c_library_units).
-let mut g_rt_needed: u.List.[[]u8] = u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 };
 
 // The names that the extern "C" blocks of the program's own Axiom modules
 // declare (the C library's functions they may call): of the Axiom program
@@ -2474,8 +2478,8 @@ fn extern_c_names(o: *Options, out: *mut u.List.[[]u8]) void {
 // or -l libraries, whose code could refer to anything) is stripped of what
 // the units define and nothing reaches (c/cstrip.ax).
 fn set_strip(o: *Options) void {
-    cx.g_strip = u.str_eq(o.emit, "exe") and (((o.link_inputs.len == 0) and (o.link_flags.len == 0)) or g_own_inputs);
-    if el.g_export_dynamic and g_c_lib_system {
+    cx.g_strip = u.str_eq(o.emit, "exe") and (((o.link_inputs.len == 0) and (o.link_flags.len == 0)) or o.own_inputs);
+    if el.g_export_dynamic and o.c_lib_system {
         cx.g_strip = false;  // (--export-dynamic: every definition, for the libraries the program loads)
     }
     // (code the platform's compilers made may be linked with the program's,
@@ -2483,7 +2487,7 @@ fn set_strip(o: *Options) void {
     // are not lock-free use the standard out-of-line interface, whose
     // definitions here such code then shares, c/cgen_atomic.ax; ours keeps
     // them as what the objects refer to, c/cstrip.ax)
-    cga.g_outline = not cx.g_strip or g_own_inputs;
+    cga.g_outline = not cx.g_strip or o.own_inputs;
     cga.g_outline_exe = u.str_eq(o.emit, "exe") and cga.g_outline;
 }
 
@@ -2492,14 +2496,14 @@ fn set_strip(o: *Options) void {
 // The C library's units come after them (c_library: its run-time modules
 // are already in the program, lib_modules). False after an error
 // (reported).
-fn check_c_units(o: *Options, c: *cop.COptions, lib_modules: bool) bool {
+fn check_c_units(o: *mut Options, c: *cop.COptions, lib_modules: bool) bool {
     let mut ok = true;
     for k in 0..o.c_inputs.len {
         ok = check_unit(o.c_inputs.get(k), c) and ok;
     }
-    if g_cabi_path.len > 0 {
+    if o.cabi_path.len > 0 {
         // (the wrappers of the C functions with structures by value: C17)
-        ok = cfront.check(g_cabi_path, cfront.lib_options(c), false) and ok;
+        ok = cfront.check(o.cabi_path, cfront.lib_options(c), false) and ok;
     }
     if ok and u.str_eq(o.emit, "exe") {
         ok = c_library_units(o, c);
@@ -2552,7 +2556,7 @@ fn set_emit(o: *mut Options, final_link: bool) bool {
         isel.g_comdat = true;  // (link-once definitions in COMDAT groups)
         cfront.set_object_output(true);
         be.g_native_format = true;
-        be.g_stubs = not ty.g_target.is_wasm and (tg.g_os == tg.OS_LINUX) and not g_c_object;
+        be.g_stubs = not ty.g_target.is_wasm and (tg.g_os == tg.OS_LINUX) and not o.c_object;
     } else if u.str_eq(o.emit, "ir") {
         co.emit = cx.EMIT_IR;
     } else if u.str_eq(o.emit, "asm") {
@@ -2583,7 +2587,7 @@ fn private_output(o: *mut Options, final_link: bool, wext: []u8) bool {
             if not u.isnos(o.out) {  // -o names the folded output too
                 o.folded_path = o.out;
             } else {
-                o.folded_path = u.cat2(strip_ph(u.basename(o.input)), ".folded");
+                o.folded_path = u.cat2(strip_ph(o, u.basename(o.input)), ".folded");
             }
         }
     }
@@ -2633,7 +2637,7 @@ fn build_program(o: *mut Options) i32 {
         } else {
             ext = wext;
         }
-        o.out = u.cat2(strip_ph(u.basename(o.input)), ext);
+        o.out = u.cat2(strip_ph(o, u.basename(o.input)), ext);
         if (u.str_eq(o.emit, "lib") or u.str_eq(o.emit, "shared")) and not tg.is_windows() {
             o.out = u.cat2("lib", o.out);
         }
@@ -2724,7 +2728,7 @@ fn build_program(o: *mut Options) i32 {
 fn link_shared(o: *Options, objpath: []u8) i32 {
     let mut paths = u.List.[[]u8].empty();
     for k in 0..o.link_inputs.len {
-        if not is_ax_source(o.link_inputs.get(k)) and not is_c_source(o.link_inputs.get(k)) {
+        if not is_ax_source(o.link_inputs.get(k)) and not is_c_source(o, o.link_inputs.get(k)) {
             paths.push(o.link_inputs.get(k));
         }
     }
@@ -2746,7 +2750,7 @@ fn link_shared(o: *Options, objpath: []u8) i32 {
     for k in 0..linkin.g_names.len {
         names.push(linkin.g_names.get(k));
     }
-    if g_c_lib_system {
+    if o.c_lib_system {
         names.push("c");
     }
     el.g_members = linkin.g_members;
@@ -2773,7 +2777,7 @@ fn link_shared(o: *Options, objpath: []u8) i32 {
     el.g_shlibs = linkin.g_shlibs;
     el.g_search_dirs = linkin.g_dirs;
     el.g_c_lib_axiom = false;
-    el.g_soname = u.pick(g_soname.len > 0, g_soname, u.basename(o.out));
+    el.g_soname = u.pick(o.soname.len > 0, o.soname, u.basename(o.out));
     if el.link_shared(os.items(), ob.machine, names.items(), o.out) != 0 {
         return fatal(o.json, "E9004", "linking failed");
     }
@@ -2789,7 +2793,7 @@ fn write_library(o: *Options, objpath: []u8) i32 {
     let mut members = u.List.[ar.Member].empty();
     let mut syms = u.List.[[][]u8].empty();
     let mut paths = u.List.[[]u8].empty();
-    if not g_c_objects {
+    if not o.c_objects {
         paths.push(objpath);  // (objects alone: theirs, and nothing of the build's)
     }
     for k in 0..o.link_inputs.len {
@@ -2806,8 +2810,8 @@ fn write_library(o: *Options, objpath: []u8) i32 {
             return fatal(o.json, "E9004", u.f1("cannot read %s", paths.get(k)));
         }
         let mut name = u.basename(paths.get(k));
-        if (k == 0) and not g_c_objects {
-            name = u.cat2(strip_ph(u.basename(o.input)), u.pick(tg.is_windows(), ".obj", ".o"));
+        if (k == 0) and not o.c_objects {
+            name = u.cat2(strip_ph(o, u.basename(o.input)), u.pick(tg.is_windows(), ".obj", ".o"));
         }
         members.push(ar.Member.{ name: name, data: d });
         syms.push(defined_names(d));
@@ -2870,7 +2874,7 @@ fn generate(o: *mut Options, objpath: []u8, final_link: bool, unit_objs: *mut u.
     if separate {
         isel.g_function_sections = true;
         isel.g_data_sections = true;
-        if g_gc_choice < 0 {
+        if o.gc_choice < 0 {
             nl.g_gc_sections = true;
         }
     }
@@ -2905,7 +2909,7 @@ fn generate(o: *mut Options, objpath: []u8, final_link: bool, unit_objs: *mut u.
     }
     // (C code and libraries are linked by the system's linker, which would
     // see the internal symbols of the parts' objects as global)
-    be.g_parts = final_link and not separate and (((n_user_inputs == 0) and (o.link_flags.len == 0)) or g_own_inputs);
+    be.g_parts = final_link and not separate and (((n_user_inputs == 0) and (o.link_flags.len == 0)) or o.own_inputs);
     if not separate and not cgm.codegen_program(co) {
         dg.emit(o.json, o.json);
         if final_link {
@@ -2927,23 +2931,23 @@ fn link(o: *mut Options, objpath: []u8, n_user_inputs: usize, unit_objs: [][]u8)
     let no_c = (n_user_inputs == 0) and (o.link_flags.len == 0);
     let own_link = no_c and (cx.g_link_libs.len == 0);
     let mut native_own = false;
-    if g_own_inputs and ty.g_target.is_wasm {
+    if o.own_inputs and ty.g_target.is_wasm {
         // our own linker, with the WebAssembly objects and archives read
         rc = link_wasm(objpath, unit_objs, o.out);
-        for k in 0..g_cc_objs.len {
-            _ = u.unlink(u.cz(g_cc_objs.get(k)));
+        for k in 0..o.cc_objs.len {
+            _ = u.unlink(u.cz(o.cc_objs.get(k)));
         }
         native_own = true;
-    } else if g_own_inputs {
+    } else if o.own_inputs {
         // our own linker, with the objects and libraries read (linkin.ax)
         el.g_members = linkin.g_members;
         el.g_shlibs = linkin.g_shlibs;
         el.g_search_dirs = linkin.g_dirs;
-        el.g_c_lib_axiom = not g_c_lib_system and not o.c_freestanding;
+        el.g_c_lib_axiom = not o.c_lib_system and not o.c_freestanding;
         rc = link_native(objpath, unit_objs, o.out);
         native_own = rc != el.LINK_FALLBACK;
-        for k in 0..g_cc_objs.len {
-            _ = u.unlink(u.cz(g_cc_objs.get(k)));
+        for k in 0..o.cc_objs.len {
+            _ = u.unlink(u.cz(o.cc_objs.get(k)));
         }
     } else if tg.g_os != tg.OS_LINUX {
         // (extern "C" "name" blocks name DLLs on Windows, which plink.ax
