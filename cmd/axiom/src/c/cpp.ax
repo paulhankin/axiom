@@ -170,42 +170,58 @@ pub let mut g_deps_out: []u8 = "";
 pub let mut g_deps_targets: u.List.[[]u8] = u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 };
 pub let mut g_deps_phony: bool = false;
 pub let mut g_deps_no_system: bool = false;
-// (the unit's files so far, and those seen: interned paths)
-let mut g_deps: u.List.[[]u8] = u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 };
-let mut g_deps_seen: u.SymMap.[i32] = u.SymMap.[i32].{
-    keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut i32, 0), cap: 0, len: 0 };
-// (recording: the unit is the program's, and dependencies are asked for)
-let mut g_deps_on: bool = false;
+// Internal preprocessor state across cpp*.ax parts.
+struct CppState {
+    deps: u.List.[[]u8],
+    deps_seen: u.SymMap.[i32],
+    deps_on: bool,
+    last: ?*mut PP,
+    away: u.SymMap.[i32],
+    inc: u.Span,
+    inc_line: i32,
+    date: []u8,
+    time: []u8,
+    target_from: u32,
+    builtin_file: i32,
+    is_asm: bool,
+    asm_out: u.List.[lx.PTok],
+    asm_file: i32,
+}
+
+let mut CS: CppState = CppState.{
+    deps: u.List.[[]u8].{ data: @ptr_from_int(*mut []u8, 0), len: 0, cap: 0 },
+    deps_seen: u.SymMap.[i32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut i32, 0), cap: 0, len: 0 },
+    deps_on: false,
+    last: .none,
+    away: u.SymMap.[i32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut i32, 0), cap: 0, len: 0 },
+    inc: u.Span.{ file: -1, start: 0, end: 0 },
+    inc_line: 0,
+    date: "",
+    time: "",
+    target_from: 0,
+    builtin_file: -1,
+    is_asm: false,
+    asm_out: u.List.[lx.PTok].{ data: @ptr_from_int(*mut lx.PTok, 0), len: 0, cap: 0 },
+    asm_file: 0,
+};
 
 /// Is the unit preprocessed next a library's (cc.check)? Its macros are
 /// not described (-g).
 pub let mut g_lib_unit: bool = false;
 
 // The preprocessor of the last unit preprocessed (for macros_text).
-let mut g_last: ?*mut PP = .none;
 
 // The names whose macro of the system's headers the program has used
 // (keyword_away: one warning each).
-let mut g_away: u.SymMap.[i32] = u.SymMap.[i32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut i32, 0),
-                                                  cap: 0, len: 0 };
 
 // (-g: the #include whose file push_file starts next: its line, 0: none)
-let mut INC: u.Span = u.Span.{ file: -1, start: 0, end: 0 };
-let mut INC_LINE: i32 = 0;
 
 // The build's date (else time) for __DATE__ and __TIME__: taken once.
-let mut g_date: []u8 = "";
-let mut g_time: []u8 = "";
 
 // Where in the text of the predefined macros the target's begin
 // (predefined_text), and that text's file.
-let mut g_target_from: u32 = 0;
-let mut g_builtin_file: i32 = -1;
 
 // (preprocess_asm's: the preprocessing tokens, not converted, and the file)
-let mut g_asm: bool = false;
-let mut g_asm_out: u.List.[lx.PTok] = u.List.[lx.PTok].{ data: @ptr_from_int(*mut lx.PTok, 0), len: 0, cap: 0 };
-let mut g_asm_file: i32 = 0;
 
 // -----------------------------------------------------------------------------
 // Tokens and lists
@@ -396,22 +412,22 @@ pub fn preprocess_asm(path: []u8, o: *co.COptions) []u8 {
     o2.defines = ds.items();
     let oo = u.new.[co.COptions]();
     oo.* = o2;
-    g_asm = true;
+    CS.is_asm = true;
     lx.wasm_comments = tg.is_wasm();
     let toks = preprocess(path, oo);
     lx.wasm_comments = false;
-    g_asm = false;
+    CS.is_asm = false;
     _ = toks;
     let mut b = u.Buf.init();
     let mut line: i32 = 1;
     let mut first = true;
-    for &t in g_asm_out.items() {
+    for &t in CS.asm_out.items() {
         if t.kind == lx.PK_EOF {
             break;
         }
         if t.bol and not first {
             let lc = u.span_linecol(t.span);
-            if (t.span.file == g_asm_file) and not t.exp and (lc.sl > line) {
+            if (t.span.file == CS.asm_file) and not t.exp and (lc.sl > line) {
                 while line < lc.sl {
                     b.c('\n');
                     line += 1;
@@ -422,7 +438,7 @@ pub fn preprocess_asm(path: []u8, o: *co.COptions) []u8 {
             }
         } else if t.bol and first {
             let lc = u.span_linecol(t.span);
-            while (t.span.file == g_asm_file) and (line < lc.sl) {
+            while (t.span.file == CS.asm_file) and (line < lc.sl) {
                 b.c('\n');
                 line += 1;
             }
@@ -433,14 +449,14 @@ pub fn preprocess_asm(path: []u8, o: *co.COptions) []u8 {
         b.s(t.text);
     }
     b.c('\n');
-    g_asm_out.deinit();
-    g_asm_out = u.List.[lx.PTok].empty();
+    CS.asm_out.deinit();
+    CS.asm_out = u.List.[lx.PTok].empty();
     return b.done();
 }
 
 /// The file preprocess_asm read last (its id in u.g_files).
 pub fn asm_file_id() i32 {
-    return g_asm_file;
+    return CS.asm_file;
 }
 
 /// The macros defined at the end of the unit preprocessed last, one
@@ -448,7 +464,7 @@ pub fn asm_file_id() i32 {
 /// unit's (not those the preprocessor itself replaces, __LINE__ ...).
 pub fn macros_text() []u8 {
     let mut lines = u.List.[[]u8].empty();
-    let P = g_last ?? return "";
+    let P = CS.last ?? return "";
     let ks = @slice_from_ptr(P.macros.keys, P.macros.cap);
     let vs = @slice_from_ptr(P.macros.vals, P.macros.cap);
     for k in 0..P.macros.cap {
@@ -501,13 +517,13 @@ pub fn preprocess(path: []u8, o: *co.COptions) u.List.[ct.Token] {
     let mut toks = u.List.[ct.Token].empty();
     let P = u.new.[PP]();
     P.o = o;
-    g_last = P;
+    CS.last = P;
     begin_deps();
-    g_away = u.SymMap.[i32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut i32, 0), cap: 0, len: 0 };
-    P.asm_ = g_asm;
+    CS.away = u.SymMap.[i32].{ keys: @ptr_from_int(*mut usize, 0), vals: @ptr_from_int(*mut i32, 0), cap: 0, len: 0 };
+    P.asm_ = CS.is_asm;
     // (-g: the program's own units' macros, not the C library's)
-    P.mac = (tg.g_debug == tg.DEBUG_FULL) and tg.g_debug_macros and not g_asm and not g_lib_unit;
-    INC_LINE = 0;
+    P.mac = (tg.g_debug == tg.DEBUG_FULL) and tg.g_debug_macros and not CS.is_asm and not g_lib_unit;
+    CS.inc_line = 0;
     let mac0 = u.g_macros.len;
     P.eof_tok = lx.mktok(lx.PK_EOF, 0, "", u.mkspan(0, 0, 0));
     P.eof_tok.bol = true;
@@ -550,7 +566,7 @@ pub fn preprocess(path: []u8, o: *co.COptions) u.List.[ct.Token] {
     add_builtin(P, "__TIME__", B_TIME);
     // the predefined macros, then -D and -U
     let bf = text_file("<built-in>", predefined_text(P));
-    g_builtin_file = bf.id;
+    CS.builtin_file = bf.id;
     push_file(P, bf, "<built-in>");
     run_file(P);
     _ = P.files.pop();
@@ -633,8 +649,8 @@ pub fn preprocess(path: []u8, o: *co.COptions) u.List.[ct.Token] {
     P.out.push(e);
     if P.asm_ {
         // (assembly: its tokens as they are)
-        g_asm_out = P.out;
-        g_asm_file = sf.id;
+        CS.asm_out = P.out;
+        CS.asm_file = sf.id;
         P.out = u.List.[lx.PTok].empty();
         return toks;
     }
