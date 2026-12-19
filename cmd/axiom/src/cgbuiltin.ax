@@ -448,6 +448,81 @@ fn gen_conversion_builtin(e: *mut ast.Expr, id: ast.BuiltinId, rt: *mut ast.Type
     return builtin_missing(e);
 }
 
+// @mem_eq of n bytes at x and y, when `same` (the lengths are equal: nothing
+// is read when they are not). 16 bytes at a time while more than 16 are
+// left, then the last 16 (which may overlap the ones before); below 16, two
+// loads of 8 or of 4 bytes, the first and the last of the range, and below
+// 4 the first byte, the middle one and the last. A known length leaves its
+// case alone.
+fn mem_eq_differ(t: *mut ir.Ty, x: *mut ir.Value, y: *mut ir.Value, off: *mut ir.Value) *mut ir.Value {
+    let a = cx.ld(t, cx.gep1(cx.T_i8, x, off));
+    cgrt.set_align(a, 1);
+    let b = cx.ld(t, cx.gep1(cx.T_i8, y, off));
+    cgrt.set_align(b, 1);
+    if t.kind != ir.T_VEC {
+        return cx.icmp(ir.IntNE, a, b);
+    }
+    let mut aargs: [1]*mut ir.Value = [cx.b_xor(a, b)];  // (any bit set: they differ)
+    return ir.intr(cx.B, ir.IN_ANYTRUE, cx.T_i1, aargs[..]);
+}
+
+fn mem_eq(x: *mut ir.Value, y: *mut ir.Value, same: *mut ir.Value, n: *mut ir.Value) *mut ir.Value {
+    let res = cgrt.alloca_in_entry(cx.T_i1, "eq".ptr);
+    let iv = cgrt.alloca_in_entry(cx.T_isz, "i".ptr);
+    _ = cx.st(same, res);
+    _ = cx.st(cx.usz(0), iv);
+    let sized = cx.new_bb("memeq.sized".ptr);
+    let big = cx.new_bb("memeq.big".ptr);
+    let cond = cx.new_bb("memeq.cond".ptr);
+    let body = cx.new_bb("memeq.body".ptr);
+    let last = cx.new_bb("memeq.last".ptr);
+    let small = cx.new_bb("memeq.small".ptr);
+    let w8 = cx.new_bb("memeq.w8".ptr);
+    let lt8 = cx.new_bb("memeq.lt8".ptr);
+    let w4 = cx.new_bb("memeq.w4".ptr);
+    let lt4 = cx.new_bb("memeq.lt4".ptr);
+    let w1 = cx.new_bb("memeq.w1".ptr);
+    let neq = cx.new_bb("memeq.ne".ptr);
+    let end = cx.new_bb("memeq.end".ptr);
+    let v16 = ir.t_vec(cx.T_i8, 16);
+    cx.condbr(same, sized, end);
+    cx.at_end(sized);
+    cx.condbr(cx.icmp(ir.IntUGE, n, cx.usz(16)), big, small);
+    cx.at_end(big);
+    let tail = cx.b_sub(n, cx.usz(16));
+    cx.br(cond);
+    cx.at_end(cond);
+    let i = cx.ld(cx.T_isz, iv);
+    cx.condbr(cx.icmp(ir.IntULT, i, tail), body, last);
+    cx.at_end(body);
+    let d = mem_eq_differ(v16, x, y, i);
+    _ = cx.st(cx.b_add(i, cx.usz(16)), iv);
+    cx.condbr(d, neq, cond);
+    cx.at_end(last);
+    cx.condbr(mem_eq_differ(v16, x, y, tail), neq, end);
+    cx.at_end(small);
+    cx.condbr(cx.icmp(ir.IntUGE, n, cx.usz(8)), w8, lt8);
+    cx.at_end(w8);
+    let d8 = mem_eq_differ(cx.T_i64, x, y, cx.b_sub(n, cx.usz(8)));  // (right to left, as in the C implementation)
+    cx.condbr(cx.b_or(mem_eq_differ(cx.T_i64, x, y, cx.usz(0)), d8), neq, end);
+    cx.at_end(lt8);
+    cx.condbr(cx.icmp(ir.IntUGE, n, cx.usz(4)), w4, lt4);
+    cx.at_end(w4);
+    let d4 = mem_eq_differ(cx.T_i32, x, y, cx.b_sub(n, cx.usz(4)));
+    cx.condbr(cx.b_or(mem_eq_differ(cx.T_i32, x, y, cx.usz(0)), d4), neq, end);
+    cx.at_end(lt4);
+    cx.condbr(cx.icmp(ir.IntEQ, n, cx.usz(0)), end, w1);
+    cx.at_end(w1);
+    let dl = mem_eq_differ(cx.T_i8, x, y, cx.b_sub(n, cx.usz(1)));
+    let dm = mem_eq_differ(cx.T_i8, x, y, ir.binop(cx.B, ir.OP_LSHR, n, cx.usz(1)));
+    cx.condbr(cx.b_or(cx.b_or(mem_eq_differ(cx.T_i8, x, y, cx.usz(0)), dm), dl), neq, end);
+    cx.at_end(neq);
+    _ = cx.st(ir.cint(cx.T_i1, 0), res);
+    cx.br(end);
+    cx.at_end(end);
+    return cx.ld(cx.T_i1, res);
+}
+
 // @mem_copy ... @prefetch: memory.
 fn gen_memory_builtin(e: *mut ast.Expr, id: ast.BuiltinId, rt: *mut ast.Type) *mut ir.Value {
     if id == ast.BI_MEM_COPY {
@@ -503,30 +578,7 @@ fn gen_memory_builtin(e: *mut ast.Expr, id: ast.BuiltinId, rt: *mut ast.Type) *m
         let bytes = cx.b_mul(xl, cx.usz(ty.type_size(stt.elem)));
         asan_check_slice(x, stt.elem);
         asan_check_slice(y, cx.ct(barg(e, 1).ty).elem);
-        let res = cgrt.alloca_in_entry(cx.T_i1, "eq".ptr);
-        let iv = cgrt.alloca_in_entry(cx.T_isz, "i".ptr);
-        _ = cx.st(cx.icmp(ir.IntEQ, xl, yl), res);
-        _ = cx.st(cx.usz(0), iv);
-        let cond = cx.new_bb("memeq.cond".ptr);
-        let body = cx.new_bb("memeq.body".ptr);
-        let neq = cx.new_bb("memeq.ne".ptr);
-        let end = cx.new_bb("memeq.end".ptr);
-        cx.br(cond);
-        cx.at_end(cond);
-        let i = cx.ld(cx.T_isz, iv);
-        let lt = cx.icmp(ir.IntULT, i, bytes);  // (right to left, as in the C implementation)
-        let more = cx.b_and(cx.ld(cx.T_i1, res), lt);
-        cx.condbr(more, body, end);
-        cx.at_end(body);
-        let bx = cx.ld(cx.T_i8, cx.gep1(cx.T_i8, xp, i));
-        let by = cx.ld(cx.T_i8, cx.gep1(cx.T_i8, yp, i));
-        _ = cx.st(cx.b_add(i, cx.usz(1)), iv);
-        cx.condbr(cx.icmp(ir.IntEQ, bx, by), cond, neq);
-        cx.at_end(neq);
-        _ = cx.st(ir.cint(cx.T_i1, 0), res);
-        cx.br(end);
-        cx.at_end(end);
-        return cx.ld(cx.T_i1, res);
+        return mem_eq(xp, yp, cx.icmp(ir.IntEQ, xl, yl), bytes);
     }
     if id == ast.BI_SWAP {
         let pt = cx.ct(barg(e, 0).ty);
