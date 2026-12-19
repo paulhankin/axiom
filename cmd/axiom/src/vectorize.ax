@@ -15,7 +15,9 @@
 //
 // with every load and the store (at most one) at dst0 + t * |T| for the
 // iteration t (idioms.ax: sequence), all of one element type T (integers of
-// 8 to 64 bits, f32, f64), and no other memory access, call or trap. The
+// 8 to 64 bits, f32, f64; or i32 and f32 together, with the conversions
+// between them lane by lane: int to float, and float to int saturating),
+// and no other memory access, call or trap. The
 // reductions are integer +, -, *, &, |, ^ and min / max (a select of a
 // comparison of acc with the element): associative and commutative modulo
 // 2^w, so their lanes may be summed in any order. Floating-point reductions
@@ -34,12 +36,15 @@
 // apart, are safe, as each chunk is loaded before it is stored), unless C's
 // restrict says the two are apart (ir.restrict_apart, ir.restrict_tagged).
 //
-// Searches (search_loop): a loop that leaves when an element equals (or
-// differs from) an invariant,
+// Searches (search_loop): a loop that leaves when a comparison of an element
+// with an invariant holds (equal, different, or an order's),
 //
 //     H: i = phi ...;  condbr (i <cmp> end) -> T, done
-//     T: x = load T, src(t);  condbr (x == c) -> found, L
+//     T: x = load T, src(t);  condbr (x <cmp> c) -> found, L
 //     L: (the steps);  br H
+//
+// or of the element with an invariant added or subtracted first (a range's
+// test, (x - lo) <u n: adjusted_elem),
 //
 // first runs over the aligned vectors (of 16 bytes, or with AVX2 32) that hold the elements:
 // a vector compare and any-true per vector, until one has a match or the
@@ -87,7 +92,8 @@
 //     T: x = load T, src(t);  n' = (x <cmp> k) ? n + 1 : n     (wrapping: a select,
 //        or n + zext(x <cmp> k); with H, the whole loop)
 //
-// or, checked, the step in a block of its own, entered when the comparison
+// (x here too the element or one adjusted, a range's test), or, checked,
+// the step in a block of its own, entered when the comparison
 // holds, with its test (n <= a constant: the step does not overflow) and
 // the trap. The vector loop sums the comparison's lanes, each one or zero,
 // in lanes of 64 bits. Checked, the last of the steps is from s0 + count - 1:
@@ -297,6 +303,43 @@ fn lane_value(lp: *Lp, v: *mut ir.Value) bool {
     return in_list(&lp.loads, v) or in_list(&lp.vals, v);
 }
 
+// Is x a type the lanes of loop lp may have: its lane type, or with lanes
+// of 32 bits the other of i32 and f32 (a conversion's: lane_op)?
+fn lane_ty(lp: *Lp, x: *ir.Ty) bool {
+    let t = lp.t;
+    if x == t {
+        return true;
+    }
+    return (t.bits == 32) and (x.bits == 32) and ((x.kind == ir.T_INT) or (x.kind == ir.T_FLOAT)) and
+           ((t.kind == ir.T_INT) or (t.kind == ir.T_FLOAT));
+}
+
+// Is e the element ld of a search or a count, or the element with an
+// invariant added to or subtracted from it in block tb (a range's test:
+// (x - lo) <u n)? op is then the operation (0: the element itself) and k
+// its invariant.
+fn adjusted_elem(e: *mut ir.Value, ld: *mut ir.Value, tb: *mut ir.Block, tag: i64, op: *mut i32,
+                 k: *mut *mut ir.Value) bool {
+    op.* = 0;
+    if e == ld {
+        return true;
+    }
+    if (not ir.is_op(e, ir.OP_ADD) and not ir.is_op(e, ir.OP_SUB)) or (e.blk != tb) or (e.ty != ld.ty) {
+        return false;
+    }
+    if (e.a == ld) and idm.invariant(e.b, tag) {
+        op.* = e.op;
+        k.* = e.b;
+        return true;
+    }
+    if (e.op == ir.OP_ADD) and (e.b == ld) and idm.invariant(e.a, tag) {
+        op.* = e.op;
+        k.* = e.a;
+        return true;
+    }
+    return false;
+}
+
 // Reads the loop at h; false if it is not one of the above.
 fn analyze(f: *mut ir.Func, lp: *mut Lp, members: *u.List.[*mut ir.Block]) bool {
     let h = lp.h;
@@ -431,12 +474,12 @@ fn analyze(f: *mut ir.Func, lp: *mut Lp, members: *u.List.[*mut ir.Block]) bool 
     let mut dummy = vnil();
     let bld0 = ir.new_builder();
     for ld in lp.loads.items() {
-        if (ld.ty != t) or not idm.sequence(bld0, ld.a, &lp.ivs, t.size, tag, false, &mut dummy) {
+        if not lane_ty(lp, ld.ty) or not idm.sequence(bld0, ld.a, &lp.ivs, t.size, tag, false, &mut dummy) {
             return false;
         }
     }
     if u.notnil(lp.st) and
-       ((lp.st.a.ty != t) or not idm.sequence(bld0, lp.st.b, &lp.ivs, t.size, tag, false, &mut dummy)) {
+       (not lane_ty(lp, lp.st.a.ty) or not idm.sequence(bld0, lp.st.b, &lp.ivs, t.size, tag, false, &mut dummy)) {
         return false;
     }
     // the lane values: in order, each of loads, other lane values,
@@ -502,8 +545,14 @@ fn lane_op(lp: *mut Lp, z: *mut ir.Value) bool {
             return true;
         }
     }
-    if z.ty != t {
+    if not lane_ty(lp, z.ty) {
         return false;
+    }
+    if (z.op == ir.OP_SITOFP) or (z.op == ir.OP_FPTOSI_SAT) {
+        // (i32 to f32 or back, lane by lane: cvtdq2ps, cvttps2dq and its
+        // saturation; scvtf, fcvtzs)
+        return (t.bits == 32) and lane_value(lp, z.a) and lane_ty(lp, z.a.ty) and (z.a.ty != z.ty) and
+               (find_red(lp, z.a) < 0);
     }
     if ir.is_binop(z.op) {
         // (both operands lanes, invariants or constants of type t)
@@ -522,7 +571,7 @@ fn lane_op(lp: *mut Lp, z: *mut ir.Value) bool {
                 return false;
             }
         }
-        return vec_ok(z.op, ir.IN_NONE, t);
+        return vec_ok(z.op, ir.IN_NONE, z.ty);
     }
     return false;
 }
@@ -708,7 +757,7 @@ fn transform(f: *mut ir.Func, lp: *mut Lp) bool {
         let off = ir.mul(bld, ir.add(bld, k, ir.cint(w, c * vf)), ir.cint(w, size));
         for j in 0..lp.loads.len {
             let ld = lp.loads.get(j);
-            let v = ir.load(bld, vt, ir.ptradd(bld, lstart.get(j), off));
+            let v = ir.load(bld, ir.t_vec(ld.ty, @truncate(u32, vf)), ir.ptradd(bld, lstart.get(j), off));
             v.align = ld.align;
             map_from.push(ld);
             map_to.push(v);
@@ -717,14 +766,21 @@ fn transform(f: *mut ir.Func, lp: *mut Lp) bool {
             if red_use(lp, z) {
                 continue;
             }
-            let a = vec_operand(pb, vt, z.a, &map_from, &map_to);
-            let b = vec_operand(pb, vt, z.b, &map_from, &map_to);
-            let v = ir.binop(bld, z.op, a, b);
+            let zt = ir.t_vec(z.ty, @truncate(u32, vf));
+            let mut v = vnil();
+            if ir.is_binop(z.op) {
+                let a = vec_operand(pb, zt, z.a, &map_from, &map_to);
+                let b = vec_operand(pb, zt, z.b, &map_from, &map_to);
+                v = ir.binop(bld, z.op, a, b);
+            } else {
+                v = ir.cast(bld, z.op, lookup(z.a, &map_from, &map_to), zt);
+            }
             map_from.push(z);
             map_to.push(v);
         }
         if u.notnil(lp.st) {
-            let s = ir.store(bld, vec_operand(pb, vt, lp.st.a, &map_from, &map_to), ir.ptradd(bld, d0, off));
+            let st_t = ir.t_vec(lp.st.a.ty, @truncate(u32, vf));
+            let s = ir.store(bld, vec_operand(pb, st_t, lp.st.a, &map_from, &map_to), ir.ptradd(bld, d0, off));
             s.align = lp.st.align;
         }
         for ri in 0..lp.reds.len {
@@ -980,22 +1036,25 @@ fn search_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*m
     if not ir.is_op(cc, ir.OP_ICMP) or (cc.blk != tb) {
         return false;
     }
-    let cp = ir.pred_of(cc);
-    if (cp != ir.IntEQ) and (cp != ir.IntNE) {
-        return false;
-    }
+    let mut cp = ir.pred_of(cc);
     let mut e = cc.a;
     let mut o = cc.b;
     if not idm.invariant(o, tag) {
         e = cc.b;
         o = cc.a;
+        cp = ir.swap_pred(cp);
     }
     if not idm.invariant(o, tag) {
         return false;
     }
     let mut key = vnil();
-    if e == ld {
+    let mut aop: i32 = 0;  // (the element's adjustment before its test: adjusted_elem)
+    let mut ak = vnil();
+    if adjusted_elem(e, ld, tb, tag, &mut aop, &mut ak) {
+        // (any test: an order's, a range's)
         key = o;
+    } else if (cp != ir.IntEQ) and (cp != ir.IntNE) {
+        return false;
     } else if (ir.is_op(e, ir.OP_ZEXT) or ir.is_op(e, ir.OP_SEXT)) and (e.a == ld) {
         if ir.is_op(o, e.op) and (o.a.ty == t) {
             key = o.a;
@@ -1011,10 +1070,11 @@ fn search_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*m
     if u.isnil(key) or (key.ty != t) {
         return false;
     }
-    // (the lanes that would leave the loop: equal, or with != different)
-    let mut vp = ir.IntEQ;
-    if (cp == ir.IntEQ) != found_on_true {
-        vp = ir.IntNE;
+    // (the lanes that would leave the loop: those the test holds for, or
+    // when the loop leaves on its failing, fails for)
+    let mut vp = cp;
+    if not found_on_true {
+        vp = ir.inv_pred(cp);
     }
     // before the loop: the count, the start, the aligned vectors
     let bld = ir.new_builder();
@@ -1036,6 +1096,10 @@ fn search_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*m
     let limit = ir.add(bld, mis, ir.mul(bld, n, ir.cint(w, size)));  // (bytes from base to the end)
     let elem_ok = ir.icmp(bld, ir.IntEQ, ir.and_(bld, a0, ir.cint(w, size - 1)), ir.cint(w, 0));
     let splat = ir.splat(bld, vt, key);
+    let mut aks = vnil();
+    if aop != 0 {
+        aks = ir.splat(bld, vt, ak);
+    }
     let vh = ir.append_block(f, "vsearch");
     let vbody = ir.append_block(f, "vsearch.body");
     let vnext = ir.append_block(f, "vsearch.next");
@@ -1053,7 +1117,11 @@ fn search_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*m
     ir.at_end(bld, vbody);
     let v = ir.load(bld, vt, ir.ptradd(bld, base, q));
     v.align = @truncate(u32, vb);
-    let m = ir.icmp(bld, vp, v, splat);
+    let mut ve = v;
+    if aop != 0 {
+        ve = ir.binop(bld, aop, v, aks);
+    }
+    let m = ir.icmp(bld, vp, ve, splat);
     let mut args: [1]*mut ir.Value = [m];
     let any = ir.intr(bld, ir.IN_ANYTRUE, ir.t_int(1), args[..]);
     ir.condbr(bld, any, resume, vnext);
@@ -1543,7 +1611,7 @@ fn sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*mut 
 // A count (above): the loop at h given a vector loop before it. True if it was.
 fn count_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*mut ir.Block]) bool {
     let chk = members.len != 2;  // (else it wraps: one block, a select)
-    if (members.len < 2) or (members.len > 5) or (members.len == 3) or h.guarded or (vec_bits() == 0) {
+    if (members.len < 2) or (members.len > 6) or (members.len == 3) or h.guarded or (vec_bits() == 0) {
         return false;
     }
     let ht = ir.terminator(h);
@@ -1568,6 +1636,7 @@ fn count_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*mu
     let mut ib = ir.bnil();
     let mut eb = tb;
     let mut kb = ir.bnil();
+    let mut xb = tb;          // (the block of the edge T -> E, when it has its own)
     let mut hit_true = true;  // (the element counts when T's test holds)
     let mut on_true = true;   // (the loop goes on when I's test holds)
     let mut it = vnil();
@@ -1586,6 +1655,21 @@ fn count_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*mu
         if (it.op != ir.OP_CONDBR) or (ib == h) or (eb == h) or (ib == tb) or (eb == tb) or (ib.preds.len != 1) {
             return false;
         }
+        // (the edge T -> E in a block of its own, nothing but the branch:
+        // what threading a range's two tests leaves)
+        let xt = ir.terminator(eb);
+        if u.notnil(xt) and (eb.first == xt) and (xt.op == ir.OP_BR) and (xt.t1 != h) and (xt.t1.mark == tag) and
+           (eb.preds.len == 1) {
+            xb = eb;
+            eb = xt.t1;
+            if (eb == tb) or (eb == ib) {
+                return false;
+            }
+        }
+        let mut blocks: usize = 4;
+        if xb != tb {
+            blocks = 5;
+        }
         let mut out = it.t2;
         kb = it.t1;
         if it.t1.mark != tag {
@@ -1600,10 +1684,11 @@ fn count_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*mu
         if kb != eb {
             // (the edge's own block: nothing but the branch)
             let kt = ir.terminator(kb);
-            if (members.len != 5) or (kb.first != kt) or (kt.op != ir.OP_BR) or (kt.t1 != eb) or (kb.preds.len != 1) {
+            if (members.len != (blocks + 1)) or (kb.first != kt) or (kt.op != ir.OP_BR) or (kt.t1 != eb) or
+               (kb.preds.len != 1) or (kb == xb) {
                 return false;
             }
-        } else if members.len != 4 {
+        } else if members.len != blocks {
             return false;
         }
         if eb.preds.len != 2 {
@@ -1722,7 +1807,7 @@ fn count_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*mu
             return false;
         }
         for k in @as(usize, 0)..2 {
-            if ir.bs_of(m).get(k) == tb {
+            if ir.bs_of(m).get(k) == xb {
                 if m.xs.get(k) != acc {
                     return false;
                 }
@@ -1798,14 +1883,15 @@ fn count_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*mu
     }
     let mut vp = ir.pred_of(hit);
     let mut key = hit.b;
-    if hit.a != ld {
+    let mut elem = hit.a;
+    if not idm.invariant(key, tag) {
         key = hit.a;
+        elem = hit.b;
         vp = ir.swap_pred(vp);
-        if hit.b != ld {
-            return false;
-        }
     }
-    if not idm.invariant(key, tag) or (key.ty != t) {
+    let mut aop: i32 = 0;  // (the element's adjustment before its test: adjusted_elem)
+    let mut ak = vnil();
+    if not idm.invariant(key, tag) or (key.ty != t) or not adjusted_elem(elem, ld, tb, tag, &mut aop, &mut ak) {
         return false;
     }
     if not hit_true {
@@ -1868,6 +1954,10 @@ fn count_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*mu
     let zero = ir.splat(bld, wt, ir.cint(w, 0));
     let ones = ir.splat(bld, vt, ir.cint(t, 1));
     let keys = ir.splat(bld, vt, key);
+    let mut aks = vnil();
+    if aop != 0 {
+        aks = ir.splat(bld, vt, ak);
+    }
     let vh = ir.append_block(f, "vcount");
     let vbody = ir.append_block(f, "vcount.body");
     let mid = ir.append_block(f, "vcount.end");
@@ -1890,7 +1980,11 @@ fn count_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*mu
     let v = ir.load(bld, vt, ir.ptradd(bld, s0, ir.mul(bld, k, ir.cint(w, size))));
     v.align = ld.align;
     // (a lane of the comparison is all ones or zero: one or zero, summed)
-    let m = ir.and_(bld, ir.icmp(bld, vp, v, keys), ones);
+    let mut ve = v;
+    if aop != 0 {
+        ve = ir.binop(bld, aop, v, aks);
+    }
+    let m = ir.and_(bld, ir.icmp(bld, vp, ve, keys), ones);
     ir.add_incoming(cnt, ir.add(bld, cnt, widen_sum(bld, pb, m)), vbody);
     ir.add_incoming(k, ir.add(bld, k, ir.cint(w, vf)), vbody);
     ir.br(bld, vh);
