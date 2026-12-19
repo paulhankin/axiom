@@ -4,7 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { checkMachO } from '../macho.mjs';
-import { checkEhFrame, checkDebug, loadImage } from '../dwarf.mjs';
+import { checkEhFrame, checkDebug, loadImage, readDwarf } from '../dwarf.mjs';
 
 export default async function macosSection({ root, compiler, tmp, skipPlatform, platformC, section }) {
   if (skipPlatform) return;

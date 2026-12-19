@@ -5,7 +5,7 @@ import path from 'path';
 import { checkPDB } from '../pdb.mjs';
 import { checkPE, checkPEFile } from '../pe.mjs';
 
-export default async function windowsSection({ root, compiler, tmp, skipPlatform, platformC, section }) {
+export default async function windowsSection({ root, compiler, tmp, skipPlatform, platformC, section, peLayout }) {
   if (skipPlatform) return;
   const out = (n) => path.join(tmp, `windows-${n}.exe`);
   const env = { ...process.env, AXIOM_CACHE: path.join(tmp, 'windows-cache'), WINEDEBUG: process.env.WINEDEBUG || '-all' };

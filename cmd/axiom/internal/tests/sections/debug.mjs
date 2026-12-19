@@ -1,5 +1,6 @@
 // The debug information section of the suite (see run.mjs).
 import { spawnSync } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { spawnAsync } from '../harness.mjs';
