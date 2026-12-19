@@ -14,3 +14,9 @@
     handshake used, and the `GROUP_` constants are public.
 - New `lib/crypto/mlkem`: ML-KEM-512, -768 and -1024 (FIPS 203), checked against NIST's
   test vectors.
+- New `lib/crypto/mldsa`: ML-DSA-44, -65 and -87 signatures (FIPS 204), checked against
+  NIST's test vectors. `lib/crypto/x509` reads ML-DSA public keys, private keys (seed,
+  expanded or both, checked for consistency) and certificate signatures (RFC 9881), and
+  `lib/net/tls` signs and checks TLS 1.3 handshakes with ML-DSA certificates
+  (`mldsa44`, `mldsa65`, `mldsa87`). `x509.PrivateKey` has a new `MlDsa` case, so a
+  `match` on it needs an arm for it; `PrivateKey.kind()` is new.

@@ -26,14 +26,17 @@ import "../encoding/base64.ax" as base64;
 import "curve25519.ax" as curve25519;
 import "der.ax" as der;
 import "ec.ax" as ec;
+import "mldsa.ax" as mldsa;
 import "rsa.ax" as rsa;
 import "std/collections/vec" as vec;
 import "std/hash/sha2" as sha2;
 import "std/io" as io;
 import "std/mem" as mem;
 import "std/net" as net;
+import "std/os/fs" as fs;
 import "std/str" as strs;
 import "std/time" as time;
+import "subtle.ax" as subtle;
 
 pub error X509Error { InvalidCertificate, InvalidPem, InvalidKey, UnsupportedAlgorithm, UnknownAuthority, Expired,
                       NotYetValid, HostnameMismatch, BadSignature, NotCA, IncompatibleUsage, NameConstraint,
@@ -56,6 +59,9 @@ let OID_ECDSA_SHA256: []u8 = "\x2a\x86\x48\xce\x3d\x04\x03\x02";
 let OID_ECDSA_SHA384: []u8 = "\x2a\x86\x48\xce\x3d\x04\x03\x03";
 let OID_ECDSA_SHA512: []u8 = "\x2a\x86\x48\xce\x3d\x04\x03\x04";
 let OID_ED25519: []u8 = "\x2b\x65\x70";
+let OID_ML_DSA_44: []u8 = "\x60\x86\x48\x01\x65\x03\x04\x03\x11";
+let OID_ML_DSA_65: []u8 = "\x60\x86\x48\x01\x65\x03\x04\x03\x12";
+let OID_ML_DSA_87: []u8 = "\x60\x86\x48\x01\x65\x03\x04\x03\x13";
 let OID_SHA256: []u8 = "\x60\x86\x48\x01\x65\x03\x04\x02\x01";
 let OID_SHA384: []u8 = "\x60\x86\x48\x01\x65\x03\x04\x02\x02";
 let OID_SHA512: []u8 = "\x60\x86\x48\x01\x65\x03\x04\x02\x03";
@@ -82,6 +88,48 @@ pub enum KeyKind: u8 {
     P256 = 2,
     P384 = 3,
     ED25519 = 4,
+    ML_DSA_44 = 5,
+    ML_DSA_65 = 6,
+    ML_DSA_87 = 7,
+
+    /// The ML-DSA parameter set of an ML_DSA_ kind.
+    pub fn ml_dsa(self: KeyKind) mldsa.Kind {
+        if self == KeyKind.ML_DSA_44 {
+            return mldsa.Kind.ML_DSA_44;
+        }
+        if self == KeyKind.ML_DSA_65 {
+            return mldsa.Kind.ML_DSA_65;
+        }
+        return mldsa.Kind.ML_DSA_87;
+    }
+
+    /// Whether this is one of the ML-DSA kinds.
+    pub fn is_ml_dsa(self: KeyKind) bool {
+        return (self == KeyKind.ML_DSA_44) or (self == KeyKind.ML_DSA_65) or (self == KeyKind.ML_DSA_87);
+    }
+}
+
+/// The ML-DSA key kind of a parameter set.
+fn ml_dsa_kind(k: mldsa.Kind) KeyKind {
+    match k {
+        .ML_DSA_44 => { return KeyKind.ML_DSA_44; }
+        .ML_DSA_65 => { return KeyKind.ML_DSA_65; }
+        .ML_DSA_87 => { return KeyKind.ML_DSA_87; }
+    }
+}
+
+/// The ML-DSA key kind of an algorithm OID (UNSUPPORTED for others).
+fn ml_dsa_oid(oid: []u8) KeyKind {
+    if @mem_eq(oid, OID_ML_DSA_44) {
+        return KeyKind.ML_DSA_44;
+    }
+    if @mem_eq(oid, OID_ML_DSA_65) {
+        return KeyKind.ML_DSA_65;
+    }
+    if @mem_eq(oid, OID_ML_DSA_87) {
+        return KeyKind.ML_DSA_87;
+    }
+    return KeyKind.UNSUPPORTED;
 }
 
 /// Signature algorithms (the hash is separate: a sha2.Algorithm).
@@ -91,18 +139,22 @@ pub enum SigAlg: u8 {
     RSA_PSS = 2,
     ECDSA = 3,
     ED25519 = 4,
+    ML_DSA = 5,  // pure ML-DSA with an empty context, of the key's parameter set
 }
 
 /// A public key, as views into the certificate or buffer it came from.
 pub struct PublicKey {
     pub kind: KeyKind,
-    pub point: []u8,  // an EC point or Ed25519 key
+    pub point: []u8,  // an EC point, Ed25519 key or ML-DSA key
     pub n: []u8,      // RSA modulus
     pub e: []u8,      // RSA exponent
 
     /// Whether sig is a signature of message with the given algorithm
-    /// and hash (ignored for Ed25519).
+    /// and hash (ignored for Ed25519 and ML-DSA).
     pub fn verify(self: *PublicKey, alg: SigAlg, hash: sha2.Algorithm, message: []u8, sig: []u8) bool {
+        if alg == SigAlg.ML_DSA {
+            return self.kind.is_ml_dsa() and mldsa.verify(self.kind.ml_dsa(), self.point, message, "", sig);
+        }
         if alg == SigAlg.ED25519 {
             return (self.kind == KeyKind.ED25519) and curve25519.ed25519_verify(self.point, message, sig);
         }
@@ -174,13 +226,20 @@ pub fn parse_spki(spki: []u8) X509Error!PublicKey {
         }
     } else if @mem_eq(oid, OID_ED25519) and (bits.len == 32) {
         k.kind = KeyKind.ED25519;
+    } else if ml_dsa_oid(oid) != KeyKind.UNSUPPORTED {
+        // (no parameters: RFC 9881 section 2)
+        let kind = ml_dsa_oid(oid);
+        if alg.empty() and (bits.len == kind.ml_dsa().public_key_size()) {
+            k.kind = kind;
+        }
     }
     return k;
 }
 
 /// The algorithm and hash of an AlgorithmIdentifier for a signature.
-/// (The hash is SHA-256, and ignored, for Ed25519 and unsupported ones.)
-fn parse_sig_alg(alg_der: []u8, alg: *mut SigAlg, hash: *mut sha2.Algorithm) X509Error!void {
+/// (The hash is SHA-256, and ignored, for Ed25519, ML-DSA and unsupported
+/// ones; for ML-DSA, ml_dsa is the parameter set the OID names.)
+fn parse_sig_alg(alg_der: []u8, alg: *mut SigAlg, hash: *mut sha2.Algorithm, ml_dsa: *mut KeyKind) X509Error!void {
     let mut r = der.Reader.init(alg_der);
     let mut seq = r.sequence()!;
     let oid = seq.oid()!;
@@ -206,6 +265,11 @@ fn parse_sig_alg(alg_der: []u8, alg: *mut SigAlg, hash: *mut sha2.Algorithm) X50
         hash.* = sha2.Algorithm.SHA512;
     } else if @mem_eq(oid, OID_ED25519) {
         alg.* = SigAlg.ED25519;
+    } else if ml_dsa_oid(oid) != KeyKind.UNSUPPORTED {
+        if seq.empty() {
+            alg.* = SigAlg.ML_DSA;
+            ml_dsa.* = ml_dsa_oid(oid);
+        }
     } else if @mem_eq(oid, OID_RSA_PSS) {
         // RSASSA-PSS-params: [0] hashAlgorithm (the default, SHA-1, is refused)
         let mut params = seq.sequence()!;
@@ -247,6 +311,7 @@ pub struct Certificate {
     spki: []u8,
     sig_alg: SigAlg,
     sig_hash: sha2.Algorithm,
+    sig_ml_dsa: KeyKind,  // (ML_DSA) the parameter set the signature's OID names
     signature: []u8,
     is_ca: bool,
     max_path_len: i32,  // -1: unlimited
@@ -277,6 +342,7 @@ pub struct Certificate {
             spki: "",
             sig_alg: SigAlg.UNSUPPORTED,
             sig_hash: sha2.Algorithm.SHA256,
+            sig_ml_dsa: KeyKind.UNSUPPORTED,
             signature: "",
             is_ca: false,
             max_path_len: -1,
@@ -323,7 +389,7 @@ pub struct Certificate {
         let tbs_el = cert.expect(der.SEQUENCE)!;
         self.tbs = tbs_el.raw;
         let alg_el = cert.expect(der.SEQUENCE)!;
-        parse_sig_alg(alg_el.raw, &mut self.sig_alg, &mut self.sig_hash)!;
+        parse_sig_alg(alg_el.raw, &mut self.sig_alg, &mut self.sig_hash, &mut self.sig_ml_dsa)!;
         self.signature = cert.bit_string()!;
         if not cert.empty() {
             return error.InvalidCertificate;  // (DER: nothing may follow)
@@ -490,6 +556,9 @@ pub struct Certificate {
     pub fn signed_by(self: *Certificate, issuer: *Certificate) bool {
         if self.sig_alg == SigAlg.UNSUPPORTED {
             return false;
+        }
+        if (self.sig_alg == SigAlg.ML_DSA) and (issuer.key.kind != self.sig_ml_dsa) {
+            return false;  // an ML-DSA-65 OID with an ML-DSA-44 key, say
         }
         return issuer.key.verify(self.sig_alg, self.sig_hash, self.tbs, self.signature);
     }
@@ -756,11 +825,36 @@ pub union PrivateKey {
     P256: ec.P256,
     P384: ec.P384,
     Ed25519: curve25519.Ed25519,
+    MlDsa: mldsa.PrivateKey,
 
     pub fn deinit(self: *mut PrivateKey) void {
         match self {
-            .Rsa(k) => { k.deinit(); }
+            .Rsa(k)   => { k.deinit(); }
+            .MlDsa(k) => { k.wipe(); }
             else => {}
+        }
+    }
+
+    /// The kind of the key.
+    pub fn kind(self: *PrivateKey) KeyKind {
+        match self {
+            .Rsa(k) => {
+                _ = k;
+                return KeyKind.RSA;
+            }
+            .P256(k) => {
+                _ = k;
+                return KeyKind.P256;
+            }
+            .P384(k) => {
+                _ = k;
+                return KeyKind.P384;
+            }
+            .Ed25519(k) => {
+                _ = k;
+                return KeyKind.ED25519;
+            }
+            .MlDsa(k) => { return ml_dsa_kind(k.kind()); }
         }
     }
 }
@@ -796,7 +890,52 @@ pub fn parse_private_key(label: []u8, d: []u8) X509Error!PrivateKey {
         }
         return PrivateKey.Ed25519(curve25519.Ed25519.from_seed(seed));
     }
+    let ml = ml_dsa_oid(oid);
+    if ml != KeyKind.UNSUPPORTED {
+        if not alg.empty() {
+            return error.InvalidKey;
+        }
+        return parse_ml_dsa(inner, ml.ml_dsa());
+    }
     return error.UnsupportedAlgorithm;
+}
+
+/// An ML-DSA private key (RFC 9881 section 6): the seed ([0]), the
+/// expanded key (an OCTET STRING), or both (a SEQUENCE), which must agree.
+/// An expanded key must agree with itself too: its tr with its public key,
+/// and its t0 with its s1 and s2.
+fn parse_ml_dsa(d: []u8, k: mldsa.Kind) X509Error!PrivateKey {
+    let mut r = der.Reader.init(d);
+    if r.peek_tag() == der.context(0, false) {
+        let e = r.expect(der.context(0, false))!;
+        if (not r.empty()) or (e.content.len != mldsa.SEED_SIZE) {
+            return error.InvalidKey;
+        }
+        return PrivateKey.MlDsa(mldsa.PrivateKey.from_seed(k, e.content) catch return error.InvalidKey);
+    }
+    if r.peek_tag() == 0x04 {
+        let ex = r.octet_string()!;
+        if not r.empty() {
+            return error.InvalidKey;
+        }
+        return PrivateKey.MlDsa(mldsa.PrivateKey.from_bytes(k, ex) catch return error.InvalidKey);
+    }
+    let mut both = r.sequence()!;
+    let seed = both.octet_string()!;
+    let ex = both.octet_string()!;
+    if (not both.empty()) or (not r.empty()) or (seed.len != mldsa.SEED_SIZE) or (ex.len != k.private_key_size()) {
+        return error.InvalidKey;
+    }
+    let mut key = mldsa.PrivateKey.from_seed(k, seed) catch return error.InvalidKey;
+    let mut mine: [4896]u8 = [0; 4896];
+    key.to_bytes(mine[..ex.len]);
+    let same = subtle.equal(mine[..ex.len], ex);
+    subtle.zero(mine[..]);
+    if not same {
+        key.wipe();
+        return error.InvalidKey;
+    }
+    return PrivateKey.MlDsa(key);
 }
 
 fn parse_pkcs1(d: []u8) X509Error!PrivateKey {
@@ -1803,5 +1942,83 @@ test "private keys" {
             @expect(root.key.verify(SigAlg.RSA_PSS, sha2.Algorithm.SHA256, "msg", sig[..]));
         }
         else => { @trap(); }
+    }
+}
+
+// The examples of RFC 9881, Appendix C (testdata/rfc9881_examples.pem): for
+// ML-DSA-44, -65 and -87 a private key from one seed as a seed, as an
+// expanded key and as both, its public key and a self-signed certificate;
+// then three inconsistent ML-DSA-44 keys.
+fn ml_dsa_public(k: *PrivateKey, out: []mut u8) void {
+    match k {
+        .MlDsa(m) => { m.public_key(out); }
+        else      => { @expect(false); }
+    }
+}
+
+test "ML-DSA keys and certificates (RFC 9881)" {
+    let text = fs.read_file("lib/crypto/testdata/rfc9881_examples.pem") catch return;
+    defer mem.free(text);
+    let mut ders = vec.Vec.[[]mut u8].init();
+    defer {
+        for d in ders.items() {
+            mem.free(d);
+        }
+        ders.deinit();
+    }
+    let mut it = pem_blocks(text);
+    while let .some(b) = it.next()! {
+        ders.push(pem_decode(b)!)!;
+    }
+    @expect_eq(ders.len(), 18);
+    let d = ders.items();
+    let kinds: [3]KeyKind = [KeyKind.ML_DSA_44, KeyKind.ML_DSA_65, KeyKind.ML_DSA_87];
+    let mut certs: [3]Certificate = [Certificate.parse(d[12])!, Certificate.parse(d[13])!, Certificate.parse(d[14])!];
+    defer {
+        for i in @as(usize, 0)..3 {
+            certs[i].deinit();
+        }
+    }
+    for i in @as(usize, 0)..3 {
+        let spki = parse_spki(d[9 + i])!;
+        @expect(spki.kind == kinds[i]);
+        let n = kinds[i].ml_dsa().public_key_size();
+        // the three forms are one key, whose public key is the example's
+        for j in @as(usize, 0)..3 {
+            let mut k = parse_private_key("PRIVATE KEY", d[(3 * i) + j])!;
+            defer k.deinit();
+            @expect(k.kind() == kinds[i]);
+            let mut pk: [2592]u8 = [0; 2592];
+            ml_dsa_public(&k, pk[..n]);
+            @expect_eq(pk[..n], spki.point);
+            // a signature by it, checked by the public key
+            let mut sig: [4627]u8 = [0; 4627];
+            let sl = kinds[i].ml_dsa().signature_size();
+            match &k {
+                .MlDsa(m) => { m.sign("message", "", sig[..sl])!; }
+                else      => { @expect(false); }
+            }
+            @expect(spki.verify(SigAlg.ML_DSA, sha2.Algorithm.SHA256, "message", sig[..sl]));
+            @expect(not spki.verify(SigAlg.ML_DSA, sha2.Algorithm.SHA256, "massage", sig[..sl]));
+            @expect(not spki.verify(SigAlg.ECDSA, sha2.Algorithm.SHA256, "message", sig[..sl]));
+        }
+        // the certificate: self-signed, with that public key
+        let c = &certs[i];
+        @expect(c.key.kind == kinds[i]);
+        @expect_eq(c.key.point, spki.point);
+        @expect(c.sig_alg == SigAlg.ML_DSA);
+        @expect(c.signed_by(c));
+    }
+    // a certificate is not signed by another parameter set's key
+    @expect(not certs[0].signed_by(&certs[1]));
+    @expect(not certs[2].signed_by(&certs[0]));
+    // the inconsistent keys: seed and expanded key disagree; tr disagrees
+    // with the public key; t0 disagrees with s1 and s2
+    for i in @as(usize, 15)..18 {
+        _ = parse_private_key("PRIVATE KEY", d[i]) catch |e| {
+            @expect(e == error.InvalidKey);
+            continue;
+        };
+        @expect(false);
     }
 }

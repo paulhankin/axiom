@@ -1,0 +1,1230 @@
+// =============================================================================
+// lib/crypto/mldsa.ax - ML-DSA (FIPS 204), the module-lattice digital
+// signature algorithm: ML-DSA-44, ML-DSA-65 and ML-DSA-87.
+//
+//     let sk = mldsa.PrivateKey.generate(mldsa.Kind.ML_DSA_65)!;
+//     sk.public_key(pk[..]);                    // 1952 bytes
+//     sk.sign(msg, "", sig[..])!;               // 3309 bytes; "" is the context
+//     let ok = mldsa.verify(mldsa.Kind.ML_DSA_65, pk[..], msg, "", sig[..]);
+//
+// Written from FIPS 204 (August 2024): the algorithm numbers below are its.
+// This is pure ML-DSA, which signs M' = 0 || |ctx| || ctx || M (Algorithms 2
+// and 3), hedged (fresh randomness in each signature) or deterministic;
+// HashML-DSA is not provided. A private key keeps the standard's encoded sk,
+// and the 32-byte seed it came from when there is one. A private key read
+// from bytes is checked: s1 and s2 within [-eta, eta], and t0 and tr as the
+// key generation would make them from rho, s1 and s2.
+//
+// Coefficients are kept in [0, q), q = 2^23 - 2^13 + 1, and products are
+// reduced with that form of q (2^23 = 2^13 - 1 mod q), with masked final
+// subtractions; Decompose divides by 2 gamma2 with a multiplication. Nothing
+// branches on, or indexes memory by, a secret, apart from what the standard
+// itself makes depend on one: the rejection sampling of s1 and s2, and
+// whether a signing attempt is rejected.
+// =============================================================================
+
+import "std/hash/sha3" as sha3;
+import "std/mem" as mem;
+import "std/os/fs" as fs;
+import "std/os/random" as random;
+import "std/str" as strs;
+import "subtle.ax" as subtle;
+
+pub error MlDsaError { InvalidKey, InvalidLength, RandomFailed, ContextTooLong }
+
+/// The parameter sets.
+pub enum Kind: u8 {
+    ML_DSA_44,
+    ML_DSA_65,
+    ML_DSA_87,
+
+    /// The size of a public key in bytes (1312, 1952, 2592).
+    pub fn public_key_size(self: Kind) usize {
+        return 32 + (320 * params(self).k);
+    }
+
+    /// The size of an encoded private key in bytes (2560, 4032, 4896).
+    pub fn private_key_size(self: Kind) usize {
+        let p = params(self);
+        return 128 + (32 * (((p.k + p.l) * p.eta_bits) + (13 * p.k)));
+    }
+
+    /// The size of a signature in bytes (2420, 3309, 4627).
+    pub fn signature_size(self: Kind) usize {
+        let p = params(self);
+        return p.ctil + (p.l * 32 * p.zbits) + p.omega + p.k;
+    }
+}
+
+/// The size of a private key's seed in bytes.
+pub const SEED_SIZE: usize = 32;
+
+const N: usize = 256;
+const Q: u32 = 8380417;
+const KMAX: usize = 8;
+const LMAX: usize = 7;
+const SK_MAX: usize = 4896;
+const PK_MAX: usize = 2592;
+
+struct Params {
+    k: usize,
+    l: usize,
+    eta: u32,
+    eta_bits: usize,  // bitlen(2 eta)
+    tau: usize,
+    beta: u32,
+    gamma1: u32,
+    gamma2: u32,
+    omega: usize,
+    ctil: usize,    // lambda / 4: the bytes of the commitment hash
+    zbits: usize,   // 1 + bitlen(gamma1 - 1)
+    w1bits: usize,  // bitlen((q - 1) / (2 gamma2) - 1)
+}
+
+fn params(t: Kind) Params {
+    match t {
+        .ML_DSA_44 => {
+            return Params.{ k: 4, l: 4, eta: 2, eta_bits: 3, tau: 39, beta: 78, gamma1: 1 << 17, gamma2: 95232,
+                            omega: 80, ctil: 32, zbits: 18, w1bits: 6 };
+        }
+        .ML_DSA_65 => {
+            return Params.{ k: 6, l: 5, eta: 4, eta_bits: 4, tau: 49, beta: 196, gamma1: 1 << 19, gamma2: 261888,
+                            omega: 55, ctil: 48, zbits: 20, w1bits: 4 };
+        }
+        .ML_DSA_87 => {
+            return Params.{ k: 8, l: 7, eta: 2, eta_bits: 3, tau: 60, beta: 120, gamma1: 1 << 19, gamma2: 261888,
+                            omega: 75, ctil: 64, zbits: 20, w1bits: 4 };
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Arithmetic modulo q
+// -----------------------------------------------------------------------------
+
+// x - q when x >= q, for x < 2q.
+fn csub(x: u32) u32 {
+    let s = x -% Q;
+    return s +% (Q & (0 -% (s >> 31)));
+}
+
+// x mod q, for x < 2^48: each step replaces x = h 2^23 + l by h (2^13 - 1) + l,
+// and three leave less than 2q.
+fn reduce64(x: u64) u32 {
+    let m: u64 = (1 << 23) - 1;
+    let mut y = (x & m) + ((x >> 23) * 8191);
+    y = (y & m) + ((y >> 23) * 8191);
+    y = (y & m) + ((y >> 23) * 8191);
+    return csub(@truncate(u32, y));
+}
+
+fn mulq(a: u32, b: u32) u32 {
+    return reduce64(@as(u64, a) * @as(u64, b));
+}
+
+fn addq(a: u32, b: u32) u32 {
+    return csub(a + b);
+}
+
+fn subq(a: u32, b: u32) u32 {
+    return csub((a + Q) - b);
+}
+
+// x in [0, q) as a value in [-(q-1)/2, (q-1)/2]
+fn centered(x: u32) i32 {
+    let gt = (((Q - 1) / 2) -% x) >> 31;
+    return @bit_cast(i32, x -% (Q & (0 -% gt)));
+}
+
+fn abs32(a: i32) u32 {
+    let m = a >> 31;
+    return @bit_cast(u32, (a ^ m) -% m);
+}
+
+// 1753^BitRev8(k) mod q (Appendix B)
+let ZETA: [256]u32 = [1, 4808194, 3765607, 3761513, 5178923, 5496691, 5234739, 5178987, 7778734, 3542485, 2682288,
+                      2129892, 3764867, 7375178, 557458, 7159240, 5010068, 4317364, 2663378, 6705802, 4855975, 7946292,
+                      676590, 7044481, 5152541, 1714295, 2453983, 1460718, 7737789, 4795319, 2815639, 2283733, 3602218,
+                      3182878, 2740543, 4793971, 5269599, 2101410, 3704823, 1159875, 394148, 928749, 1095468, 4874037,
+                      2071829, 4361428, 3241972, 2156050, 3415069, 1759347, 7562881, 4805951, 3756790, 6444618, 6663429,
+                      4430364, 5483103, 3192354, 556856, 3870317, 2917338, 1853806, 3345963, 1858416, 3073009, 1277625,
+                      5744944, 3852015, 4183372, 5157610, 5258977, 8106357, 2508980, 2028118, 1937570, 4564692, 2811291,
+                      5396636, 7270901, 4158088, 1528066, 482649, 1148858, 5418153, 7814814, 169688, 2462444, 5046034,
+                      4213992, 4892034, 1987814, 5183169, 1736313, 235407, 5130263, 3258457, 5801164, 1787943, 5989328,
+                      6125690, 3482206, 4197502, 7080401, 6018354, 7062739, 2461387, 3035980, 621164, 3901472, 7153756,
+                      2925816, 3374250, 1356448, 5604662, 2683270, 5601629, 4912752, 2312838, 7727142, 7921254, 348812,
+                      8052569, 1011223, 6026202, 4561790, 6458164, 6143691, 1744507, 1753, 6444997, 5720892, 6924527,
+                      2660408, 6600190, 8321269, 2772600, 1182243, 87208, 636927, 4415111, 4423672, 6084020, 5095502,
+                      4663471, 8352605, 822541, 1009365, 5926272, 6400920, 1596822, 4423473, 4620952, 6695264, 4969849,
+                      2678278, 4611469, 4829411, 635956, 8129971, 5925040, 4234153, 6607829, 2192938, 6653329, 2387513,
+                      4768667, 8111961, 5199961, 3747250, 2296099, 1239911, 4541938, 3195676, 2642980, 1254190, 8368000,
+                      2998219, 141835, 8291116, 2513018, 7025525, 613238, 7070156, 6161950, 7921677, 6458423, 4040196,
+                      4908348, 2039144, 6500539, 7561656, 6201452, 6757063, 2105286, 6006015, 6346610, 586241, 7200804,
+                      527981, 5637006, 6903432, 1994046, 2491325, 6987258, 507927, 7192532, 7655613, 6545891, 5346675,
+                      8041997, 2647994, 3009748, 5767564, 4148469, 749577, 4357667, 3980599, 2569011, 6764887, 1723229,
+                      1665318, 2028038, 1163598, 5011144, 3994671, 8368538, 7009900, 3020393, 3363542, 214880, 545376,
+                      7609976, 3105558, 7277073, 508145, 7826699, 860144, 3430436, 140244, 6866265, 6195333, 3123762,
+                      2358373, 6187330, 5365997, 6663603, 2926054, 7987710, 8077412, 3531229, 4405932, 4606686, 1900052,
+                      7598542, 1054478, 7648983];
+
+/// A polynomial of R_q (or its NTT), coefficients in [0, q).
+struct Poly {
+    c: [N]u32,
+}
+
+fn pzero() Poly {
+    return Poly.{ c: [0; N] };
+}
+
+// Algorithm 41, NTT
+fn ntt(w: *mut Poly) void {
+    let mut m: usize = 0;
+    let mut len: usize = 128;
+    while len >= 1 {
+        let mut start: usize = 0;
+        while start < N {
+            m += 1;
+            let z = ZETA[m];
+            for j in start..start + len {
+                let t = mulq(z, w.c[j + len]);
+                w.c[j + len] = subq(w.c[j], t);
+                w.c[j] = addq(w.c[j], t);
+            }
+            start += 2 * len;
+        }
+        len /= 2;
+    }
+}
+
+// Algorithm 42, NTT^-1
+fn intt(w: *mut Poly) void {
+    let mut m: usize = 256;
+    let mut len: usize = 1;
+    while len < N {
+        let mut start: usize = 0;
+        while start < N {
+            m -= 1;
+            let z = Q - ZETA[m];
+            for j in start..start + len {
+                let t = w.c[j];
+                w.c[j] = addq(t, w.c[j + len]);
+                w.c[j + len] = mulq(z, subq(t, w.c[j + len]));
+            }
+            start += 2 * len;
+        }
+        len *= 2;
+    }
+    for j in 0..N {
+        w.c[j] = mulq(w.c[j], 8347681);  // (256^-1 mod q)
+    }
+}
+
+// acc += f * g, in the NTT domain (Algorithm 45)
+fn mul_acc(acc: *mut Poly, f: *Poly, g: *Poly) void {
+    for j in 0..N {
+        acc.c[j] = addq(acc.c[j], mulq(f.c[j], g.c[j]));
+    }
+}
+
+fn pmul(out: *mut Poly, f: *Poly, g: *Poly) void {
+    for j in 0..N {
+        out.c[j] = mulq(f.c[j], g.c[j]);
+    }
+}
+
+// 1 if some coefficient of f, as a value in (-q/2, q/2), has |c| >= bound
+fn norm_ge(f: *Poly, bound: u32) u32 {
+    let mut bad: u32 = 0;
+    for j in 0..N {
+        bad |= ((bound - 1) -% abs32(centered(f.c[j]))) >> 31;
+    }
+    return bad;
+}
+
+// -----------------------------------------------------------------------------
+// Rounding (section 7.4)
+// -----------------------------------------------------------------------------
+
+// Algorithm 35, Power2Round with d = 13: r = t1 2^13 + t0, t0 in
+// (-2^12, 2^12]; t0 as a value.
+fn power2round(r: u32, t0: *mut i32) u32 {
+    let low = r & 0x1FFF;
+    let gt = (4096 -% low) >> 31;  // low > 2^12
+    t0.* = @bit_cast(i32, low) - @bit_cast(i32, 8192 & (0 -% gt));
+    return (r >> 13) + gt;
+}
+
+// Algorithm 36, Decompose: r = r1 (2 gamma2) + r0, r0 in (-gamma2, gamma2],
+// except that r - r0 = q - 1 gives r1 = 0 and r0 one less. floor(r / 2 gamma2)
+// is a multiplication and a shift, exact for every r below q.
+fn decompose(r: u32, g2: u32, r0: *mut i32) u32 {
+    let d2 = 2 * g2;
+    let mut q1: u32 = 0;
+    let mut m: u32 = 16;
+    if g2 == 95232 {
+        q1 = @truncate(u32, (@as(u64, r) * 2886403) >> 39);
+        m = 44;
+    } else {
+        q1 = @truncate(u32, (@as(u64, r) * 8396809) >> 42);
+    }
+    let low = r - (q1 * d2);
+    let gt = (g2 -% low) >> 31;  // low > gamma2
+    let mut v = @bit_cast(i32, low) - @bit_cast(i32, d2 & (0 -% gt));
+    q1 += gt;
+    let top = subtle.is_zero32(q1 ^ m);  // r - r0 = q - 1
+    q1 &= ~(0 -% top);
+    v -= @bit_cast(i32, top);
+    r0.* = v;
+    return q1;
+}
+
+fn high_bits(r: u32, g2: u32) u32 {
+    let mut r0: i32 = 0;
+    return decompose(r, g2, &mut r0);
+}
+
+// Algorithm 40, UseHint (r and the hint are public)
+fn use_hint(h: u8, r: u32, g2: u32) u32 {
+    let m = (Q - 1) / (2 * g2);
+    let mut r0: i32 = 0;
+    let r1 = decompose(r, g2, &mut r0);
+    if h == 0 {
+        return r1;
+    }
+    if r0 > 0 {
+        return (r1 + 1) % m;
+    }
+    return (r1 + m - 1) % m;
+}
+
+// -----------------------------------------------------------------------------
+// Encoding (section 7.1)
+// -----------------------------------------------------------------------------
+
+// Algorithms 16 and 17: 256 integers of `bits` bits, the low bits first.
+fn pack(v: *Poly, bits: usize, out: []mut u8) void {
+    let mut acc: u64 = 0;
+    let mut nb: usize = 0;
+    let mut o: usize = 0;
+    for j in 0..N {
+        acc |= @as(u64, v.c[j]) << @as(u64, nb);
+        nb += bits;
+        while nb >= 8 {
+            out[o] = @truncate(u8, acc);
+            o += 1;
+            acc >>= 8;
+            nb -= 8;
+        }
+    }
+}
+
+// Algorithms 18 and 19: the integers back.
+fn unpack(b: []u8, bits: usize, v: *mut Poly) void {
+    let mut acc: u64 = 0;
+    let mut nb: usize = 0;
+    let mut i: usize = 0;
+    let mask = (@as(u64, 1) << @as(u64, bits)) - 1;
+    for j in 0..N {
+        while nb < bits {
+            acc |= @as(u64, b[i]) << @as(u64, nb);
+            i += 1;
+            nb += 8;
+        }
+        v.c[j] = @truncate(u32, acc & mask);
+        acc >>= @as(u64, bits);
+        nb -= bits;
+    }
+}
+
+// BitPack(w, a, b): b - w for each coefficient (in [0, a + b])
+fn pack_offset(w: *Poly, b: u32, bits: usize, out: []mut u8) void {
+    let mut t = pzero();
+    for j in 0..N {
+        t.c[j] = subq(b, w.c[j]);
+    }
+    pack(&t, bits, out);
+    @volatile_zero(t.c[..]);
+}
+
+// BitUnpack(v, a, b): w = b - v for each coefficient; the result has 1 where
+// some v was above a + b.
+fn unpack_offset(v: []u8, b: u32, max: u32, bits: usize, w: *mut Poly) u32 {
+    unpack(v, bits, w);
+    let mut bad: u32 = 0;
+    for j in 0..N {
+        bad |= (max -% w.c[j]) >> 31;
+        w.c[j] = subq(b, w.c[j]);
+    }
+    return bad;
+}
+
+// -----------------------------------------------------------------------------
+// Sampling (section 7.3)
+// -----------------------------------------------------------------------------
+
+// Algorithm 30, RejNTTPoly, of rho || s || r (Algorithm 32's ExpandA entry
+// A[r][s]): 23-bit integers below q from SHAKE128. (A is public.)
+fn rej_ntt(rho: []u8, s: u8, r: u8, a: *mut Poly) void {
+    let mut x = sha3.Sha3.shake128();
+    x.update(rho);
+    let sr: [2]u8 = [s, r];
+    x.update(sr[..]);
+    let mut buf: [168]u8 = [0; 168];
+    let mut n: usize = 0;
+    while n < N {
+        x.squeeze(buf[..]);
+        let mut p: usize = 0;
+        while (p < 168) and (n < N) {
+            let z = @as(u32, buf[p]) | (@as(u32, buf[p + 1]) << 8) | ((@as(u32, buf[p + 2]) & 127) << 16);
+            if z < Q {
+                a.c[n] = z;
+                n += 1;
+            }
+            p += 3;
+        }
+    }
+}
+
+// Algorithm 32, ExpandA
+fn expand_a(rho: []u8, p: Params, a: *mut [KMAX][LMAX]Poly) void {
+    for r in @as(usize, 0)..p.k {
+        for s in @as(usize, 0)..p.l {
+            rej_ntt(rho, @truncate(u8, s), @truncate(u8, r), &mut a.*[r][s]);
+        }
+    }
+}
+
+// Algorithm 31, RejBoundedPoly, of rho' || nonce (16 bits, little-endian):
+// coefficients in [-eta, eta] from the half-bytes of SHAKE256.
+fn rej_bounded(rho: []u8, nonce: usize, eta: u32, a: *mut Poly) void {
+    let mut x = sha3.Sha3.shake256();
+    x.update(rho);
+    let nb: [2]u8 = [@truncate(u8, nonce), @truncate(u8, nonce >> 8)];
+    x.update(nb[..]);
+    let mut buf: [136]u8 = [0; 136];
+    let mut n: usize = 0;
+    while n < N {
+        x.squeeze(buf[..]);
+        let mut p: usize = 0;
+        while (p < 136) and (n < N) {
+            let halves: [2]u32 = [@as(u32, buf[p]) & 15, @as(u32, buf[p]) >> 4];
+            for b in halves {
+                if n < N {
+                    // CoeffFromHalfByte
+                    if (eta == 2) and (b < 15) {
+                        a.c[n] = csub((Q + 2) - (b % 5));
+                        n += 1;
+                    } else if (eta == 4) and (b < 9) {
+                        a.c[n] = csub((Q + 4) - b);
+                        n += 1;
+                    }
+                }
+            }
+            p += 1;
+        }
+    }
+    subtle.zero(buf[..]);
+}
+
+// Algorithm 34, ExpandMask: y with coefficients in [-gamma1 + 1, gamma1]
+fn expand_mask(rho: []u8, kappa: usize, p: Params, y: *mut [LMAX]Poly) void {
+    let mut buf: [640]u8 = [0; 640];
+    let v = buf[..32 * p.zbits];
+    for r in @as(usize, 0)..p.l {
+        let mut x = sha3.Sha3.shake256();
+        x.update(rho);
+        let nb: [2]u8 = [@truncate(u8, kappa + r), @truncate(u8, (kappa + r) >> 8)];
+        x.update(nb[..]);
+        x.squeeze(v);
+        _ = unpack_offset(v, p.gamma1, 0xFFFF_FFFF, p.zbits, &mut y.*[r]);
+    }
+    subtle.zero(buf[..]);
+}
+
+// Algorithm 29, SampleInBall: tau coefficients of +-1, from the commitment
+// hash (public).
+fn sample_in_ball(ctil: []u8, tau: usize, c: *mut Poly) void {
+    c.* = pzero();
+    let mut x = sha3.Sha3.shake256();
+    x.update(ctil);
+    let mut s: [8]u8 = [0; 8];
+    x.squeeze(s[..]);
+    let mut signs: u64 = 0;
+    for i in @as(usize, 0)..8 {
+        signs |= @as(u64, s[i]) << @as(u64, 8 * i);
+    }
+    let mut one: [1]u8 = [0];
+    for i in N - tau..N {
+        x.squeeze(one[..]);
+        while @as(usize, one[0]) > i {
+            x.squeeze(one[..]);
+        }
+        let j = @as(usize, one[0]);
+        c.c[i] = c.c[j];
+        c.c[j] = 1;
+        if ((signs >> @as(u64, (i + tau) - N)) & 1) == 1 {
+            c.c[j] = Q - 1;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Key generation, signing and verification (section 6)
+// -----------------------------------------------------------------------------
+
+// Where the private key's packed s2 and t0 start (rho, K and tr come first,
+// then s1).
+fn s2_at(p: Params) usize {
+    return 128 + (p.l * 32 * p.eta_bits);
+}
+
+fn t0_at(p: Params) usize {
+    return 128 + ((p.l + p.k) * 32 * p.eta_bits);
+}
+
+fn wipe_polys(v: []mut Poly) void {
+    @volatile_zero(v);
+}
+
+// t = NTT^-1(A NTT(s1)) + s2 and Power2Round: rho and t1 into pk
+// (pkEncode, Algorithm 22), t0 packed into t0b.
+fn make_t(p: Params, rho: []u8, s1: *[LMAX]Poly, s2: *[KMAX]Poly, pk: []mut u8, t0b: []mut u8) void {
+    let mut a: [KMAX][LMAX]Poly = [[pzero(); LMAX]; KMAX];
+    expand_a(rho, p, &mut a);
+    let mut s1h: [LMAX]Poly = [pzero(); LMAX];
+    for j in 0..p.l {
+        s1h[j] = s1.*[j];
+        ntt(&mut s1h[j]);
+    }
+    @mem_copy(pk[..32], rho);
+    let mut t = pzero();
+    let mut t1 = pzero();
+    let mut t0 = pzero();
+    for i in 0..p.k {
+        t = pzero();
+        for j in 0..p.l {
+            mul_acc(&mut t, &a[i][j], &s1h[j]);
+        }
+        intt(&mut t);
+        for c in 0..N {
+            let mut low: i32 = 0;
+            t1.c[c] = power2round(addq(t.c[c], s2.*[i].c[c]), &mut low);
+            t0.c[c] = @bit_cast(u32, 4096 - low);  // BitPack(t0, 2^12 - 1, 2^12)
+        }
+        pack(&t1, 10, pk[32 + (320 * i)..32 + (320 * (i + 1))]);
+        pack(&t0, 13, t0b[416 * i..416 * (i + 1)]);
+    }
+    wipe_polys(s1h[..]);
+    @volatile_zero(t.c[..]);
+    @volatile_zero(t0.c[..]);
+}
+
+fn h64(a: []u8, b: []u8, c: []u8, out: []mut u8) void {
+    let mut x = sha3.Sha3.shake256();
+    x.update(a);
+    x.update(b);
+    x.update(c);
+    x.squeeze(out[..64]);
+}
+
+// Algorithm 6, ML-DSA.KeyGen_internal: pk and sk (skEncode, Algorithm 24)
+// from the seed xi.
+fn keygen(p: Params, xi: []u8, pk: []mut u8, sk: []mut u8) void {
+    let mut seeds: [128]u8 = [0; 128];
+    let mut x = sha3.Sha3.shake256();
+    x.update(xi);
+    let kl: [2]u8 = [@truncate(u8, p.k), @truncate(u8, p.l)];
+    x.update(kl[..]);
+    x.squeeze(seeds[..]);
+    let rho = seeds[..32];
+    let rhop = seeds[32..96];
+    let mut s1: [LMAX]Poly = [pzero(); LMAX];
+    let mut s2: [KMAX]Poly = [pzero(); KMAX];
+    // ExpandS (Algorithm 33)
+    for r in 0..p.l {
+        rej_bounded(rhop, r, p.eta, &mut s1[r]);
+    }
+    for r in 0..p.k {
+        rej_bounded(rhop, p.l + r, p.eta, &mut s2[r]);
+    }
+    make_t(p, rho, &s1, &s2, pk, sk[t0_at(p)..t0_at(p) + (416 * p.k)]);
+    @mem_copy(sk[..32], seeds[..32]);
+    @mem_copy(sk[32..64], seeds[96..128]);
+    h64(pk, "", "", sk[64..128]);
+    let eb = 32 * p.eta_bits;
+    for j in 0..p.l {
+        pack_offset(&s1[j], p.eta, p.eta_bits, sk[128 + (eb * j)..128 + (eb * (j + 1))]);
+    }
+    for i in 0..p.k {
+        pack_offset(&s2[i], p.eta, p.eta_bits, sk[s2_at(p) + (eb * i)..s2_at(p) + (eb * (i + 1))]);
+    }
+    wipe_polys(s1[..]);
+    wipe_polys(s2[..]);
+    subtle.zero(seeds[..]);
+}
+
+// Algorithm 7, ML-DSA.Sign_internal, of M' = pre || msg, into sig
+// (signature_size() bytes; sigEncode, Algorithm 26).
+fn sign_with(p: Params, sk: []u8, pre: []u8, msg: []u8, rnd: []u8, sig: []mut u8) void {
+    let k = p.k;
+    let l = p.l;
+    let eb = 32 * p.eta_bits;
+    let mut s1h: [LMAX]Poly = [pzero(); LMAX];
+    let mut s2h: [KMAX]Poly = [pzero(); KMAX];
+    let mut t0h: [KMAX]Poly = [pzero(); KMAX];
+    for j in 0..l {
+        _ = unpack_offset(sk[128 + (eb * j)..], p.eta, 2 * p.eta, p.eta_bits, &mut s1h[j]);
+        ntt(&mut s1h[j]);
+    }
+    for i in 0..k {
+        _ = unpack_offset(sk[s2_at(p) + (eb * i)..], p.eta, 2 * p.eta, p.eta_bits, &mut s2h[i]);
+        ntt(&mut s2h[i]);
+        _ = unpack_offset(sk[t0_at(p) + (416 * i)..], 4096, 8191, 13, &mut t0h[i]);
+        ntt(&mut t0h[i]);
+    }
+    let mut a: [KMAX][LMAX]Poly = [[pzero(); LMAX]; KMAX];
+    expand_a(sk[..32], p, &mut a);
+    let mut mu: [64]u8 = [0; 64];
+    h64(sk[64..128], pre, msg, mu[..]);
+    let mut rhopp: [64]u8 = [0; 64];
+    h64(sk[32..64], rnd, mu[..], rhopp[..]);
+    let mut y: [LMAX]Poly = [pzero(); LMAX];
+    let mut yh: [LMAX]Poly = [pzero(); LMAX];
+    let mut z: [LMAX]Poly = [pzero(); LMAX];
+    let mut w: [KMAX]Poly = [pzero(); KMAX];
+    let mut hint: [KMAX][N]u8 = [[0; N]; KMAX];
+    let mut w1b: [1024]u8 = [0; 1024];
+    let wb = 32 * p.w1bits;
+    let mut ctil: [64]u8 = [0; 64];
+    let mut c = pzero();
+    let mut t = pzero();
+    let mut w1 = pzero();
+    let g2 = p.gamma2;
+    let mut kappa: usize = 0;
+    loop {
+        expand_mask(rhopp[..], kappa, p, &mut y);
+        kappa += l;
+        for j in 0..l {
+            yh[j] = y[j];
+            ntt(&mut yh[j]);
+        }
+        // w = A y, and the commitment hash of its high bits
+        for i in 0..k {
+            w[i] = pzero();
+            for j in 0..l {
+                mul_acc(&mut w[i], &a[i][j], &yh[j]);
+            }
+            intt(&mut w[i]);
+            for n in 0..N {
+                w1.c[n] = high_bits(w[i].c[n], g2);
+            }
+            pack(&w1, p.w1bits, w1b[wb * i..wb * (i + 1)]);
+        }
+        let mut x = sha3.Sha3.shake256();
+        x.update(mu[..]);
+        x.update(w1b[..wb * k]);
+        x.squeeze(ctil[..p.ctil]);
+        sample_in_ball(ctil[..p.ctil], p.tau, &mut c);
+        ntt(&mut c);
+        // z = y + c s1; r = w - c s2 (into w), its low bits small
+        let mut reject: u32 = 0;
+        for j in 0..l {
+            pmul(&mut t, &c, &s1h[j]);
+            intt(&mut t);
+            for n in 0..N {
+                z[j].c[n] = addq(y[j].c[n], t.c[n]);
+            }
+            reject |= norm_ge(&z[j], p.gamma1 - p.beta);
+        }
+        for i in 0..k {
+            pmul(&mut t, &c, &s2h[i]);
+            intt(&mut t);
+            for n in 0..N {
+                w[i].c[n] = subq(w[i].c[n], t.c[n]);
+                let mut r0: i32 = 0;
+                _ = decompose(w[i].c[n], g2, &mut r0);
+                reject |= ((g2 - p.beta - 1) -% abs32(r0)) >> 31;
+            }
+        }
+        if reject == 0 {
+            // the hint: where adding c t0 changes the high bits
+            let mut ones: usize = 0;
+            for i in 0..k {
+                pmul(&mut t, &c, &t0h[i]);
+                intt(&mut t);
+                reject |= norm_ge(&t, g2);
+                for n in 0..N {
+                    let r = w[i].c[n];
+                    let hb = 1 - subtle.is_zero32(high_bits(addq(r, t.c[n]), g2) ^ high_bits(r, g2));
+                    hint[i][n] = @truncate(u8, hb);
+                    ones += @as(usize, hb);
+                }
+            }
+            if ones > p.omega {
+                reject = 1;
+            }
+        }
+        if reject == 0 {
+            break;
+        }
+    }
+    // sigEncode: c~, z, and the hint (HintBitPack, Algorithm 20)
+    @mem_copy(sig[..p.ctil], ctil[..p.ctil]);
+    let zb = 32 * p.zbits;
+    for j in 0..l {
+        pack_offset(&z[j], p.gamma1, p.zbits, sig[p.ctil + (zb * j)..p.ctil + (zb * (j + 1))]);
+    }
+    let hb = sig[p.ctil + (zb * l)..p.ctil + (zb * l) + p.omega + k];
+    @mem_set(hb, 0);
+    let mut idx: usize = 0;
+    for i in 0..k {
+        for n in 0..N {
+            if hint[i][n] != 0 {
+                hb[idx] = @truncate(u8, n);
+                idx += 1;
+            }
+        }
+        hb[p.omega + i] = @truncate(u8, idx);
+    }
+    wipe_polys(s1h[..]);
+    wipe_polys(s2h[..]);
+    wipe_polys(t0h[..]);
+    wipe_polys(y[..]);
+    wipe_polys(yh[..]);
+    wipe_polys(w[..]);
+    @volatile_zero(t.c[..]);
+    subtle.zero(rhopp[..]);
+}
+
+// Algorithm 21, HintBitUnpack, strictly: positions increasing within each
+// polynomial, counts in order and at most omega, unused bytes zero.
+fn hint_unpack(p: Params, y: []u8, h: *mut [KMAX][N]u8) bool {
+    let mut idx: usize = 0;
+    for i in 0..p.k {
+        let end = @as(usize, y[p.omega + i]);
+        if (end < idx) or (end > p.omega) {
+            return false;
+        }
+        let first = idx;
+        while idx < end {
+            if (idx > first) and (y[idx - 1] >= y[idx]) {
+                return false;
+            }
+            h.*[i][@as(usize, y[idx])] = 1;
+            idx += 1;
+        }
+    }
+    for i in idx..p.omega {
+        if y[i] != 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Algorithm 8, ML-DSA.Verify_internal, of M' = pre || msg.
+fn verify_with(kind: Kind, pk: []u8, pre: []u8, msg: []u8, sig: []u8) bool {
+    let p = params(kind);
+    if (pk.len != kind.public_key_size()) or (sig.len != kind.signature_size()) {
+        return false;
+    }
+    let k = p.k;
+    let l = p.l;
+    let zb = 32 * p.zbits;
+    let mut z: [LMAX]Poly = [pzero(); LMAX];
+    for j in 0..l {
+        _ = unpack_offset(sig[p.ctil + (zb * j)..p.ctil + (zb * (j + 1))], p.gamma1, 0xFFFF_FFFF, p.zbits, &mut z[j]);
+        if norm_ge(&z[j], p.gamma1 - p.beta) != 0 {
+            return false;
+        }
+        ntt(&mut z[j]);
+    }
+    let mut hint: [KMAX][N]u8 = [[0; N]; KMAX];
+    if not hint_unpack(p, sig[p.ctil + (zb * l)..], &mut hint) {
+        return false;
+    }
+    let mut a: [KMAX][LMAX]Poly = [[pzero(); LMAX]; KMAX];
+    expand_a(pk[..32], p, &mut a);
+    let mut tr: [64]u8 = [0; 64];
+    h64(pk, "", "", tr[..]);
+    let mut mu: [64]u8 = [0; 64];
+    h64(tr[..], pre, msg, mu[..]);
+    let ctil = sig[..p.ctil];
+    let mut c = pzero();
+    sample_in_ball(ctil, p.tau, &mut c);
+    ntt(&mut c);
+    let mut w1b: [1024]u8 = [0; 1024];
+    let wb = 32 * p.w1bits;
+    let mut t = pzero();
+    let mut w = pzero();
+    for i in 0..k {
+        // w'approx = A z - c t1 2^d, and its high bits by the hint
+        w = pzero();
+        for j in 0..l {
+            mul_acc(&mut w, &a[i][j], &z[j]);
+        }
+        unpack(pk[32 + (320 * i)..], 10, &mut t);
+        for n in 0..N {
+            t.c[n] <<= 13;
+        }
+        ntt(&mut t);
+        for n in 0..N {
+            w.c[n] = subq(w.c[n], mulq(c.c[n], t.c[n]));
+        }
+        intt(&mut w);
+        for n in 0..N {
+            w.c[n] = use_hint(hint[i][n], w.c[n], p.gamma2);
+        }
+        pack(&w, p.w1bits, w1b[wb * i..wb * (i + 1)]);
+    }
+    let mut c2: [64]u8 = [0; 64];
+    let mut x = sha3.Sha3.shake256();
+    x.update(mu[..]);
+    x.update(w1b[..wb * k]);
+    x.squeeze(c2[..p.ctil]);
+    return subtle.equal(c2[..p.ctil], ctil);
+}
+
+/// An ML-DSA private key.
+pub struct PrivateKey {
+    t: Kind,
+    has_xi: bool,
+    xi: [32]u8,
+    sk: [SK_MAX]u8,  // the standard's encoding
+    pk: [PK_MAX]u8,
+
+    /// A new random key (Algorithm 1, ML-DSA.KeyGen).
+    pub fn generate(kind: Kind) MlDsaError!PrivateKey {
+        let mut xi: [32]u8 = [0; 32];
+        random.fill(xi[..]) catch return error.RandomFailed;
+        let key = PrivateKey.from_seed(kind, xi[..])!;
+        subtle.zero(xi[..]);
+        return key;
+    }
+
+    /// The key made from a 32-byte seed (Algorithm 6, ML-DSA.KeyGen_internal).
+    pub fn from_seed(kind: Kind, seed: []u8) MlDsaError!PrivateKey {
+        if seed.len != SEED_SIZE {
+            return error.InvalidLength;
+        }
+        let mut key = PrivateKey.{ t: kind, has_xi: true, xi: [0; 32], sk: [0; SK_MAX], pk: [0; PK_MAX] };
+        @mem_copy(key.xi[..], seed);
+        keygen(params(kind), seed, key.pk[..kind.public_key_size()], key.sk[..kind.private_key_size()]);
+        return key;
+    }
+
+    /// The key in the standard's encoding (private_key_size() bytes), checked:
+    /// s1 and s2 within [-eta, eta], and t0 and tr those that rho, s1 and s2
+    /// give (InvalidKey otherwise).
+    pub fn from_bytes(kind: Kind, b: []u8) MlDsaError!PrivateKey {
+        if b.len != kind.private_key_size() {
+            return error.InvalidLength;
+        }
+        let p = params(kind);
+        let eb = 32 * p.eta_bits;
+        let mut s1: [LMAX]Poly = [pzero(); LMAX];
+        let mut s2: [KMAX]Poly = [pzero(); KMAX];
+        let mut bad: u32 = 0;
+        for j in 0..p.l {
+            bad |= unpack_offset(b[128 + (eb * j)..], p.eta, 2 * p.eta, p.eta_bits, &mut s1[j]);
+        }
+        for i in 0..p.k {
+            bad |= unpack_offset(b[s2_at(p) + (eb * i)..], p.eta, 2 * p.eta, p.eta_bits, &mut s2[i]);
+        }
+        let mut key = PrivateKey.{ t: kind, has_xi: false, xi: [0; 32], sk: [0; SK_MAX], pk: [0; PK_MAX] };
+        @mem_copy(key.sk[..b.len], b);
+        let mut t0b: [3328]u8 = [0; 3328];
+        let t0n = 416 * p.k;
+        let pk = key.pk[..kind.public_key_size()];
+        make_t(p, b[..32], &s1, &s2, pk, t0b[..t0n]);
+        let mut tr: [64]u8 = [0; 64];
+        h64(pk, "", "", tr[..]);
+        let ok = (bad == 0) and subtle.equal(tr[..], b[64..128]) and
+                 subtle.equal(t0b[..t0n], b[t0_at(p)..t0_at(p) + t0n]);
+        wipe_polys(s1[..]);
+        wipe_polys(s2[..]);
+        subtle.zero(t0b[..]);
+        if not ok {
+            key.wipe();
+            return error.InvalidKey;
+        }
+        return key;
+    }
+
+    pub fn kind(self: *PrivateKey) Kind {
+        return self.t;
+    }
+
+    /// Whether the key came from a seed (generate, from_seed), which seed()
+    /// then gives.
+    pub fn has_seed(self: *PrivateKey) bool {
+        return self.has_xi;
+    }
+
+    /// Writes the 32-byte seed (zeros for a key read from bytes).
+    pub fn seed(self: *PrivateKey, out: []mut u8) void {
+        @mem_copy(out[..SEED_SIZE], self.xi[..]);
+    }
+
+    /// Writes the public key (public_key_size() bytes).
+    pub fn public_key(self: *PrivateKey, out: []mut u8) void {
+        let n = self.t.public_key_size();
+        @mem_copy(out[..n], self.pk[..n]);
+    }
+
+    /// Writes the key in the standard's encoding (private_key_size() bytes).
+    pub fn to_bytes(self: *PrivateKey, out: []mut u8) void {
+        let n = self.t.private_key_size();
+        @mem_copy(out[..n], self.sk[..n]);
+    }
+
+    /// Signs msg with the context string ctx (at most 255 bytes; "" for
+    /// none) into sig (signature_size() bytes), hedged: with 32 fresh random
+    /// bytes (Algorithm 2, ML-DSA.Sign).
+    pub fn sign(self: *PrivateKey, msg: []u8, ctx: []u8, sig: []mut u8) MlDsaError!void {
+        let mut rnd: [32]u8 = [0; 32];
+        random.fill(rnd[..]) catch return error.RandomFailed;
+        sign_ctx(self, msg, ctx, rnd[..], sig)!;
+        subtle.zero(rnd[..]);
+    }
+
+    /// sign, deterministic: the same signature for the same message and
+    /// context every time (rnd all zeros).
+    pub fn sign_deterministic(self: *PrivateKey, msg: []u8, ctx: []u8, sig: []mut u8) MlDsaError!void {
+        let rnd: [32]u8 = [0; 32];
+        sign_ctx(self, msg, ctx, rnd[..], sig)!;
+    }
+
+    /// Algorithm 7, ML-DSA.Sign_internal, on M' itself with the given 32
+    /// bytes rnd: for tests against known answers.
+    pub fn sign_internal(self: *PrivateKey, mprime: []u8, rnd: []u8, sig: []mut u8) MlDsaError!void {
+        if (rnd.len != 32) or (sig.len < self.t.signature_size()) {
+            return error.InvalidLength;
+        }
+        sign_with(params(self.t), self.sk[..self.t.private_key_size()], "", mprime, rnd,
+                  sig[..self.t.signature_size()]);
+    }
+
+    /// Overwrites the key with zeros.
+    pub fn wipe(self: *mut PrivateKey) void {
+        subtle.zero(self.xi[..]);
+        subtle.zero(self.sk[..]);
+        self.has_xi = false;
+    }
+}
+
+fn sign_ctx(key: *PrivateKey, msg: []u8, ctx: []u8, rnd: []u8, sig: []mut u8) MlDsaError!void {
+    if ctx.len > 255 {
+        return error.ContextTooLong;
+    }
+    if sig.len < key.t.signature_size() {
+        return error.InvalidLength;
+    }
+    let mut pre: [257]u8 = [0; 257];
+    pre[1] = @truncate(u8, ctx.len);
+    @mem_copy(pre[2..2 + ctx.len], ctx);
+    sign_with(params(key.t), key.sk[..key.t.private_key_size()], pre[..2 + ctx.len], msg, rnd,
+              sig[..key.t.signature_size()]);
+}
+
+/// Is sig a signature of msg with context ctx by the holder of public key pk
+/// (Algorithm 3, ML-DSA.Verify)? Keys and signatures of the wrong length,
+/// and contexts over 255 bytes, are not.
+pub fn verify(kind: Kind, pk: []u8, msg: []u8, ctx: []u8, sig: []u8) bool {
+    if ctx.len > 255 {
+        return false;
+    }
+    let mut pre: [257]u8 = [0; 257];
+    pre[1] = @truncate(u8, ctx.len);
+    @mem_copy(pre[2..2 + ctx.len], ctx);
+    return verify_with(kind, pk, pre[..2 + ctx.len], msg, sig);
+}
+
+/// Algorithm 8, ML-DSA.Verify_internal, on M' itself: for tests against
+/// known answers.
+pub fn verify_internal(kind: Kind, pk: []u8, mprime: []u8, sig: []u8) bool {
+    return verify_with(kind, pk, "", mprime, sig);
+}
+
+// -----------------------------------------------------------------------------
+// Tests: NIST's ACVP vectors for FIPS 204 (testdata/mldsa_acvp.txt), and
+// the arithmetic against its definitions
+// -----------------------------------------------------------------------------
+
+fn unhex(s: []u8, out: []mut u8) []mut u8 {
+    if strs.eq(s, "-") {
+        return out[..0];
+    }
+    for i in 0..s.len / 2 {
+        out[i] = (hexv(s[2 * i]) << 4) | hexv(s[(2 * i) + 1]);
+    }
+    return out[..s.len / 2];
+}
+
+fn hexv(c: u8) u8 {
+    if c <= '9' {
+        return c - '0';
+    }
+    return ((c | 0x20) - 'a') + 10;
+}
+
+// a reproducible polynomial
+fn test_poly(seed: u64) Poly {
+    let mut f = pzero();
+    let mut x = seed;
+    for j in 0..N {
+        x = (x *% 6364136223846793005) +% 1442695040888963407;
+        f.c[j] = @truncate(u32, (x >> 33) % @as(u64, Q));
+    }
+    return f;
+}
+
+// Decompose by its definition
+fn decompose_ref(r: u32, g2: u32, r0: *mut i32) u32 {
+    let d2 = @bit_cast(i32, 2 * g2);
+    let mut v = @bit_cast(i32, r % (2 * g2));
+    if v > @bit_cast(i32, g2) {
+        v -= d2;
+    }
+    if (@bit_cast(i32, r) - v) == @bit_cast(i32, Q - 1) {
+        r0.* = v - 1;
+        return 0;
+    }
+    r0.* = v;
+    return @bit_cast(u32, (@bit_cast(i32, r) - v) / d2);
+}
+
+test "arithmetic" {
+    let mut x: u64 = 1;
+    for i in @as(u32, 0)..100000 {
+        x = (x *% 6364136223846793005) +% 1442695040888963407;
+        let a = @truncate(u32, (x >> 20) % @as(u64, Q));
+        let b = @truncate(u32, (x >> 3) % @as(u64, Q));
+        @expect_eq(mulq(a, b), @truncate(u32, (@as(u64, a) * @as(u64, b)) % @as(u64, Q)));
+        @expect_eq(reduce64(x >> 16), @truncate(u32, (x >> 16) % @as(u64, Q)));
+        _ = i;
+    }
+    @expect_eq(mulq(Q - 1, Q - 1), 1);
+    // the NTT and its inverse, and products: against x^256 = -1
+    let f = test_poly(1);
+    let g = test_poly(2);
+    let mut fh = f;
+    ntt(&mut fh);
+    let mut back = fh;
+    intt(&mut back);
+    for j in 0..N {
+        @expect_eq(back.c[j], f.c[j]);
+    }
+    let mut gh = g;
+    ntt(&mut gh);
+    let mut prod = pzero();
+    pmul(&mut prod, &fh, &gh);
+    intt(&mut prod);
+    let mut want = pzero();
+    for i in 0..N {
+        for j in 0..N {
+            let t = mulq(f.c[i], g.c[j]);
+            if (i + j) < N {
+                want.c[i + j] = addq(want.c[i + j], t);
+            } else {
+                want.c[(i + j) - N] = subq(want.c[(i + j) - N], t);
+            }
+        }
+    }
+    for j in 0..N {
+        @expect_eq(prod.c[j], want.c[j]);
+    }
+    // Power2Round, Decompose, MakeHint and UseHint by their definitions
+    let gs: [2]u32 = [95232, 261888];
+    let mut r: u32 = 0;
+    while r < Q {
+        let mut t0: i32 = 0;
+        let t1 = power2round(r, &mut t0);
+        @expect((t0 > -4096) and (t0 <= 4096));
+        @expect_eq(@bit_cast(i32, t1 << 13) + t0, @bit_cast(i32, r));
+        for g2 in gs {
+            let mut r0: i32 = 0;
+            let mut w0: i32 = 0;
+            @expect_eq(decompose(r, g2, &mut r0), decompose_ref(r, g2, &mut w0));
+            @expect_eq(r0, w0);
+            // UseHint(MakeHint(z, r), r) = HighBits(r + z), for |z| <= gamma2
+            let zs: [4]u32 = [1, g2 / 3, Q - g2, Q - 7];
+            for z in zs {
+                let h = 1 - subtle.is_zero32(high_bits(addq(r, z), g2) ^ high_bits(r, g2));
+                @expect_eq(use_hint(@truncate(u8, h), r, g2), high_bits(addq(r, z), g2));
+            }
+        }
+        r += 997;
+        if r > (Q - 1000) {
+            r = Q - 1;
+            let mut t0b: i32 = 0;
+            _ = power2round(r, &mut t0b);
+            for g2 in gs {
+                let mut r0: i32 = 0;
+                let mut w0: i32 = 0;
+                @expect_eq(decompose(r, g2, &mut r0), decompose_ref(r, g2, &mut w0));
+                @expect_eq(r0, w0);
+            }
+            break;
+        }
+    }
+}
+
+test "round trip" {
+    let kinds: [3]Kind = [Kind.ML_DSA_44, Kind.ML_DSA_65, Kind.ML_DSA_87];
+    let mut seed: [32]u8 = [0; 32];
+    let mut pk: [PK_MAX]u8 = [0; PK_MAX];
+    let mut pk2: [PK_MAX]u8 = [0; PK_MAX];
+    let mut sig: [4627]u8 = [0; 4627];
+    let mut sig2: [4627]u8 = [0; 4627];
+    let mut b: [SK_MAX]u8 = [0; SK_MAX];
+    let mut b2: [SK_MAX]u8 = [0; SK_MAX];
+    for kind in kinds {
+        seed[0] += 1;
+        let p = params(kind);
+        let pn = kind.public_key_size();
+        let sn = kind.signature_size();
+        let kn = kind.private_key_size();
+        let key = PrivateKey.from_seed(kind, seed[..])!;
+        @expect(key.has_seed());
+        key.public_key(pk[..]);
+        let msg = "attack at dawn";
+        key.sign(msg, "ctx", sig[..])!;
+        @expect(verify(kind, pk[..pn], msg, "ctx", sig[..sn]));
+        @expect(not verify(kind, pk[..pn], "attack at dusk", "ctx", sig[..sn]));
+        @expect(not verify(kind, pk[..pn], msg, "", sig[..sn]));
+        @expect(not verify(kind, pk[..pn], msg, "ctx", sig[..sn - 1]));
+        sig[100] ^= 1;
+        @expect(not verify(kind, pk[..pn], msg, "ctx", sig[..sn]));
+        sig[100] ^= 1;
+        sig[sn - 1] ^= 1;  // a hint count
+        @expect(not verify(kind, pk[..pn], msg, "ctx", sig[..sn]));
+        // hedged signatures differ, deterministic ones repeat
+        key.sign(msg, "ctx", sig2[..])!;
+        @expect(not @mem_eq(sig[..sn], sig2[..sn]));
+        @expect(verify(kind, pk[..pn], msg, "ctx", sig2[..sn]));
+        key.sign_deterministic(msg, "", sig[..])!;
+        key.sign_deterministic(msg, "", sig2[..])!;
+        @expect_eq(sig[..sn], sig2[..sn]);
+        @expect(verify(kind, pk[..pn], msg, "", sig[..sn]));
+        let long: [256]u8 = [7; 256];
+        @expect_eq(error_of(key.sign(msg, long[..], sig[..])), error.ContextTooLong);
+        @expect(not verify(kind, pk[..pn], msg, long[..], sig[..sn]));
+        // the same seed, the same key; and the key's bytes read back
+        let key2 = PrivateKey.from_seed(kind, seed[..])!;
+        key.to_bytes(b[..]);
+        key2.to_bytes(b2[..]);
+        @expect_eq(b[..kn], b2[..kn]);
+        let key3 = PrivateKey.from_bytes(kind, b[..kn])!;
+        @expect(not key3.has_seed());
+        key3.public_key(pk2[..]);
+        @expect_eq(pk[..pn], pk2[..pn]);
+        key3.sign_deterministic(msg, "", sig2[..])!;
+        @expect_eq(sig[..sn], sig2[..sn]);
+        // keys that fail each check: tr, t0, and s1 out of range
+        b[70] ^= 1;
+        @expect_eq(key_error(kind, b[..kn]), error.InvalidKey);
+        b[70] ^= 1;
+        b[t0_at(p) + 5] ^= 4;
+        @expect_eq(key_error(kind, b[..kn]), error.InvalidKey);
+        b[t0_at(p) + 5] ^= 4;
+        let save = b[128];
+        b[128] = 0xFF;  // the first coefficient's bits all ones: above 2 eta
+        @expect_eq(key_error(kind, b[..kn]), error.InvalidKey);
+        b[128] = save;
+        _ = PrivateKey.from_bytes(kind, b[..kn])!;
+        @expect_eq(key_error(kind, b[..kn - 1]), error.InvalidLength);
+    }
+}
+
+fn error_of(r: MlDsaError!void) error {
+    r catch |e| return e;
+    return error.InvalidKey;
+}
+
+fn key_error(kind: Kind, b: []u8) MlDsaError {
+    _ = PrivateKey.from_bytes(kind, b) catch |e| return e;
+    @trap();
+}
+
+fn kind_of(f: []u8) Kind {
+    if strs.eq(f, "44") {
+        return Kind.ML_DSA_44;
+    }
+    if strs.eq(f, "65") {
+        return Kind.ML_DSA_65;
+    }
+    return Kind.ML_DSA_87;
+}
+
+test "ACVP vectors" {
+    let data = fs.read_file("lib/crypto/testdata/mldsa_acvp.txt") catch return;
+    defer mem.free(data);
+    let b1 = mem.alloc.[u8](16384)!;
+    defer mem.free(b1);
+    let b2 = mem.alloc.[u8](16384)!;
+    defer mem.free(b2);
+    let mut b3: [300]u8 = [0; 300];
+    let mut b4: [64]u8 = [0; 64];
+    let mut sig: [4627]u8 = [0; 4627];
+    let mut w: [SK_MAX]u8 = [0; SK_MAX];
+    let mut h: [32]u8 = [0; 32];
+    let mut ls = strs.lines(data);
+    let mut n: usize = 0;
+    while let .some(line) = ls.next() {
+        if (line.len == 0) or (line[0] == '#') {
+            continue;
+        }
+        let mut f: [9][]u8 = [""; 9];
+        let mut nf: usize = 0;
+        let mut it = strs.fields(line);
+        while let .some(x) = it.next() {
+            f[nf] = x;
+            nf += 1;
+        }
+        let kind = kind_of(f[1]);
+        let op = f[0];
+        if strs.eq(op, "keygen") {
+            let key = PrivateKey.from_seed(kind, unhex(f[2], b4[..]))!;
+            key.public_key(w[..]);
+            sha3.sha3_256(w[..kind.public_key_size()], h[..]);
+            @expect_eq(h[..], unhex(f[3], b4[..]));
+            key.to_bytes(w[..]);
+            sha3.sha3_256(w[..kind.private_key_size()], h[..]);
+            @expect_eq(h[..], unhex(f[4], b4[..]));
+        } else if strs.eq(op, "sign") {
+            let key = PrivateKey.from_bytes(kind, unhex(f[3], b1))!;
+            let msg = unhex(f[4], b2);
+            let rnd: [32]u8 = [0; 32];
+            let mut r = unhex(f[6], b4[..]);
+            if r.len == 0 {
+                r = b4[..32];
+                @mem_copy(r, rnd[..]);
+            }
+            let sn = kind.signature_size();
+            if strs.eq(f[2], "ext") {
+                let ctx = unhex(f[5], b3[..]);
+                sign_ctx(&key, msg, ctx, r, sig[..])!;
+            } else {
+                key.sign_internal(msg, r, sig[..])!;
+            }
+            sha3.sha3_256(sig[..sn], h[..]);
+            @expect_eq(h[..], unhex(f[7], b4[..]));
+        } else if strs.eq(op, "verify") {
+            let pk = unhex(f[3], w[..]);
+            let msg = unhex(f[4], b1);
+            let s = unhex(f[6], b2);
+            let mut ok = false;
+            if strs.eq(f[2], "ext") {
+                ok = verify(kind, pk, msg, unhex(f[5], b3[..]), s);
+            } else {
+                ok = verify_internal(kind, pk, msg, s);
+            }
+            @expect_eq(ok, strs.eq(f[7], "pass"));
+        } else {
+            @trap();
+        }
+        n += 1;
+    }
+    @expect_eq(n, 75 + 12 + 18);
+}
