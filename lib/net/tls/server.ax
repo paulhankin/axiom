@@ -99,6 +99,7 @@ struct Hello {
     share: []u8,
     wants_x25519: bool,  // listed in supported_groups
     wants_p256: bool,
+    wants13: u16,  // the TLS 1.3 group listed that we like best (0: none)
     schemes: []u8,
     alpn: []u8,  // the protocol_name_list
     cookie: []u8,
@@ -107,7 +108,8 @@ struct Hello {
 fn parse_client_hello(c: *mut Conn, msg: []u8) TlsError!Hello {
     let mut h = Hello.{ session_id: "", suite: 0, tls13: false, legacy_version: 0, random: "", suites: "",
                         wants_p384: false, ems: false, reneg: false, point_formats: false, fallback: false, group: 0,
-                        share: "", wants_x25519: false, wants_p256: false, schemes: "", alpn: "", cookie: "" };
+                        share: "", wants_x25519: false, wants_p256: false, wants13: 0, schemes: "", alpn: "",
+                        cookie: "" };
     let mut r = cur(msg[4..]);
     h.legacy_version = r.get16()!;
     h.random = r.bytes(32)!;
@@ -156,6 +158,9 @@ fn parse_client_hello(c: *mut Conn, msg: []u8) TlsError!Hello {
             let mut gs = cur(d.vec16()!);
             while not gs.done() {
                 let g = gs.get16()!;
+                if group_rank(g) < group_rank(h.wants13) {
+                    h.wants13 = g;
+                }
                 if g == GROUP_X25519 {
                     h.wants_x25519 = true;
                 } else if g == GROUP_P256 {
@@ -167,12 +172,10 @@ fn parse_client_hello(c: *mut Conn, msg: []u8) TlsError!Hello {
         } else if ty == EXT_KEY_SHARE {
             let mut ks = cur(d.vec16()!);
             while not ks.done() {
+                // the share we like best
                 let g = ks.get16()!;
                 let k = ks.vec16()!;
-                if (g == GROUP_X25519) and (h.group != GROUP_X25519) {
-                    h.group = g;
-                    h.share = k;
-                } else if (g == GROUP_P256) and (h.group == 0) {
+                if group_rank(g) < group_rank(h.group) {
                     h.group = g;
                     h.share = k;
                 }
@@ -308,12 +311,8 @@ fn srv_hello(c: *mut Conn, st: *mut ServerHs) TlsError!void {
         return srv13_flight(c, st, hello);
     }
     // no usable share: ask for one (HelloRetryRequest)
-    let mut g: u16 = 0;
-    if hello.wants_x25519 {
-        g = GROUP_X25519;
-    } else if hello.wants_p256 {
-        g = GROUP_P256;
-    } else {
+    let g = hello.wants13;
+    if g == 0 {
         return c.fail(ALERT_HANDSHAKE_FAILURE, error.HandshakeFailure);
     }
     let mut h1: [48]u8 = [0; 48];
@@ -356,15 +355,17 @@ fn srv13_flight(c: *mut Conn, st: *mut ServerHs, hello: Hello) TlsError!void {
     let tr = &mut st.tr;
     tr.start(hash);
     // our share and the shared secret
-    let mut shares = make_shares()!;
-    let mut shared_buf: [48]u8 = [0; 48];
-    let shared = agree(&shares, hello.group, hello.share, shared_buf[..]) catch return c.fail(
-        ALERT_ILLEGAL_PARAMETER, error.IllegalParameter);
-    let mut ours: []u8 = shares.x25519.public[..];
-    if hello.group == GROUP_P256 {
-        ours = shares.p256_pub[..];
-    }
-    let mut sh = server_hello(st.sid[..st.sid_len], hello.suite, false, hello.group, ours)!;
+    let mut reply = Reply.{ share: [0; MAX_SHARE], share_len: 0, secret: [0; MAX_SHARED], secret_len: 0 };
+    defer reply.wipe();
+    reply_to(hello.group, hello.share, &mut reply) catch |e| {
+        if e == error.RandomFailed {
+            return c.fail(ALERT_INTERNAL_ERROR, e);
+        }
+        return c.fail(ALERT_ILLEGAL_PARAMETER, error.IllegalParameter);
+    };
+    let shared = reply.secret[..reply.secret_len];
+    c.kx_group = hello.group;
+    let mut sh = server_hello(st.sid[..st.sid_len], hello.suite, false, hello.group, reply.share[..reply.share_len])!;
     tr.add(sh.bytes())!;
     c.send_handshake(sh.bytes())!;
     sh.s.deinit();
@@ -594,6 +595,7 @@ fn srv12_flight(c: *mut Conn, st: *mut ServerHs, ch_msg: []u8, hello: Hello) Tls
     tr.add(cm.bytes())!;
     c.send_handshake(cm.bytes())!;
     // ServerKeyExchange: our share, signed with the randoms
+    c.kx_group = group;
     st.eph = eph_new(group)!;
     let pl = st.eph.public_len;
     let mut params: [101]u8 = [0; 101];

@@ -417,6 +417,8 @@ Copyright © WHATWG (Apple, Google, Mozilla, Microsoft), licensed under the
 - `lib/text/markdown/testdata/commonmark-0.31.2.txt`: the CommonMark Spec, by John
   MacFarlane, and `gfm-0.29.txt`: the GitHub Flavored Markdown Spec; both licensed under
   [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+- `lib/crypto/testdata/mlkem_acvp.txt`: test vectors from NIST's ACVP server, for ML-KEM
+  (a work of the US government, not subject to copyright in the United States).
 - `std/time/tz/testdata/`: zones from the tz database (public domain).
 
 ```

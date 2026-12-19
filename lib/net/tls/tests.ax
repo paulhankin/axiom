@@ -370,19 +370,53 @@ nocopy struct FakeServer {
     suite: u16,
     hrr: bool,
     group: u16,
+    second_group: u16,  // after a retry: the share in the second ClientHello
+}
+
+// The next handshake record's body (skipping ChangeCipherSpec).
+fn fake_read(s: net.TcpStream, body: []mut u8) usize {
+    loop {
+        let mut hdr: [5]u8 = [0; 5];
+        s.reader().read_exact(hdr[..]) catch return 0;
+        let n = (@as(usize, hdr[3]) << 8) | @as(usize, hdr[4]);
+        if (n > body.len) or (n < 40) {
+            if (hdr[0] == CT_CHANGE_CIPHER_SPEC) and (n == 1) {
+                s.reader().read_exact(body[..1]) catch return 0;
+                continue;
+            }
+            return 0;
+        }
+        s.reader().read_exact(body[..n]) catch return 0;
+        return n;
+    }
+}
+
+// The group of the first key share in a ClientHello (0: none).
+fn first_share_group(msg: []u8) TlsError!u16 {
+    let mut r = cur(msg[4..]);
+    _ = r.bytes(34)!;
+    _ = r.vec8()!;
+    _ = r.vec16()!;
+    _ = r.vec8()!;
+    let mut e = cur(r.vec16()!);
+    while not e.done() {
+        let ty = e.get16()!;
+        let mut d = cur(e.vec16()!);
+        if ty == EXT_KEY_SHARE {
+            let mut ks = cur(d.vec16()!);
+            return ks.get16()!;
+        }
+    }
+    return 0;
 }
 
 fn fake_serve(f: *mut FakeServer) void {
     let s = f.listener.accept() catch return;
     defer s.close();
-    let mut hdr: [5]u8 = [0; 5];
-    s.reader().read_exact(hdr[..]) catch return;
-    let n = (@as(usize, hdr[3]) << 8) | @as(usize, hdr[4]);
     let mut body: [4096]u8 = [0; 4096];
-    if (n > body.len) or (n < 40) {
+    if fake_read(s, body[..]) == 0 {
         return;
     }
-    s.reader().read_exact(body[..n]) catch return;
     let sl = @as(usize, body[38]);
     let share: [32]u8 = [9; 32];
     let mut sh = server_hello(body[39..39 + sl], f.suite, f.hrr, f.group, share[..]) catch return;
@@ -390,6 +424,14 @@ fn fake_serve(f: *mut FakeServer) void {
     let rec: [5]u8 = [CT_HANDSHAKE, 3, 3, @truncate(u8, sh.s.len() >> 8), @truncate(u8, sh.s.len())];
     s.write_all(rec[..]) catch return;
     s.write_all(sh.s.bytes()) catch return;
+    if f.hrr and (f.group != 0) {
+        let n = fake_read(s, body[..]);
+        if n == 0 {
+            return;
+        }
+        f.second_group = first_share_group(body[..n]) catch return;
+        return;
+    }
     // (until the client's alert and close)
     let mut buf: [256]u8 = [0; 256];
     loop {
@@ -401,14 +443,25 @@ fn fake_serve(f: *mut FakeServer) void {
 }
 
 fn against_server_hello(suite: u16, hrr: bool, group: u16) error {
+    let mut second: u16 = 0;
+    return against_server_hello2(suite, hrr, group, &mut second);
+}
+
+fn against_server_hello2(suite: u16, hrr: bool, group: u16, second: *mut u16) error {
     let mut f = FakeServer.{ listener: net.listen("127.0.0.1", 0) catch |e| return e, suite: suite, hrr: hrr,
-                             group: group };
+                             group: group, second_group: 0 };
     defer f.listener.close();
     let mut th = thread.spawn(fake_serve, &mut f) catch |e| return e;
-    defer th.join();
+    let result = fake_client(f.listener.port());
+    th.join();
+    second.* = f.second_group;
+    return result;
+}
+
+fn fake_client(port: u16) error {
     let mut insecure = ClientConfig.insecure();
     defer insecure.deinit();
-    let st = net.connect("127.0.0.1", f.listener.port()) catch |e| return e;
+    let st = net.connect("127.0.0.1", port) catch |e| return e;
     let c = client(st, "localhost", &insecure) catch |e| return e;
     c.close();
     return error.Closed;
@@ -420,5 +473,103 @@ test "a TLS 1.3 client checks the ServerHello" {
     @expect(against_server_hello(0x1304, false, GROUP_X25519) == error.HandshakeFailure);
     // a retry asking for a group the first hello already had a share for
     @expect(against_server_hello(TLS_AES_128_GCM_SHA256, true, GROUP_X25519) == error.IllegalParameter);
-    @expect(against_server_hello(TLS_AES_128_GCM_SHA256, true, GROUP_P256) == error.IllegalParameter);
+    @expect(against_server_hello(TLS_AES_128_GCM_SHA256, true, GROUP_X25519_MLKEM768) == error.IllegalParameter);
+    // or for a group never offered (P-521)
+    @expect(against_server_hello(TLS_AES_128_GCM_SHA256, true, 0x0019) == error.IllegalParameter);
+    // a retry asking for a group offered without a share: the second hello
+    // has one share, of that group
+    let mut second: u16 = 0;
+    _ = against_server_hello2(TLS_AES_128_GCM_SHA256, true, GROUP_P384, &mut second);
+    @expect_eq(second, GROUP_P384);
+    _ = against_server_hello2(TLS_AES_128_GCM_SHA256, true, GROUP_SECP384R1_MLKEM1024, &mut second);
+    @expect_eq(second, GROUP_SECP384R1_MLKEM1024);
+}
+
+fn connect_with_groups(port: u16, cert: []u8, groups: []u16, max: u16) !u16 {
+    let mut ccfg = ClientConfig.with_roots_pem(cert)!;
+    defer ccfg.deinit();
+    ccfg.groups = groups;
+    ccfg.max_version = max;
+    let c = connect("localhost", port, &ccfg)!;
+    defer c.close();
+    c.write_all("ping")!;
+    let mut buf: [4]u8 = [0; 4];
+    c.reader().read_exact(buf[..])!;
+    @expect_eq(buf[..], "ping");
+    return c.group();
+}
+
+fn error_of(r: !u16) error {
+    _ = r catch |e| return e;
+    return error.Done;
+}
+
+test "key exchange groups" {
+    let cert = join(TEST_CERT[..])!;
+    defer mem.free(cert);
+    let key = join(TEST_KEY[..])!;
+    defer mem.free(key);
+    let mut scfg = ServerConfig.from_pem(cert, key)!;
+    defer scfg.deinit();
+    let mut ts = TestServer.{ listener: net.listen("127.0.0.1", 0)!, cfg: &scfg, failures: 0 };
+    let port = ts.listener.port();
+    let mut th = thread.spawn(test_serve, &mut ts)!;
+
+    // by default: ML-KEM-768 with X25519
+    @expect_eq(connect_with_groups(port, cert, [], VERSION_1_3)!, GROUP_X25519_MLKEM768);
+    // each group alone, in TLS 1.3 and (the curves) in TLS 1.2
+    let all: [5]u16 = [GROUP_X25519_MLKEM768, GROUP_SECP384R1_MLKEM1024, GROUP_X25519, GROUP_P384, GROUP_P256];
+    for i in @as(usize, 0)..all.len {
+        @expect_eq(connect_with_groups(port, cert, all[i..i + 1], VERSION_1_3)!, all[i]);
+        if i >= 2 {
+            @expect_eq(connect_with_groups(port, cert, all[i..i + 1], VERSION_1_2)!, all[i]);
+        }
+    }
+    // the server takes the share it is sent (the first group's) rather
+    // than ask for one it likes better
+    let two: [2]u16 = [GROUP_X25519, GROUP_P384];
+    @expect_eq(connect_with_groups(port, cert, two[..], VERSION_1_3)!, GROUP_X25519);
+    // a hybrid alone, with TLS 1.2 only, leaves nothing to offer
+    @expect(error_of(connect_with_groups(port, cert, all[..1], VERSION_1_2)) == error.InvalidArgument);
+    let bad: [1]u16 = [0x0019];
+    @expect(error_of(connect_with_groups(port, cert, bad[..], VERSION_1_3)) == error.InvalidArgument);
+
+    ts.listener.close();
+    th.join();
+    @expect_eq(ts.failures, 2);  // the two refused before the handshake
+}
+
+test "a TLS 1.3 server asks for a group it likes" {
+    let cert = join(TEST_CERT[..])!;
+    defer mem.free(cert);
+    let key = join(TEST_KEY[..])!;
+    defer mem.free(key);
+    let mut scfg = ServerConfig.from_pem(cert, key)!;
+    defer scfg.deinit();
+    let mut ts = TestServer.{ listener: net.listen("127.0.0.1", 0)!, cfg: &scfg, failures: 0 };
+    let port = ts.listener.port();
+    let mut th = thread.spawn(test_serve, &mut ts)!;
+    // a hello listing X25519 and ML-KEM-1024 with P-384, with a share of
+    // neither (one of P-521's number): the retry asks for the hybrid
+    let st = net.connect("127.0.0.1", port)!;
+    let c = new_conn(st, true)!;
+    let mut ccfg = ClientConfig.insecure();
+    defer ccfg.deinit();
+    let mut sh = new_share(GROUP_X25519)!;
+    sh.group = 0x0019;
+    let shares: [1]KeyShare = [sh];
+    let groups: [2]u16 = [GROUP_X25519, GROUP_SECP384R1_MLKEM1024];
+    let rnd: [32]u8 = [7; 32];
+    let mut ch = client_hello(c, &ccfg, [], groups[..], shares[..], rnd[..], rnd[..], "")!;
+    defer ch.s.deinit();
+    c.send_handshake(ch.bytes())!;
+    let msg = c.next_message()!;
+    let hrr = parse_server_hello(msg)!;
+    @expect(hrr.hrr);
+    @expect_eq(hrr.group, GROUP_SECP384R1_MLKEM1024);
+    c.stream.close();
+    c.hs.deinit();
+    mem.destroy(c);
+    ts.listener.close();
+    th.join();
 }

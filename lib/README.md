@@ -33,7 +33,7 @@ LGPL 2.1 or later (`audio/internal/aac/LICENSE`); a program includes it only by 
 | [`net/websocket`](net/websocket.ax) | WebSocket (RFC 6455): `connect` (ws://, wss://), `accept` in an `http` handler; text, binary, ping, close (`Opcode`); fragmentation, automatic pongs, strict validation (masking, UTF-8, close codes, message size) |
 | [`net/http2`](net/http2.ax) | HTTP/2 (RFC 9113): `Conn` (framing, streams, flow control, settings, ping, goaway; strict checks and limits), `Client` for requests over any connection |
 | [`net/hpack`](net/hpack.ax) | HPACK (RFC 7541): `Encoder` and `Decoder` with dynamic tables and Huffman coding; byte-for-byte as Python's hpack ([`net/hpack/testdata`](net/hpack/testdata)) |
-| [`net/tls`](net/tls.ax) | TLS 1.3 and 1.2 client and server (`connect`, `client`, `server` → `Conn`, a `Reader`/`Writer`): AES-GCM and ChaCha20-Poly1305, X25519, P-256 and P-384 key exchange, Ed25519 / ECDSA (P-256, P-384) / RSA certificates, chain and host-name verification against the system's roots, ALPN, SNI, key updates; TLS 1.2 with peers that lack 1.3 (ECDHE with the same AEADs, extended master secret, downgrade protection; `ClientConfig.min_version`/`max_version`, `Conn.version()`), checked against OpenSSL both ways |
+| [`net/tls`](net/tls.ax) | TLS 1.3 and 1.2 client and server (`connect`, `client`, `server` → `Conn`, a `Reader`/`Writer`): AES-GCM and ChaCha20-Poly1305, hybrid post-quantum key exchange (X25519MLKEM768, the default, and SecP384r1MLKEM1024) and X25519, P-384 and P-256 (`ClientConfig.groups`, `Conn.group()`), Ed25519 / ECDSA (P-256, P-384) / RSA certificates, chain and host-name verification against the system's roots, ALPN, SNI, key updates; TLS 1.2 with peers that lack 1.3 (ECDHE with the same AEADs, extended master secret, downgrade protection; `ClientConfig.min_version`/`max_version`, `Conn.version()`), checked against OpenSSL both ways |
 
 ## Encodings and data formats
 
@@ -177,6 +177,7 @@ involved.
 | [`crypto/chacha20poly1305`](crypto/chacha20poly1305.ax) | ChaCha20, Poly1305 and their AEAD |
 | [`crypto/curve25519`](crypto/curve25519.ax) | X25519 key agreement and Ed25519 signatures |
 | [`crypto/ec`](crypto/ec.ax) | P-256 and P-384: ECDH and ECDSA |
+| [`crypto/mlkem`](crypto/mlkem.ax) | ML-KEM-512, -768 and -1024 (FIPS 203), the post-quantum key encapsulation: `DecapsulationKey` (`generate`, `from_seed`, `encapsulation_key`, `decapsulate` with implicit rejection), `encapsulate`, `check_encapsulation_key`. Checked against NIST's ACVP test vectors ([`crypto/testdata`](crypto/testdata)) |
 | [`crypto/rsa`](crypto/rsa.ax) | RSA signatures, PKCS #1 v1.5 and PSS (over `bigint`) |
 | [`crypto/der`](crypto/der.ax) | Reading ASN.1 DER |
 | [`crypto/x509`](crypto/x509.ax) | X.509 certificates (`KeyKind`, `SigAlg`), PEM, private keys, `CertPool` (with the system's roots), chain verification |

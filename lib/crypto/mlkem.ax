@@ -1,0 +1,785 @@
+// =============================================================================
+// lib/crypto/mlkem.ax - ML-KEM (FIPS 203), the module-lattice key
+// encapsulation mechanism: ML-KEM-512, ML-KEM-768 and ML-KEM-1024.
+//
+//     let dk = mlkem.DecapsulationKey.generate(mlkem.Kind.ML_KEM_768)!;
+//     dk.encapsulation_key(ek[..]);                 // 1184 bytes
+//     mlkem.encapsulate(ek[..], ct[..], k1[..])!;   // 1088 bytes, a 32-byte secret
+//     dk.decapsulate(ct[..], k2[..])!;              // the same 32 bytes
+//
+// Written from FIPS 203 (August 2024): the algorithm numbers below are its.
+// A decapsulation key is stored as the standard's dk (its 64-byte seed is
+// not kept). Encapsulation keys are checked as section 7.2 requires (each
+// coefficient below q), and a decapsulation key read from bytes as section
+// 7.3 does (its hash of the encapsulation key).
+//
+// Coefficients are kept in [0, q) and reduced by Barrett multiplication,
+// with masked final subtractions; compression divides by q with a
+// multiplication too. Nothing branches on, or indexes memory by, a secret:
+// decapsulation's implicit rejection selects its result with a mask.
+// =============================================================================
+
+import "std/hash/sha3" as sha3;
+import "std/mem" as mem;
+import "std/os/fs" as fs;
+import "std/os/random" as random;
+import "std/str" as strs;
+import "subtle.ax" as subtle;
+
+pub error MlKemError { InvalidKey, InvalidLength, RandomFailed }
+
+/// The parameter sets.
+pub enum Kind: u8 {
+    ML_KEM_512,
+    ML_KEM_768,
+    ML_KEM_1024,
+
+    /// The size of an encapsulation key in bytes (800, 1184, 1568).
+    pub fn encapsulation_key_size(self: Kind) usize {
+        return (384 * params(self).k) + 32;
+    }
+
+    /// The size of a decapsulation key in bytes (1632, 2400, 3168).
+    pub fn decapsulation_key_size(self: Kind) usize {
+        return (768 * params(self).k) + 96;
+    }
+
+    /// The size of a ciphertext in bytes (768, 1088, 1568).
+    pub fn ciphertext_size(self: Kind) usize {
+        let p = params(self);
+        return 32 * ((@as(usize, p.du) * p.k) + @as(usize, p.dv));
+    }
+
+    /// The parameter set whose encapsulation keys are n bytes long.
+    pub fn of_encapsulation_key(n: usize) MlKemError!Kind {
+        let all: [3]Kind = [Kind.ML_KEM_512, Kind.ML_KEM_768, Kind.ML_KEM_1024];
+        for t in all {
+            if t.encapsulation_key_size() == n {
+                return t;
+            }
+        }
+        return error.InvalidLength;
+    }
+}
+
+/// The size of a shared secret in bytes.
+pub const SHARED_SECRET_SIZE: usize = 32;
+
+const N: usize = 256;
+const Q: u32 = 3329;
+const KMAX: usize = 4;
+
+struct Params {
+    k: usize,
+    eta1: usize,
+    du: u32,
+    dv: u32,
+}
+
+fn params(t: Kind) Params {
+    match t {
+        .ML_KEM_512  => { return Params.{ k: 2, eta1: 3, du: 10, dv: 4 }; }
+        .ML_KEM_768  => { return Params.{ k: 3, eta1: 2, du: 10, dv: 4 }; }
+        .ML_KEM_1024 => { return Params.{ k: 4, eta1: 2, du: 11, dv: 5 }; }
+    }
+}
+
+const ETA2: usize = 2;
+
+// -----------------------------------------------------------------------------
+// Arithmetic modulo q
+// -----------------------------------------------------------------------------
+
+// x - q when x >= q, for x < 2q.
+fn csub(x: u32) u32 {
+    let s = x -% Q;
+    return s +% (Q & (0 -% (s >> 31)));
+}
+
+// x mod q, for any x < 2^32 (Barrett: t = floor(x * floor(2^32 / q) / 2^32)
+// is floor(x / q) or one less, so x - t q < 2q).
+fn reduce(x: u32) u32 {
+    let t = @truncate(u32, (@as(u64, x) * 1290167) >> 32);
+    return csub(x -% (t *% Q));
+}
+
+fn add(a: u32, b: u32) u32 {
+    return csub(a + b);
+}
+
+fn sub(a: u32, b: u32) u32 {
+    return csub((a + Q) - b);
+}
+
+// 17^BitRev7(i) mod q (section 4.3)
+let ZETA: [128]u32 = [1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746, 296, 2447,
+                      1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821, 289, 331, 3253,
+                      1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915, 2319, 1435, 807, 452,
+                      1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910, 17, 2761, 583, 2649, 1637,
+                      723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050, 1703, 1651, 2789, 1789, 1847, 952,
+                      1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641, 1584, 2298, 2037, 3220, 375, 2549, 2090,
+                      1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594, 2804, 1092, 403, 1026, 1143, 2150, 2775, 886,
+                      1722, 1212, 1874, 1029, 2110, 2935, 885, 2154];
+// 17^(2 BitRev7(i) + 1) mod q (section 4.3.1)
+let GAMMA: [128]u32 = [17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229, 1409,
+                       1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279, 1703, 1626,
+                       1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642, 939, 2390, 2308,
+                       1021, 2437, 892, 2388, 941, 733, 2596, 2337, 992, 268, 3061, 641, 2688, 1584, 1745, 2298, 1031,
+                       2037, 1292, 3220, 109, 375, 2954, 2549, 780, 2090, 1239, 1645, 1684, 1063, 2266, 319, 3010, 2773,
+                       556, 757, 2572, 2099, 1230, 561, 2768, 2466, 863, 2594, 735, 2804, 525, 1092, 2237, 403, 2926,
+                       1026, 2303, 1143, 2186, 2150, 1179, 2775, 554, 886, 2443, 1722, 1607, 1212, 2117, 1874, 1455,
+                       1029, 2300, 2110, 1219, 2935, 394, 885, 2444, 2154, 1175];
+/// A polynomial of R_q (or its NTT), coefficients in [0, q).
+struct Poly {
+    c: [N]u32,
+}
+
+fn pzero() Poly {
+    return Poly.{ c: [0; N] };
+}
+
+// Algorithm 9, NTT
+fn ntt(f: *mut Poly) void {
+    let mut i: usize = 1;
+    let mut len: usize = 128;
+    while len >= 2 {
+        let mut start: usize = 0;
+        while start < N {
+            let z = ZETA[i];
+            i += 1;
+            for j in start..start + len {
+                let t = reduce(z * f.c[j + len]);
+                f.c[j + len] = sub(f.c[j], t);
+                f.c[j] = add(f.c[j], t);
+            }
+            start += 2 * len;
+        }
+        len /= 2;
+    }
+}
+
+// Algorithm 10, NTT^-1
+fn intt(f: *mut Poly) void {
+    let mut i: usize = 127;
+    let mut len: usize = 2;
+    while len <= 128 {
+        let mut start: usize = 0;
+        while start < N {
+            let z = ZETA[i];
+            i -= 1;
+            for j in start..start + len {
+                let t = f.c[j];
+                f.c[j] = add(t, f.c[j + len]);
+                f.c[j + len] = reduce(z * sub(f.c[j + len], t));
+            }
+            start += 2 * len;
+        }
+        len *= 2;
+    }
+    for j in 0..N {
+        f.c[j] = reduce(f.c[j] * 3303);  // (128^-1 mod q)
+    }
+}
+
+// acc += f * g in the NTT domain (Algorithms 11 and 12)
+fn mul_acc(acc: *mut Poly, f: *Poly, g: *Poly) void {
+    for i in @as(usize, 0)..128 {
+        let a0 = f.c[2 * i];
+        let a1 = f.c[(2 * i) + 1];
+        let b0 = g.c[2 * i];
+        let b1 = g.c[(2 * i) + 1];
+        let c0 = reduce((a0 * b0) + (reduce(a1 * b1) * GAMMA[i]));
+        let c1 = reduce((a0 * b1) + (a1 * b0));
+        acc.c[2 * i] = add(acc.c[2 * i], c0);
+        acc.c[(2 * i) + 1] = add(acc.c[(2 * i) + 1], c1);
+    }
+}
+
+fn padd(f: *mut Poly, g: *Poly) void {
+    for j in 0..N {
+        f.c[j] = add(f.c[j], g.c[j]);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Encoding, compression and sampling
+// -----------------------------------------------------------------------------
+
+// Algorithm 5, ByteEncode_d: 256 d-bit integers into 32 d bytes, the low
+// bits first.
+fn encode(f: *Poly, d: u32, out: []mut u8) void {
+    let mut acc: u64 = 0;
+    let mut bits: u32 = 0;
+    let mut o: usize = 0;
+    for j in 0..N {
+        acc |= @as(u64, f.c[j]) << @as(u64, bits);
+        bits += d;
+        while bits >= 8 {
+            out[o] = @truncate(u8, acc);
+            o += 1;
+            acc >>= 8;
+            bits -= 8;
+        }
+    }
+}
+
+// Algorithm 6, ByteDecode_d (for d = 12, the integers as they are: below
+// 4096, which the caller checks or reduces).
+fn decode(b: []u8, d: u32, f: *mut Poly) void {
+    let mut acc: u64 = 0;
+    let mut bits: u32 = 0;
+    let mut i: usize = 0;
+    let mask = (@as(u64, 1) << @as(u64, d)) - 1;
+    for j in 0..N {
+        while bits < d {
+            acc |= @as(u64, b[i]) << @as(u64, bits);
+            i += 1;
+            bits += 8;
+        }
+        f.c[j] = @truncate(u32, acc & mask);
+        acc >>= @as(u64, d);
+        bits -= d;
+    }
+}
+
+// Compress_d (section 4.2.1): round(2^d x / q) mod 2^d, as
+// floor((2^(d+1) x + q) / 2q); the division by 2q = 6658 is a multiplication
+// by ceil(2^37 / 6658), exact for numerators below 2^24.
+fn compress(x: u32, d: u32) u32 {
+    let n = @as(u64, (x << (d + 1)) + Q);
+    let t = @truncate(u32, (n * 20642679) >> 37);
+    return t & ((@as(u32, 1) << d) - 1);
+}
+
+// Decompress_d: round(q y / 2^d)
+fn decompress(y: u32, d: u32) u32 {
+    return ((y * Q) + (@as(u32, 1) << (d - 1))) >> d;
+}
+
+// Algorithm 7, SampleNTT: from SHAKE128(rho || j || i), coefficients of 12
+// bits below q, two from every three bytes. (The values tested are public:
+// the matrix A is.)
+fn sample_ntt(rho: []u8, j: u8, i: u8, f: *mut Poly) void {
+    let mut x = sha3.Sha3.shake128();
+    x.update(rho);
+    let ji: [2]u8 = [j, i];
+    x.update(ji[..]);
+    let mut buf: [168]u8 = [0; 168];
+    let mut n: usize = 0;
+    while n < N {
+        x.squeeze(buf[..]);
+        let mut p: usize = 0;
+        while (p < 168) and (n < N) {
+            let d1 = @as(u32, buf[p]) | ((@as(u32, buf[p + 1]) & 15) << 8);
+            let d2 = (@as(u32, buf[p + 1]) >> 4) | (@as(u32, buf[p + 2]) << 4);
+            if d1 < Q {
+                f.c[n] = d1;
+                n += 1;
+            }
+            if (d2 < Q) and (n < N) {
+                f.c[n] = d2;
+                n += 1;
+            }
+            p += 3;
+        }
+    }
+}
+
+// Algorithm 8, SamplePolyCBD_eta, of PRF_eta(s, b) = SHAKE256(s || b, 64 eta)
+fn sample_cbd(s: []u8, b: u8, eta: usize, f: *mut Poly) void {
+    let mut x = sha3.Sha3.shake256();
+    x.update(s);
+    let bb: [1]u8 = [b];
+    x.update(bb[..]);
+    let mut buf: [192]u8 = [0; 192];
+    let r = buf[..64 * eta];
+    x.squeeze(r);
+    for i in 0..N {
+        let mut a: u32 = 0;
+        let mut c: u32 = 0;
+        for j in 0..eta {
+            let p = (2 * i * eta) + j;
+            let q = p + eta;
+            a += @as(u32, (r[p / 8] >> @truncate(u8, p % 8)) & 1);
+            c += @as(u32, (r[q / 8] >> @truncate(u8, q % 8)) & 1);
+        }
+        f.c[i] = sub(a, c);
+    }
+}
+
+// the matrix A (in the NTT domain), or its transpose
+fn matrix(rho: []u8, k: usize, transpose: bool, a: *mut [KMAX][KMAX]Poly) void {
+    for i in 0..k {
+        for j in 0..k {
+            if transpose {
+                sample_ntt(rho, @truncate(u8, i), @truncate(u8, j), &mut a.*[i][j]);
+            } else {
+                sample_ntt(rho, @truncate(u8, j), @truncate(u8, i), &mut a.*[i][j]);
+            }
+        }
+    }
+}
+
+fn g_hash(a: []u8, b: []u8, out: []mut u8) void {
+    let mut x = sha3.Sha3.sha3_512();
+    x.update(a);
+    x.update(b);
+    x.final(out[..64]);
+}
+
+// -----------------------------------------------------------------------------
+// K-PKE (section 5)
+// -----------------------------------------------------------------------------
+
+// Algorithm 13, K-PKE.KeyGen: ek_pke into ek (384 k + 32 bytes), dk_pke into dk (384 k)
+fn pke_keygen(p: Params, d: []u8, ek: []mut u8, dk: []mut u8) void {
+    let mut gb: [64]u8 = [0; 64];
+    let kb: [1]u8 = [@truncate(u8, p.k)];
+    g_hash(d, kb[..], gb[..]);
+    let rho = gb[..32];
+    let sigma = gb[32..64];
+    let mut a: [KMAX][KMAX]Poly = [[pzero(); KMAX]; KMAX];
+    matrix(rho, p.k, false, &mut a);
+    let mut s: [KMAX]Poly = [pzero(); KMAX];
+    let mut e: [KMAX]Poly = [pzero(); KMAX];
+    let mut nn: u8 = 0;
+    for i in 0..p.k {
+        sample_cbd(sigma, nn, p.eta1, &mut s[i]);
+        nn += 1;
+    }
+    for i in 0..p.k {
+        sample_cbd(sigma, nn, p.eta1, &mut e[i]);
+        nn += 1;
+    }
+    for i in 0..p.k {
+        ntt(&mut s[i]);
+        ntt(&mut e[i]);
+    }
+    for i in 0..p.k {
+        let mut t = e[i];
+        for j in 0..p.k {
+            mul_acc(&mut t, &a[i][j], &s[j]);
+        }
+        encode(&t, 12, ek[384 * i..384 * (i + 1)]);
+        encode(&s[i], 12, dk[384 * i..384 * (i + 1)]);
+    }
+    @mem_copy(ek[384 * p.k..(384 * p.k) + 32], rho);
+    subtle.zero(gb[..]);
+}
+
+// Algorithm 14, K-PKE.Encrypt (ek checked already)
+fn pke_encrypt(p: Params, ek: []u8, m: []u8, r: []u8, c: []mut u8) void {
+    let k = p.k;
+    let mut t: [KMAX]Poly = [pzero(); KMAX];
+    for i in 0..k {
+        decode(ek[384 * i..384 * (i + 1)], 12, &mut t[i]);
+    }
+    let rho = ek[384 * k..(384 * k) + 32];
+    let mut a: [KMAX][KMAX]Poly = [[pzero(); KMAX]; KMAX];
+    matrix(rho, k, true, &mut a);
+    let mut y: [KMAX]Poly = [pzero(); KMAX];
+    let mut nn: u8 = 0;
+    for i in 0..k {
+        sample_cbd(r, nn, p.eta1, &mut y[i]);
+        nn += 1;
+    }
+    let mut e1: [KMAX]Poly = [pzero(); KMAX];
+    for i in 0..k {
+        sample_cbd(r, nn, ETA2, &mut e1[i]);
+        nn += 1;
+    }
+    let mut e2 = pzero();
+    sample_cbd(r, nn, ETA2, &mut e2);
+    for i in 0..k {
+        ntt(&mut y[i]);
+    }
+    let cu = 32 * @as(usize, p.du);
+    for i in 0..k {
+        let mut u = pzero();
+        for j in 0..k {
+            mul_acc(&mut u, &a[i][j], &y[j]);
+        }
+        intt(&mut u);
+        padd(&mut u, &e1[i]);
+        for j in 0..N {
+            u.c[j] = compress(u.c[j], p.du);
+        }
+        encode(&u, p.du, c[cu * i..cu * (i + 1)]);
+    }
+    let mut v = pzero();
+    for j in 0..k {
+        mul_acc(&mut v, &t[j], &y[j]);
+    }
+    intt(&mut v);
+    padd(&mut v, &e2);
+    let mut mu = pzero();
+    decode(m, 1, &mut mu);
+    for j in 0..N {
+        v.c[j] = compress(add(v.c[j], decompress(mu.c[j], 1)), p.dv);
+    }
+    encode(&v, p.dv, c[cu * k..(cu * k) + (32 * @as(usize, p.dv))]);
+}
+
+// Algorithm 15, K-PKE.Decrypt
+fn pke_decrypt(p: Params, dk: []u8, c: []u8, m: []mut u8) void {
+    let k = p.k;
+    let cu = 32 * @as(usize, p.du);
+    let mut w = pzero();
+    for i in 0..k {
+        let mut u = pzero();
+        decode(c[cu * i..cu * (i + 1)], p.du, &mut u);
+        for j in 0..N {
+            u.c[j] = decompress(u.c[j], p.du);
+        }
+        ntt(&mut u);
+        let mut s = pzero();
+        decode(dk[384 * i..384 * (i + 1)], 12, &mut s);
+        mul_acc(&mut w, &s, &u);
+    }
+    intt(&mut w);
+    let mut v = pzero();
+    decode(c[cu * k..(cu * k) + (32 * @as(usize, p.dv))], p.dv, &mut v);
+    for j in 0..N {
+        v.c[j] = compress(sub(decompress(v.c[j], p.dv), w.c[j]), 1);
+    }
+    encode(&v, 1, m[..32]);
+}
+
+// -----------------------------------------------------------------------------
+// ML-KEM (sections 6 and 7)
+// -----------------------------------------------------------------------------
+
+/// A decapsulation key: the private key, which holds its encapsulation key.
+pub struct DecapsulationKey {
+    t: Kind,
+    dk: [3168]u8,
+
+    /// A new random key (Algorithm 19, ML-KEM.KeyGen).
+    pub fn generate(kind: Kind) MlKemError!DecapsulationKey {
+        let mut seed: [64]u8 = [0; 64];
+        random.fill(seed[..]) catch return error.RandomFailed;
+        let k = DecapsulationKey.from_seed(kind, seed[..32], seed[32..]);
+        subtle.zero(seed[..]);
+        return k;
+    }
+
+    /// The key made from the seeds d and z, 32 bytes each (Algorithm 16,
+    /// ML-KEM.KeyGen_internal).
+    pub fn from_seed(kind: Kind, d: []u8, z: []u8) DecapsulationKey {
+        let p = params(kind);
+        let mut key = DecapsulationKey.{ t: kind, dk: [0; 3168] };
+        let k = p.k;
+        let ek_at = 384 * k;
+        let ek_len = (384 * k) + 32;
+        pke_keygen(p, d, key.dk[ek_at..ek_at + ek_len], key.dk[..ek_at]);
+        sha3.sha3_256(key.dk[ek_at..ek_at + ek_len], key.dk[ek_at + ek_len..ek_at + ek_len + 32]);
+        @mem_copy(key.dk[ek_at + ek_len + 32..ek_at + ek_len + 64], z[..32]);
+        return key;
+    }
+
+    /// The key in the standard's encoding (decapsulation_key_size() bytes),
+    /// checked as section 7.3 says: the hash it holds is its encapsulation
+    /// key's.
+    pub fn from_bytes(kind: Kind, b: []u8) MlKemError!DecapsulationKey {
+        if b.len != kind.decapsulation_key_size() {
+            return error.InvalidLength;
+        }
+        let k = params(kind).k;
+        let ek = b[384 * k..(768 * k) + 32];
+        let mut h: [32]u8 = [0; 32];
+        sha3.sha3_256(ek, h[..]);
+        if not subtle.equal(h[..], b[(768 * k) + 32..(768 * k) + 64]) {
+            return error.InvalidKey;
+        }
+        let mut key = DecapsulationKey.{ t: kind, dk: [0; 3168] };
+        @mem_copy(key.dk[..b.len], b);
+        return key;
+    }
+
+    pub fn kind(self: *DecapsulationKey) Kind {
+        return self.t;
+    }
+
+    /// Writes the key in the standard's encoding (decapsulation_key_size() bytes).
+    pub fn to_bytes(self: *DecapsulationKey, out: []mut u8) void {
+        let n = self.t.decapsulation_key_size();
+        @mem_copy(out[..n], self.dk[..n]);
+    }
+
+    /// Writes the encapsulation key (the public key:
+    /// encapsulation_key_size() bytes).
+    pub fn encapsulation_key(self: *DecapsulationKey, out: []mut u8) void {
+        let k = params(self.t).k;
+        let n = self.t.encapsulation_key_size();
+        @mem_copy(out[..n], self.dk[384 * k..(384 * k) + n]);
+    }
+
+    /// The shared secret (32 bytes, into out) of ciphertext c (Algorithms 18
+    /// and 21, ML-KEM.Decaps). A ciphertext not made for this key gives a
+    /// secret no one else knows (implicit rejection), not an error; only one
+    /// of the wrong length is refused.
+    pub fn decapsulate(self: *DecapsulationKey, c: []u8, out: []mut u8) MlKemError!void {
+        let kind = self.t;
+        let p = params(kind);
+        let csize = kind.ciphertext_size();
+        if (c.len != csize) or (out.len < 32) {
+            return error.InvalidLength;
+        }
+        let k = p.k;
+        let dk_pke = self.dk[..384 * k];
+        let ek_pke = self.dk[384 * k..(768 * k) + 32];
+        let h = self.dk[(768 * k) + 32..(768 * k) + 64];
+        let z = self.dk[(768 * k) + 64..(768 * k) + 96];
+        let mut m: [32]u8 = [0; 32];
+        pke_decrypt(p, dk_pke, c, m[..]);
+        let mut kr: [64]u8 = [0; 64];
+        g_hash(m[..], h, kr[..]);
+        let mut kbar: [32]u8 = [0; 32];
+        let mut j = sha3.Sha3.shake256();
+        j.update(z);
+        j.update(c);
+        j.squeeze(kbar[..]);
+        let mut c2: [1568]u8 = [0; 1568];
+        pke_encrypt(p, ek_pke, m[..], kr[32..], c2[..csize]);
+        // (the re-encryption equal to c: K; else K-bar)
+        let mut diff: u8 = 0;
+        for i in 0..csize {
+            diff |= c[i] ^ c2[i];
+        }
+        let keep = @truncate(u8, subtle.is_zero32(@as(u32, @black_box(diff))) *% 0xFF);
+        for i in @as(usize, 0)..32 {
+            out[i] = (kr[i] & keep) | (kbar[i] & ~keep);
+        }
+        subtle.zero(m[..]);
+        subtle.zero(kr[..]);
+        subtle.zero(kbar[..]);
+    }
+
+    /// Overwrites the key with zeros.
+    pub fn wipe(self: *mut DecapsulationKey) void {
+        subtle.zero(self.dk[..]);
+    }
+}
+
+/// Is ek a valid encapsulation key of its length's parameter set (section
+/// 7.2: every coefficient below q)?
+pub fn check_encapsulation_key(ek: []u8) bool {
+    let kind = Kind.of_encapsulation_key(ek.len) catch return false;
+    let k = params(kind).k;
+    let mut f = pzero();
+    for i in 0..k {
+        decode(ek[384 * i..384 * (i + 1)], 12, &mut f);
+        for j in 0..N {
+            if f.c[j] >= Q {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// A new shared secret for the holder of encapsulation key ek: the
+/// ciphertext into c (ciphertext_size() bytes of ek's parameter set) and
+/// the secret into secret (32 bytes) (Algorithm 20, ML-KEM.Encaps). The
+/// parameter set is that of ek's length.
+pub fn encapsulate(ek: []u8, c: []mut u8, secret: []mut u8) MlKemError!void {
+    let mut m: [32]u8 = [0; 32];
+    random.fill(m[..]) catch return error.RandomFailed;
+    encapsulate_with(ek, m[..], c, secret)!;
+    subtle.zero(m[..]);
+}
+
+/// encapsulate with the given 32 random bytes m (Algorithm 17,
+/// ML-KEM.Encaps_internal): for tests against known answers.
+pub fn encapsulate_with(ek: []u8, m: []u8, c: []mut u8, secret: []mut u8) MlKemError!void {
+    let kind = Kind.of_encapsulation_key(ek.len)!;
+    if (m.len != 32) or (c.len < kind.ciphertext_size()) or (secret.len < 32) {
+        return error.InvalidLength;
+    }
+    if not check_encapsulation_key(ek) {
+        return error.InvalidKey;
+    }
+    let mut h: [32]u8 = [0; 32];
+    sha3.sha3_256(ek, h[..]);
+    let mut kr: [64]u8 = [0; 64];
+    g_hash(m, h[..], kr[..]);
+    pke_encrypt(params(kind), ek, m, kr[32..], c[..kind.ciphertext_size()]);
+    @mem_copy(secret[..32], kr[..32]);
+    subtle.zero(kr[..]);
+}
+
+// -----------------------------------------------------------------------------
+// Tests: NIST's ACVP vectors for FIPS 203 (testdata/mlkem_acvp.txt), and
+// the arithmetic against its definitions
+// -----------------------------------------------------------------------------
+
+fn unhex(s: []u8, out: []mut u8) []mut u8 {
+    for i in 0..s.len / 2 {
+        out[i] = (hexv(s[2 * i]) << 4) | hexv(s[(2 * i) + 1]);
+    }
+    return out[..s.len / 2];
+}
+
+fn hexv(c: u8) u8 {
+    if c <= '9' {
+        return c - '0';
+    }
+    return ((c | 0x20) - 'a') + 10;
+}
+
+test "arithmetic" {
+    for x in @as(u32, 0)..70000 {
+        @expect_eq(reduce(x * 61), (x * 61) % Q);
+    }
+    @expect_eq(reduce(0xFFFF_FFFF), 0xFFFF_FFFF % Q);
+    let ds: [5]u32 = [1, 4, 5, 10, 11];
+    for d in ds {
+        for x in @as(u32, 0)..Q {
+            // round(2^d x / q) mod 2^d, with q odd: never a tie
+            let want = (((x << (d + 1)) + Q) / (2 * Q)) & ((@as(u32, 1) << d) - 1);
+            @expect_eq(compress(x, d), want);
+        }
+        for y in @as(u32, 0)..(@as(u32, 1) << d) {
+            @expect_eq(decompress(y, d), ((y * Q) + (@as(u32, 1) << (d - 1))) >> d);
+        }
+    }
+    // NTT^-1 (NTT f) = f, and the product in the NTT domain is that of R_q
+    let mut f = pzero();
+    let mut g = pzero();
+    for j in @as(usize, 0)..N {
+        f.c[j] = @truncate(u32, ((j * 1103) + 17) % 3329);
+        g.c[j] = @truncate(u32, ((j * j * 7) + 5) % 3329);
+    }
+    let f0 = f;
+    ntt(&mut f);
+    intt(&mut f);
+    for j in @as(usize, 0)..N {
+        @expect_eq(f.c[j], f0.c[j]);
+    }
+    let mut want = pzero();  // (x^256 = -1)
+    for i in @as(usize, 0)..N {
+        for j in @as(usize, 0)..N {
+            let pr = (f0.c[i] * g.c[j]) % Q;
+            if i + j < N {
+                want.c[i + j] = add(want.c[i + j], pr);
+            } else {
+                want.c[(i + j) - N] = sub(want.c[(i + j) - N], pr);
+            }
+        }
+    }
+    ntt(&mut f);
+    let mut gh = g;
+    ntt(&mut gh);
+    let mut prod = pzero();
+    mul_acc(&mut prod, &f, &gh);
+    intt(&mut prod);
+    for j in @as(usize, 0)..N {
+        @expect_eq(prod.c[j], want.c[j]);
+    }
+}
+
+test "round trip" {
+    let kinds: [3]Kind = [Kind.ML_KEM_512, Kind.ML_KEM_768, Kind.ML_KEM_1024];
+    for kind in kinds {
+        let dk = DecapsulationKey.generate(kind)!;
+        let mut ek: [1568]u8 = [0; 1568];
+        dk.encapsulation_key(ek[..]);
+        let eks = ek[..kind.encapsulation_key_size()];
+        @expect(check_encapsulation_key(eks));
+        let mut c: [1568]u8 = [0; 1568];
+        let mut k1: [32]u8 = [0; 32];
+        let mut k2: [32]u8 = [0; 32];
+        encapsulate(eks, c[..], k1[..])!;
+        let cs = c[..kind.ciphertext_size()];
+        dk.decapsulate(cs, k2[..])!;
+        @expect_eq(k1[..], k2[..]);
+        // a changed ciphertext: another secret (implicit rejection)
+        c[7] ^= 0x10;
+        dk.decapsulate(cs, k2[..])!;
+        @expect(not subtle.equal(k1[..], k2[..]));
+        // the key's encoding read back
+        let mut b: [3168]u8 = [0; 3168];
+        dk.to_bytes(b[..]);
+        let dk2 = DecapsulationKey.from_bytes(kind, b[..kind.decapsulation_key_size()])!;
+        c[7] ^= 0x10;
+        dk2.decapsulate(cs, k2[..])!;
+        @expect_eq(k1[..], k2[..]);
+        b[(768 * params(kind).k) + 40] ^= 1;  // (in the hash of ek)
+        _ = DecapsulationKey.from_bytes(kind, b[..kind.decapsulation_key_size()]) catch |e| {
+            @expect_eq(e, error.InvalidKey);
+            continue;
+        };
+        @trap();
+    }
+}
+
+fn kind_of(f: []u8) Kind {
+    if f[0] == '2' {
+        return Kind.ML_KEM_512;
+    }
+    if f[0] == '3' {
+        return Kind.ML_KEM_768;
+    }
+    return Kind.ML_KEM_1024;
+}
+
+test "ACVP vectors" {
+    let data = fs.read_file("lib/crypto/testdata/mlkem_acvp.txt") catch return;
+    defer mem.free(data);
+    let mut b1: [3168]u8 = [0; 3168];
+    let mut b2: [3168]u8 = [0; 3168];
+    let mut b3: [64]u8 = [0; 64];
+    let mut w: [3168]u8 = [0; 3168];
+    let mut h: [32]u8 = [0; 32];
+    let mut out: [32]u8 = [0; 32];
+    let mut ls = strs.lines(data);
+    let mut n: usize = 0;
+    while let .some(line) = ls.next() {
+        if (line.len == 0) or (line[0] == '#') {
+            continue;
+        }
+        let mut fs_: [6][]u8 = [""; 6];
+        let mut nf: usize = 0;
+        let mut it = strs.fields(line);
+        while let .some(x) = it.next() {
+            fs_[nf] = x;
+            nf += 1;
+        }
+        let kind = kind_of(fs_[1]);
+        let op = fs_[0];
+        if strs.eq(op, "keygen") {
+            let dk = DecapsulationKey.from_seed(kind, unhex(fs_[2], b1[..]), unhex(fs_[3], b2[..]));
+            dk.encapsulation_key(w[..]);
+            sha3.sha3_256(w[..kind.encapsulation_key_size()], h[..]);
+            @expect_eq(h[..], unhex(fs_[4], b3[..]));
+            dk.to_bytes(w[..]);
+            sha3.sha3_256(w[..kind.decapsulation_key_size()], h[..]);
+            @expect_eq(h[..], unhex(fs_[5], b3[..]));
+        } else if strs.eq(op, "encaps") {
+            let ek = unhex(fs_[2], b1[..]);
+            encapsulate_with(ek, unhex(fs_[3], b2[..32]), w[..], out[..])!;
+            sha3.sha3_256(w[..kind.ciphertext_size()], h[..]);
+            @expect_eq(h[..], unhex(fs_[4], b3[..]));
+            @expect_eq(out[..], unhex(fs_[5], b3[..]));
+        } else if strs.eq(op, "decaps") {
+            let dk = DecapsulationKey.from_bytes(kind, unhex(fs_[2], b1[..]))!;
+            dk.decapsulate(unhex(fs_[3], b2[..]), out[..])!;
+            @expect_eq(out[..], unhex(fs_[4], b3[..]));
+        } else if strs.eq(op, "ekcheck") {
+            @expect_eq(check_encapsulation_key(unhex(fs_[2], b1[..])), strs.eq(fs_[3], "pass"));
+        } else if strs.eq(op, "dkcheck") {
+            let ok = DecapsulationKey.from_bytes(kind, unhex(fs_[2], b1[..])) catch |e| {
+                @expect_eq(e, error.InvalidKey);
+                @expect(strs.eq(fs_[3], "fail"));
+                n += 1;
+                continue;
+            };
+            _ = ok;
+            @expect(strs.eq(fs_[3], "pass"));
+        } else {
+            @trap();
+        }
+        n += 1;
+    }
+    @expect_eq(n, 75 + 12 + 12 + 15 + 15);
+}
