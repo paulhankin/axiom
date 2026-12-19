@@ -50,6 +50,7 @@ struct State {
     jfix: u.List.[u64],
     // A leaf with nothing on the stack needs no frame.
     frameless: bool,
+    lean: bool,  // a frame of the pushes only (lean_frame)
     in_noframe: bool,
     // The call frame states as the function is encoded (dwarf.cfi_state; none
     // unless DBG or MU is on: -g, an unwind table), and the registers the frame saves (dwarf.saved_reg):
@@ -92,7 +93,8 @@ threadlocal let mut S: State = State.{ dirty: true,
                                        jstart: u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 },
                                        jlabel: u.List.[i32].{ data: @ptr_from_int(*mut i32, 0), len: 0, cap: 0 },
                                        jnext: 0, jfix: u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0,
-                                                                      cap: 0 }, frameless: false, in_noframe: false,
+                                                                      cap: 0 }, frameless: false, lean: false,
+                                       in_noframe: false,
                                        cfis: u.List.[u64].{ data: @ptr_from_int(*mut u64, 0), len: 0, cap: 0 },
                                        cfi_regs: [0; 20],
                                        xcfis: u.List.[dw.XCfi].{ data: @ptr_from_int(*mut dw.XCfi, 0), len: 0, cap: 0 },
@@ -752,6 +754,40 @@ fn needs_frame() bool {
     return false;
 }
 
+// A frame that is its pushes only: callee-saved registers but no slot, no
+// outgoing area and no call that returns (a loop with more values than the
+// caller-saved registers hold, whose only calls are its traps'). The stack
+// pointer stays where the last push left it: no `sub rsp` to align it (a
+// trap's call does that itself when the pushes leave it unaligned,
+// enc_call), and the epilogue pops without restoring it first. The frame
+// pointer's chain is as in any frame. ELF only (the other formats' unwind
+// information is left as it is).
+fn lean_frame() bool {
+    if S.frameless or xc.O.win or xc.O.macos or (S.nsaved == 0) or (S.nxsaved > 0) or (xc.FN.mf.slots.len > 0) or
+       (xc.FN.out_area != 0) or (xc.FN.sw >= 0) {
+        return false;
+    }
+    for bi in 0..xc.FN.mf.blocks.len {
+        let mut i = xc.FN.mf.blocks.get(bi).first;
+        while u.notnil(i) {
+            if (i.clobber != 0) or asm_uses_stack(i) or is_tail(i) or (i.op == xe.DYNSTACK) {
+                return false;
+            }
+            for k in 0..i.ops.len {
+                let o = i.ops[k];
+                if (o.kind == mc.K_REG) and (P(o.reg) == xe.RSP) {
+                    return false;
+                }
+                if (o.kind == mc.K_MEM) and ((o.slot >= 0) or (o.base == xe.RSP) or (o.index == xe.RSP)) {
+                    return false;
+                }
+            }
+            i = i.next;
+        }
+    }
+    return true;
+}
+
 // movups [rbp + disp], xmm (store) or movups xmm, [rbp + disp]
 fn xmm_rbp(x: i32, disp: i64, store: bool) void {
     let r = x - xe.XMM0;
@@ -883,16 +919,18 @@ fn unframe() void {
         xmm_rbp(S.xsaved[@int_cast(usize, k)], xmm_save_off(k), false);
     }
     if S.nsaved > 0 {
-        // lea rsp, [rbp - 8*nsaved]
-        b8(0x48);
-        b8(0x8d);
-        let d = -8 * S.nsaved;
-        if d >= -128 {
-            b8(0x65);
-            b8(@bit_cast(u64, d));
-        } else {
-            b8(0xa5);
-            S.e.b.u32_(@bit_cast(u64, d));
+        if not S.lean {
+            // lea rsp, [rbp - 8*nsaved]
+            b8(0x48);
+            b8(0x8d);
+            let d = -8 * S.nsaved;
+            if d >= -128 {
+                b8(0x65);
+                b8(@bit_cast(u64, d));
+            } else {
+                b8(0xa5);
+                S.e.b.u32_(@bit_cast(u64, d));
+            }
         }
         let mut k = S.nsaved;
         while k > 0 {
@@ -1508,6 +1546,9 @@ fn enc_call(t: mc.MOp) void {
         // does not return, needs rsp aligned; what is pushed is not read
         b8(0x50);
         cfi(dw.X64_RSP, 2, 0);
+    }
+    if S.lean and not nf and ((S.nsaved & 1) == 1) {
+        b8(0x50);  // push rax: a trap's call in a lean frame of an odd number of pushes (the CFA is rbp's)
     }
     if t.kind == mc.K_SYM {
         b8(0xe8);
@@ -3757,8 +3798,12 @@ fn dbg_name(f: *ir.Func, sym: []u8) []u8 {
 pub fn encode_func(f: *mut ir.Func) void {
     // callee-saved registers in use
     find_saved();
-    let sub = frame_layout() - (8 * S.nsaved);
+    let mut sub = frame_layout() - (8 * S.nsaved);
     S.frameless = not needs_frame();
+    S.lean = lean_frame();
+    if S.lean {
+        sub = 0;
+    }
     let sw = wrap_block(sub);
     xc.FN.sw = sw;
     // (shrink-wrapped: where each run of frameless blocks starts and ends)
