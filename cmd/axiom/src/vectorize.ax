@@ -11,6 +11,8 @@
 //     B: x = load T, src(t) ...;  y = ops of the loads, invariants and
 //        constants;  [store y, dst(t)];  acc' = acc op y;  br H
 //
+// (the stored y may be an invariant too: a fill, of its splat)
+//
 // with every load and the store (at most one) at dst0 + t * |T| for the
 // iteration t (idioms.ax: sequence), all of one element type T (integers of
 // 8 to 64 bits, f32, f64), and no other memory access, call or trap. The
@@ -39,19 +41,19 @@
 //     T: x = load T, src(t);  condbr (x == c) -> found, L
 //     L: (the steps);  br H
 //
-// first runs over the aligned vectors of 16 bytes that hold the elements:
+// first runs over the aligned vectors (of 16 bytes, or with AVX2 32) that hold the elements:
 // a vector compare and any-true per vector, until one has a match or the
 // next vector would end past the loop's last element; then the scalar loop
 // resumes at the first element of that vector (or where the vectors
 // stopped), and finds the match itself. The first vector may begin before
 // the loop's first element: a match there only resumes the scalar loop
-// earlier. Reading the whole vectors is safe: each lies in one 16-byte
-// aligned block, so in the page of an element the scalar loop reads (the
+// earlier. Reading the whole vectors is safe: each lies in one aligned block
+// of its size, so in the page of an element the scalar loop reads (the
 // first element of the first one, the match of the last one; when the loop
 // runs no iteration none is read); the values read past the match are not
 // used. Elements of 1, 2 and 4 bytes at addresses aligned to their size.
 //
-// Checked sums (checked_sum_loop): a sum written with `+`, whose every
+// Checked sums (sum_loop): a sum written with `+`, whose every
 // addition is checked,
 //
 //     H: i = phi ...;  s = phi [s0, pre], [r, L];  condbr (i <cmp> end) -> T, done
@@ -74,6 +76,23 @@
 // vector loop has read all its elements by then, which the scalar loop
 // would have stopped before: they are those the loop's own count says it
 // reads (a slice's).
+//
+// The same loop makes a sum that wraps into a wider type (`s +%= @as(T, x)`:
+// one block, r = s + ext(x) and no test): the lanes' sum, modulo 2^64, is
+// the sum's; sign-extended elements are summed as x ^ sign (x + 2^(bits - 1),
+// unsigned) and that taken off for each after.
+//
+// Counts (count_loop): the elements a comparison with an invariant holds for,
+//
+//     T: x = load T, src(t);  n' = (x <cmp> k) ? n + 1 : n     (wrapping: a select,
+//        or n + zext(x <cmp> k); with H, the whole loop)
+//
+// or, checked, the step in a block of its own, entered when the comparison
+// holds, with its test (n <= a constant: the step does not overflow) and
+// the trap. The vector loop sums the comparison's lanes, each one or zero,
+// in lanes of 64 bits. Checked, the last of the steps is from s0 + count - 1:
+// when that passes the test all did, and the scalar loop goes on after
+// those iterations; otherwise it runs from its start.
 //
 // Lane operations are taken only where the target has them as instructions
 // (vec_ok): not 64-bit or byte multiplies, nor 64-bit minimum and maximum,
@@ -444,7 +463,9 @@ fn analyze(f: *mut ir.Func, lp: *mut Lp, members: *u.List.[*mut ir.Block]) bool 
     }
     // the store's value and each reduction's element: lane values (not a
     // reduction's running value: a prefix sum stays scalar)
-    if u.notnil(lp.st) and (not lane_value(lp, lp.st.a) or red_use(lp, lp.st.a) or (find_red(lp, lp.st.a) >= 0)) {
+    // (or, the store's, an invariant: a fill, of its splat)
+    if u.notnil(lp.st) and not idm.invariant(lp.st.a, lp.tag) and
+       (not lane_value(lp, lp.st.a) or red_use(lp, lp.st.a) or (find_red(lp, lp.st.a) >= 0)) {
         return false;
     }
     for r in lp.reds.items() {
@@ -703,7 +724,7 @@ fn transform(f: *mut ir.Func, lp: *mut Lp) bool {
             map_to.push(v);
         }
         if u.notnil(lp.st) {
-            let s = ir.store(bld, lookup(lp.st.a, &map_from, &map_to), ir.ptradd(bld, d0, off));
+            let s = ir.store(bld, vec_operand(pb, vt, lp.st.a, &map_from, &map_to), ir.ptradd(bld, d0, off));
             s.align = lp.st.align;
         }
         for ri in 0..lp.reds.len {
@@ -745,20 +766,30 @@ fn transform(f: *mut ir.Func, lp: *mut Lp) bool {
     }
     for ri in 0..lp.reds.len {
         let r = lp.reds.get(ri);
+        // (the accumulators combined lane by lane first, then the lanes of one vector)
+        let mut a = vacc.get(ri * @truncate(usize, ic));
+        for c in @as(usize, 1)..@truncate(usize, ic) {
+            let b = vacc.get((ri * @truncate(usize, ic)) + c);
+            if r.op == ir.OP_SUB {
+                a = ir.add(bld, a, b);
+            } else if r.minmax != ir.IN_NONE {
+                let mut vargs: [2]*mut ir.Value = [a, b];
+                a = ir.intr(bld, r.minmax, vt, vargs[..]);
+            } else {
+                a = ir.binop(bld, r.op, a, b);
+            }
+        }
         let mut acc = r.start;
-        for c in @as(usize, 0)..@truncate(usize, ic) {
-            let a = vacc.get((ri * @truncate(usize, ic)) + c);
-            for l in 0..vf {
-                let e = ir.extract_elem(bld, a, l);
-                if r.op == ir.OP_SUB {
-                    // (start - x0 - x1 ...: start + the lanes, which hold 0 - their x's)
-                    acc = ir.add(bld, acc, e);
-                } else if r.minmax != ir.IN_NONE {
-                    let mut args: [2]*mut ir.Value = [acc, e];
-                    acc = ir.intr(bld, r.minmax, t, args[..]);
-                } else {
-                    acc = ir.binop(bld, r.op, acc, e);
-                }
+        for l in 0..vf {
+            let e = ir.extract_elem(bld, a, l);
+            if r.op == ir.OP_SUB {
+                // (start - x0 - x1 ...: start + the lanes, which hold 0 - their x's)
+                acc = ir.add(bld, acc, e);
+            } else if r.minmax != ir.IN_NONE {
+                let mut args: [2]*mut ir.Value = [acc, e];
+                acc = ir.intr(bld, r.minmax, t, args[..]);
+            } else {
+                acc = ir.binop(bld, r.op, acc, e);
             }
         }
         starts.push(acc);
@@ -994,7 +1025,7 @@ fn search_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*m
         return false;
     }
     let w = ir.isz();
-    let vb: u64 = 16;
+    let vb: u64 = vec_bits() / 8;  // (16, or with AVX2 32: a page holds whole blocks of either)
     let vf = vb / size;
     let vt = ir.t_vec(t, @truncate(u32, vf));
     let mut s0 = vnil();
@@ -1099,10 +1130,51 @@ fn lanes_sum(bld: *mut ir.Builder, v: *mut ir.Value) *mut ir.Value {
     return s;
 }
 
-// A sum whose additions are checked (above): the loop at h given a vector
-// loop before it. True if it was.
-fn checked_sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*mut ir.Block]) bool {
-    if (members.len != 3) or h.guarded or (vec_bits() == 0) {
+// The end of a sum's vector loop (sum_loop), in block mid: the scalar
+// loop at h goes on after `el` iterations, with the sum racc.
+fn sum_resume(bld: *mut ir.Builder, h: *mut ir.Block, pre: *mut ir.Block, skip: *mut ir.Block, mid: *mut ir.Block,
+              ivs: *u.List.[idm.Iv], acc: *mut ir.Value, racc: *mut ir.Value, el: *mut ir.Value) void {
+    let w = ir.isz();
+    let mut starts = u.List.[*mut ir.Value].empty();
+    defer starts.deinit();
+    for iv in ivs.items() {
+        let p = iv.phi;
+        if p.ty.kind == ir.T_PTR {
+            starts.push(ir.ptradd(bld, iv.start, ir.mul(bld, el, ir.cint(w, @bit_cast(u64, iv.step)))));
+        } else {
+            let mut kk = el;
+            if p.ty.bits < w.bits {
+                kk = ir.trunc(bld, el, p.ty);
+            } else if p.ty.bits > w.bits {
+                kk = ir.zext(bld, el, p.ty);
+            }
+            starts.push(ir.add(bld, iv.start, ir.mul(bld, kk, ir.cint(p.ty, @bit_cast(u64, iv.step)))));
+        }
+    }
+    ir.br(bld, h);
+    let mut px = h.first;
+    while u.notnil(px) and (px.op == ir.OP_PHI) {
+        let bs = ir.bs_mut(px);
+        for j in 0..px.xs.len {
+            if bs.get(j) == pre {
+                bs.set(j, skip);
+            }
+        }
+        if px == acc {
+            ir.add_incoming(px, racc, mid);
+        } else {
+            ir.add_incoming(px, starts.get(@int_cast(usize, idm.find_iv(ivs, px))), mid);
+        }
+        px = px.next;
+    }
+    h.guarded = true;
+}
+
+// A sum whose additions are checked, or one that wraps into a wider type
+// (above): the loop at h given a vector loop before it. True if it was.
+fn sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*mut ir.Block]) bool {
+    let chk = members.len == 3;  // (else the sum wraps: one block, no test)
+    if ((members.len != 3) and (members.len != 2)) or h.guarded or (vec_bits() == 0) {
         return false;
     }
     let ht = ir.terminator(h);
@@ -1120,26 +1192,33 @@ fn checked_sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.Lis
         return false;
     }
     let tt = ir.terminator(tb);
-    if u.isnil(tt) or (tt.op != ir.OP_CONDBR) {
+    if u.isnil(tt) or (tb == h) {
         return false;
     }
-    let mut lb = ir.bnil();
-    let mut out = ir.bnil();
+    let mut lb = tb;
     let mut on_true = true;  // (the loop goes on when the body's test holds)
-    if (tt.t1.mark == tag) and (tt.t2.mark != tag) {
-        lb = tt.t1;
-        out = tt.t2;
-    } else if (tt.t2.mark == tag) and (tt.t1.mark != tag) {
-        lb = tt.t2;
-        out = tt.t1;
-        on_true = false;
-    } else {
-        return false;
+    if chk {
+        let mut out = ir.bnil();
+        if tt.op != ir.OP_CONDBR {
+            return false;
+        }
+        if (tt.t1.mark == tag) and (tt.t2.mark != tag) {
+            lb = tt.t1;
+            out = tt.t2;
+        } else if (tt.t2.mark == tag) and (tt.t1.mark != tag) {
+            lb = tt.t2;
+            out = tt.t1;
+            on_true = false;
+        } else {
+            return false;
+        }
+        let ot = ir.terminator(out);
+        if (lb == h) or (lb == tb) or u.isnil(ot) or (ot.op != ir.OP_UNREACHABLE) {
+            return false;
+        }
     }
     let lt = ir.terminator(lb);
-    let ot = ir.terminator(out);
-    if (lb == h) or (lb == tb) or u.isnil(lt) or (lt.op != ir.OP_BR) or (lt.t1 != h) or u.isnil(ot) or
-       (ot.op != ir.OP_UNREACHABLE) {
+    if u.isnil(lt) or (lt.op != ir.OP_BR) or (lt.t1 != h) {
         return false;
     }
     // the preheader
@@ -1228,7 +1307,7 @@ fn checked_sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.Lis
         y = y.next;
     }
     let mut z = lb.first;
-    while u.notnil(z) and (z != lt) {
+    while chk and u.notnil(z) and (z != lt) {
         if (z.op == ir.OP_PHI) or not plain(z) {
             return false;
         }
@@ -1261,8 +1340,8 @@ fn checked_sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.Lis
     }
     let mut neg = false;  // (the elements may be negative)
     if e == ld {
-        if at != t {
-            return false;
+        if (at != t) or not chk {
+            return false;  // (a sum of the elements' type that wraps: transform's)
         }
     } else if (ir.is_op(e, ir.OP_ZEXT) or ir.is_op(e, ir.OP_SEXT)) and (e.a == ld) and (e.ty == at) {
         neg = e.op == ir.OP_SEXT;
@@ -1270,16 +1349,23 @@ fn checked_sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.Lis
         return false;
     }
     // the test: the loop goes on when the addition did not overflow
-    let cc = tt.a;
-    if not ir.is_op(cc, ir.OP_ICMP) or (cc.blk != tb) {
-        return false;
-    }
-    let mut cp = ir.pred_of(cc);
-    if not on_true {
-        cp = ir.inv_pred(cp);
+    let mut cc = tt.a;
+    let mut cp = ir.IntEQ;
+    if chk {
+        if not ir.is_op(cc, ir.OP_ICMP) or (cc.blk != tb) {
+            return false;
+        }
+        cp = ir.pred_of(cc);
+        if not on_true {
+            cp = ir.inv_pred(cp);
+        }
+    } else {
+        cc = vnil();
     }
     let mut sg = false;
-    if (cp == ir.IntSGE) and ir.is_cint(cc.b) and (ir.cint_val(cc.b) == 0) {
+    if not chk {
+        sg = neg;
+    } else if (cp == ir.IntSGE) and ir.is_cint(cc.b) and (ir.cint_val(cc.b) == 0) {
         // (acc ^ r) & (e ^ r) >= 0
         let m = cc.a;
         if not ir.is_op(m, ir.OP_AND) or not ir.is_op(m.a, ir.OP_XOR) or not ir.is_op(m.b, ir.OP_XOR) {
@@ -1318,7 +1404,7 @@ fn checked_sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.Lis
             return false;
         }
     }
-    if neg and not vec_ok(0, ir.IN_SMAX, t) {
+    if chk and neg and not vec_ok(0, ir.IN_SMAX, t) {
         return false;  // (pmaxsb, pmaxsd: SSE4.1)
     }
     // before the loop: the count, the start
@@ -1339,13 +1425,19 @@ fn checked_sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.Lis
     let mut s0 = vnil();
     _ = idm.sequence(bld, ld.a, &ivs, size, tag, true, &mut s0);
     let nv = ir.and_(bld, n, ir.cint(w, ~(vf - 1)));
-    // (at most 2^31 elements: a lane of 64 bits holds their sum)
-    let ok = ir.icmp(
-        bld, ir.IntULT, ir.sub(bld, n, ir.cint(w, 2 * vf)), ir.cint(w, (@as(u64, 1) << 31) - (2 * vf) + 1));
+    // (checked, at most 2^31 elements: a lane of 64 bits holds their sum)
+    let mut ok = ir.icmp(bld, ir.IntUGE, n, ir.cint(w, 2 * vf));
+    if chk {
+        ok = ir.icmp(
+            bld, ir.IntULT, ir.sub(bld, n, ir.cint(w, 2 * vf)), ir.cint(w, (@as(u64, 1) << 31) - (2 * vf) + 1));
+    }
     let zero = ir.splat(bld, wt, ir.cint(w, 0));
+    let half = @as(u64, 1) << @truncate(u32, (size * 8) - 1);
     let mut nzero = vnil();
-    if neg {
+    if neg and chk {
         nzero = ir.splat(bld, vt, ir.cint(t, 0));
+    } else if neg {
+        nzero = ir.splat(bld, vt, ir.cint(t, half));  // (the sign bits)
     }
     let vh = ir.append_block(f, "vsum");
     let vbody = ir.append_block(f, "vsum.body");
@@ -1365,7 +1457,7 @@ fn checked_sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.Lis
     let pos = ir.phi(bld, wt);
     ir.add_incoming(pos, zero, pre);
     let mut ngs = vnil();
-    if neg {
+    if neg and chk {
         ngs = ir.phi(bld, wt);
         ir.add_incoming(ngs, zero, pre);
     }
@@ -1373,7 +1465,10 @@ fn checked_sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.Lis
     ir.at_end(bld, vbody);
     let v = ir.load(bld, vt, ir.ptradd(bld, s0, ir.mul(bld, k, ir.cint(w, size))));
     v.align = ld.align;
-    if neg {
+    if neg and not chk {
+        // (x ^ sign, unsigned, is x + 2^(bits - 1): summed so, and nv times that taken off after)
+        ir.add_incoming(pos, ir.add(bld, pos, widen_sum(bld, pb, ir.binop(bld, ir.OP_XOR, v, nzero))), vbody);
+    } else if neg {
         // (0 - min(v, 0): what the elements below zero take off, unsigned; up to 2^(bits - 1))
         let mut pa: [2]*mut ir.Value = [v, nzero];
         let p = ir.intr(bld, ir.IN_SMAX, vt, pa[..]);
@@ -1389,6 +1484,19 @@ fn checked_sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.Lis
     // mid: did any addition of the nv elements overflow? No: the sum, and the
     // counters, after them; yes (or perhaps): the loop from its start
     ir.at_end(bld, mid);
+    if not chk {
+        // (modulo 2^64, so modulo the sum's type)
+        let mut tot = lanes_sum(bld, pos);
+        if neg {
+            tot = ir.sub(bld, tot, ir.mul(bld, nv, ir.cint(w, half)));
+        }
+        if at.bits < 64 {
+            tot = ir.trunc(bld, tot, at);
+        }
+        let racc = ir.add(bld, start, tot);
+        sum_resume(bld, h, pre, skip, mid, &ivs, acc, racc, nv);
+        return true;
+    }
     let mut s64 = start;
     if at.bits < 64 {
         if sg {
@@ -1428,39 +1536,398 @@ fn checked_sum_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.Lis
     }
     let racc = ir.select(bld, fits, total, start);
     let el = ir.select(bld, fits, nv, ir.cint(w, 0));
-    let mut starts = u.List.[*mut ir.Value].empty();
-    defer starts.deinit();
-    for iv in ivs.items() {
-        let p = iv.phi;
-        if p.ty.kind == ir.T_PTR {
-            starts.push(ir.ptradd(bld, iv.start, ir.mul(bld, el, ir.cint(w, @bit_cast(u64, iv.step)))));
-        } else {
-            let mut kk = el;
-            if p.ty.bits < w.bits {
-                kk = ir.trunc(bld, el, p.ty);
-            } else if p.ty.bits > w.bits {
-                kk = ir.zext(bld, el, p.ty);
+    sum_resume(bld, h, pre, skip, mid, &ivs, acc, racc, el);
+    return true;
+}
+
+// A count (above): the loop at h given a vector loop before it. True if it was.
+fn count_loop(f: *mut ir.Func, h: *mut ir.Block, tag: i64, members: *u.List.[*mut ir.Block]) bool {
+    let chk = members.len != 2;  // (else it wraps: one block, a select)
+    if (members.len < 2) or (members.len > 5) or (members.len == 3) or h.guarded or (vec_bits() == 0) {
+        return false;
+    }
+    let ht = ir.terminator(h);
+    if u.isnil(ht) or (ht.op != ir.OP_CONDBR) {
+        return false;
+    }
+    let mut tb = ir.bnil();
+    let mut cont = true;
+    if (ht.t1.mark == tag) and (ht.t2.mark != tag) {
+        tb = ht.t1;
+    } else if (ht.t2.mark == tag) and (ht.t1.mark != tag) {
+        tb = ht.t2;
+        cont = false;
+    } else {
+        return false;
+    }
+    let tt = ir.terminator(tb);
+    if u.isnil(tt) or (tb == h) {
+        return false;
+    }
+    // checked: T -> I (the count's step, its test) -> [K ->] E (the steps), or T -> E
+    let mut ib = ir.bnil();
+    let mut eb = tb;
+    let mut kb = ir.bnil();
+    let mut hit_true = true;  // (the element counts when T's test holds)
+    let mut on_true = true;   // (the loop goes on when I's test holds)
+    let mut it = vnil();
+    if chk {
+        if (tt.op != ir.OP_CONDBR) or (tt.t1.mark != tag) or (tt.t2.mark != tag) or (tt.t1 == tt.t2) {
+            return false;
+        }
+        ib = tt.t1;
+        eb = tt.t2;
+        if (ir.terminator(ib).op != ir.OP_CONDBR) {
+            ib = tt.t2;
+            eb = tt.t1;
+            hit_true = false;
+        }
+        it = ir.terminator(ib);
+        if (it.op != ir.OP_CONDBR) or (ib == h) or (eb == h) or (ib == tb) or (eb == tb) or (ib.preds.len != 1) {
+            return false;
+        }
+        let mut out = it.t2;
+        kb = it.t1;
+        if it.t1.mark != tag {
+            out = it.t1;
+            kb = it.t2;
+            on_true = false;
+        }
+        let ot = ir.terminator(out);
+        if (out.mark == tag) or (kb.mark != tag) or u.isnil(ot) or (ot.op != ir.OP_UNREACHABLE) {
+            return false;
+        }
+        if kb != eb {
+            // (the edge's own block: nothing but the branch)
+            let kt = ir.terminator(kb);
+            if (members.len != 5) or (kb.first != kt) or (kt.op != ir.OP_BR) or (kt.t1 != eb) or (kb.preds.len != 1) {
+                return false;
             }
-            starts.push(ir.add(bld, iv.start, ir.mul(bld, kk, ir.cint(p.ty, @bit_cast(u64, iv.step)))));
+        } else if members.len != 4 {
+            return false;
+        }
+        if eb.preds.len != 2 {
+            return false;
         }
     }
+    let lt = ir.terminator(eb);
+    if u.isnil(lt) or (lt.op != ir.OP_BR) or (lt.t1 != h) {
+        return false;
+    }
+    // the preheader
+    let mut pre = ir.bnil();
+    for k in 0..h.preds.len {
+        let q = h.preds.get(k);
+        if q.mark != tag {
+            if u.notnil(pre) {
+                return false;
+            }
+            pre = q;
+        }
+    }
+    if u.isnil(pre) or (ir.succ_count(ir.terminator(pre)) != 1) {
+        return false;
+    }
+    // H: the counters and the count, the test
+    let mut ivs = u.List.[idm.Iv].empty();
+    defer ivs.deinit();
+    let mut acc = vnil();
+    let mut start = vnil();
+    let mut nx = vnil();
+    let mut x = h.first;
+    while u.notnil(x) and (x.op == ir.OP_PHI) {
+        if x.xs.len != 2 {
+            return false;
+        }
+        let mut iv = idm.Iv.{ phi: x, start: vnil(), next: vnil(), step: 0 };
+        for k in @as(usize, 0)..2 {
+            if ir.bs_of(x).get(k) == eb {
+                iv.next = x.xs.get(k);
+            } else {
+                iv.start = x.xs.get(k);
+            }
+        }
+        if u.isnil(iv.start) or u.isnil(iv.next) or not idm.invariant(iv.start, tag) or idm.invariant(iv.next, tag) {
+            return false;
+        }
+        if ((x.ty.kind != ir.T_INT) or (x.ty.bits <= 64)) and idm.step_of(x, iv.next, &mut iv.step) {
+            ivs.push(iv);
+        } else if u.isnil(acc) {
+            acc = x;
+            start = iv.start;
+            nx = iv.next;
+        } else {
+            return false;
+        }
+        x = x.next;
+    }
+    if u.isnil(acc) {
+        return false;
+    }
+    let at = acc.ty;
+    if (at.kind != ir.T_INT) or (at.bits > 64) or (at.bits < 8) {
+        return false;
+    }
+    let c = ht.a;
+    while u.notnil(x) and (x != c) and (x != ht) and plain(x) {
+        x = x.next;
+    }
+    if u.isnil(x) or (x != c) or (c.next != ht) or not ir.is_op(c, ir.OP_ICMP) {
+        return false;
+    }
+    let mut pred = ir.pred_of(c);
+    let mut ci = idm.find_iv(&ivs, c.a);
+    let mut end = c.b;
+    if ci < 0 {
+        ci = idm.find_iv(&ivs, c.b);
+        end = c.a;
+        pred = ir.swap_pred(pred);
+    }
+    if not cont {
+        pred = ir.inv_pred(pred);
+    }
+    if (ci < 0) or not idm.invariant(end, tag) {
+        return false;
+    }
+    // T: one load, pure instructions; I and E: pure instructions (E: after the count's phi)
+    let mut ld = vnil();
+    let mut y = tb.first;
+    while u.notnil(y) and (y != tt) {
+        if y.op == ir.OP_LOAD {
+            if u.notnil(ld) or (y.flags != 0) {
+                return false;
+            }
+            ld = y;
+        } else if (y.op == ir.OP_PHI) or not plain(y) {
+            return false;
+        }
+        y = y.next;
+    }
+    if u.isnil(ld) {
+        return false;
+    }
+    let mut hit = vnil();  // (the element's test)
+    let mut one = vnil();  // (acc + 1)
+    if chk {
+        let mut z = ib.first;
+        while u.notnil(z) and (z != it) {
+            if (z.op == ir.OP_PHI) or not plain(z) {
+                return false;
+            }
+            z = z.next;
+        }
+        // E: next = phi [acc, T], [acc + 1, K]
+        let m = eb.first;
+        if (m != nx) or (m.op != ir.OP_PHI) or (m.xs.len != 2) {
+            return false;
+        }
+        for k in @as(usize, 0)..2 {
+            if ir.bs_of(m).get(k) == tb {
+                if m.xs.get(k) != acc {
+                    return false;
+                }
+            } else if ((kb != eb) and (ir.bs_of(m).get(k) == kb)) or ((kb == eb) and (ir.bs_of(m).get(k) == ib)) {
+                one = m.xs.get(k);
+            } else {
+                return false;
+            }
+        }
+        z = m.next;
+        while u.notnil(z) and (z != lt) {
+            if (z.op == ir.OP_PHI) or not plain(z) {
+                return false;
+            }
+            z = z.next;
+        }
+        hit = tt.a;
+        if u.isnil(one) or (one.blk != ib) {
+            return false;
+        }
+    } else if ir.is_op(nx, ir.OP_SELECT) and (nx.blk == tb) {
+        // next = hit ? acc + 1 : acc (or the other way round)
+        hit = nx.a;
+        one = nx.b;
+        if nx.c != acc {
+            one = nx.c;
+            hit_true = false;
+            if nx.b != acc {
+                return false;
+            }
+        }
+    } else if ir.is_op(nx, ir.OP_ADD) and (nx.blk == tb) {
+        // next = acc + zext(hit)
+        let mut zx = nx.b;
+        if nx.a != acc {
+            zx = nx.a;
+            if nx.b != acc {
+                return false;
+            }
+        }
+        if not ir.is_op(zx, ir.OP_ZEXT) {
+            return false;
+        }
+        hit = zx.a;
+    } else {
+        return false;
+    }
+    if u.notnil(one) {
+        if not ir.is_op(one, ir.OP_ADD) {
+            return false;
+        }
+        let mut k1 = one.b;
+        if one.a != acc {
+            k1 = one.a;
+            if one.b != acc {
+                return false;
+            }
+        }
+        if not ir.is_cint(k1) or (ir.cint_val(k1) != 1) {
+            return false;
+        }
+    }
+    // the element's test: of the element with an invariant
+    if not ir.is_op(hit, ir.OP_ICMP) or (hit.blk != tb) {
+        return false;
+    }
+    let t = ld.ty;
+    if (t.kind != ir.T_INT) or ((t.bits != 8) and (t.bits != 16) and (t.bits != 32) and (t.bits != 64)) {
+        return false;
+    }
+    if (t.bits == 64) and (tg.g_arch == tg.ARCH_X64) and not tg.has(tg.X_SSE42) {
+        return false;  // (pcmpeqq, pcmpgtq)
+    }
+    let mut vp = ir.pred_of(hit);
+    let mut key = hit.b;
+    if hit.a != ld {
+        key = hit.a;
+        vp = ir.swap_pred(vp);
+        if hit.b != ld {
+            return false;
+        }
+    }
+    if not idm.invariant(key, tag) or (key.ty != t) {
+        return false;
+    }
+    if not hit_true {
+        vp = ir.inv_pred(vp);
+    }
+    let size = t.size;
+    let mut dummy = vnil();
+    if not idm.sequence(ir.new_builder(), ld.a, &ivs, size, tag, false, &mut dummy) {
+        return false;
+    }
+    // the count's test: the loop goes on while acc <= lim (unsigned, or with sg signed)
+    let mut lim: u64 = 0;
+    let mut sg = false;
+    if chk {
+        let cc = it.a;
+        if not ir.is_op(cc, ir.OP_ICMP) or (cc.blk != ib) or (cc.a != acc) or not ir.is_cint(cc.b) {
+            return false;
+        }
+        let mut cp = ir.pred_of(cc);
+        if not on_true {
+            cp = ir.inv_pred(cp);
+        }
+        let sh = @as(u32, @bit_cast(u32, 64 - at.bits));
+        let raw = ir.cint_val(cc.b) << sh;
+        sg = (cp == ir.IntSLE) or (cp == ir.IntSLT);
+        if sg {
+            lim = @bit_cast(u64, @bit_cast(i64, raw) >> sh);
+        } else {
+            lim = raw >> sh;
+        }
+        if (cp == ir.IntULT) or (cp == ir.IntSLT) {
+            // (acc < lim: acc <= lim - 1, when there is one)
+            if (not sg and (lim == 0)) or (sg and (lim == (@as(u64, 1) << 63))) {
+                return false;
+            }
+            lim -%= 1;
+        } else if (cp != ir.IntULE) and (cp != ir.IntSLE) {
+            return false;
+        }
+    }
+    // before the loop: the count of iterations, the start
+    let bld = ir.new_builder();
+    let pt = ir.terminator(pre);
+    ir.at_before(bld, pt);
+    let n = idm.counted_trips(bld, ivs.get(@int_cast(usize, ci)), pred, end);
+    if u.isnil(n) {
+        return false;
+    }
+    let w = ir.isz();
+    let vf = vec_bits() / (size * 8);
+    if ir.is_cint(n) and (ir.cint_val(n) < (4 * vf)) {
+        return false;
+    }
+    let vt = ir.t_vec(t, @truncate(u32, vf));
+    let wt = ir.t_vec(w, @truncate(u32, vec_bits() / 64));
+    let mut s0 = vnil();
+    _ = idm.sequence(bld, ld.a, &ivs, size, tag, true, &mut s0);
+    let nv = ir.and_(bld, n, ir.cint(w, ~(vf - 1)));
+    let ok = ir.icmp(bld, ir.IntUGE, n, ir.cint(w, 2 * vf));
+    let zero = ir.splat(bld, wt, ir.cint(w, 0));
+    let ones = ir.splat(bld, vt, ir.cint(t, 1));
+    let keys = ir.splat(bld, vt, key);
+    let vh = ir.append_block(f, "vcount");
+    let vbody = ir.append_block(f, "vcount.body");
+    let mid = ir.append_block(f, "vcount.end");
+    let skip = ir.append_block(f, "vcount.skip");
+    ir.condbr(bld, ok, vh, skip);
+    ir.remove_inst(pt);
+    // (a builder for what is made once before the loop: the masks)
+    let pb = ir.new_builder();
+    ir.at_before(pb, ir.terminator(pre));
+    ir.at_end(bld, skip);
     ir.br(bld, h);
-    let mut px = h.first;
-    while u.notnil(px) and (px.op == ir.OP_PHI) {
-        let bs = ir.bs_mut(px);
-        for j in 0..px.xs.len {
-            if bs.get(j) == pre {
-                bs.set(j, skip);
-            }
-        }
-        if px == acc {
-            ir.add_incoming(px, racc, mid);
-        } else {
-            ir.add_incoming(px, starts.get(@int_cast(usize, idm.find_iv(&ivs, px))), mid);
-        }
-        px = px.next;
+    // vh: k = phi [0, pre], [k + vf, vbody]; the counts, in lanes of 64 bits
+    ir.at_end(bld, vh);
+    let k = ir.phi(bld, w);
+    ir.add_incoming(k, ir.cint(w, 0), pre);
+    let cnt = ir.phi(bld, wt);
+    ir.add_incoming(cnt, zero, pre);
+    ir.condbr(bld, ir.icmp(bld, ir.IntULT, k, nv), vbody, mid);
+    ir.at_end(bld, vbody);
+    let v = ir.load(bld, vt, ir.ptradd(bld, s0, ir.mul(bld, k, ir.cint(w, size))));
+    v.align = ld.align;
+    // (a lane of the comparison is all ones or zero: one or zero, summed)
+    let m = ir.and_(bld, ir.icmp(bld, vp, v, keys), ones);
+    ir.add_incoming(cnt, ir.add(bld, cnt, widen_sum(bld, pb, m)), vbody);
+    ir.add_incoming(k, ir.add(bld, k, ir.cint(w, vf)), vbody);
+    ir.br(bld, vh);
+    // mid: the count after the nv elements; checked, when its last step's
+    // test held (the earlier ones' then did), else the loop from its start
+    ir.at_end(bld, mid);
+    let total = lanes_sum(bld, cnt);
+    let mut tr = total;
+    if at.bits < 64 {
+        tr = ir.trunc(bld, total, at);
     }
-    h.guarded = true;
+    let sum = ir.add(bld, start, tr);
+    if not chk {
+        sum_resume(bld, h, pre, skip, mid, &ivs, acc, sum, nv);
+        return true;
+    }
+    // (the last step is from start + total - 1, in 64 bits exactly: total is
+    // at most the count of iterations, below 2^63)
+    let mut s64 = start;
+    if at.bits < 64 {
+        if sg {
+            s64 = ir.sext(bld, start, w);
+        } else {
+            s64 = ir.zext(bld, start, w);
+        }
+    }
+    let last = ir.add(bld, s64, ir.sub(bld, total, ir.cint(w, 1)));
+    let mut fits = vnil();
+    if sg {
+        fits = ir.and_(bld, ir.icmp(bld, ir.IntSGE, last, s64), ir.icmp(bld, ir.IntSLE, last, ir.cint(w, lim)));
+    } else {
+        fits = ir.and_(bld, ir.icmp(bld, ir.IntUGE, last, s64), ir.icmp(bld, ir.IntULE, last, ir.cint(w, lim)));
+    }
+    fits = ir.or_(bld, fits, ir.icmp(bld, ir.IntEQ, total, ir.cint(w, 0)));
+    let racc = ir.select(bld, fits, sum, start);
+    let el = ir.select(bld, fits, nv, ir.cint(w, 0));
+    sum_resume(bld, h, pre, skip, mid, &ivs, acc, racc, el);
     return true;
 }
 
@@ -1505,7 +1972,10 @@ pub fn vectorize_loops(f: *mut ir.Func, searches: bool) bool {
                 done = search_loop(f, hs.get(j), tag_base, &members);
             }
             if not done {
-                done = checked_sum_loop(f, hs.get(j), tag_base, &members);
+                done = sum_loop(f, hs.get(j), tag_base, &members);
+            }
+            if not done {
+                done = count_loop(f, hs.get(j), tag_base, &members);
             }
             lp.ivs.deinit();
             lp.reds.deinit();
