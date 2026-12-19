@@ -252,6 +252,15 @@ pub fn dse(f: *mut ir.Func) bool {
 //     last depth store stored V too, or V is the value the depth was loaded
 //     as, with only calls in between.
 // (Profiling builds make these stores volatile: they are left alone.)
+//
+// The error-return records (a ring, and the count of them) are read by a trap
+// and by what the function returns to. A `catch` sets the count to zero. So a
+// record's store, or a store of the count other than that zero, is dead when
+// every path from it stores zero to the count before a call, a trap or a
+// return: an error caught in the function that made it (after inlining)
+// leaves no record. A load of the count on the way (the next record's index)
+// keeps a count store, not a record: which slot a dead record goes to does
+// not matter.
 // -----------------------------------------------------------------------------
 fn ss_store_field(i: *mut ir.Value) i32 {
     if (i.op != ir.OP_STORE) or (i.flags != 0) {
@@ -308,6 +317,54 @@ threadlocal let mut ss_work: u.List.[*mut ir.Value] = u.List.[*mut ir.Value].{
 threadlocal let mut ss_one: u.List.[*mut ir.Value] = u.List.[*mut ir.Value].{
     data: @ptr_from_int(*mut *mut ir.Value, 0), len: 0, cap: 0 };
 pub threadlocal let mut ss_mark: i64 = 0;
+
+// Is the error-return store s (field sf: 1 the count, 3 a record) dead?
+fn etrace_dead(s: *mut ir.Value, sf: i32) bool {
+    if (sf == 1) and ir.is_cint(s.a) and (s.a.cv == 0) {
+        return false;  // (the clear itself)
+    }
+    ss_mark += 1;
+    ss_work.clear();
+    ss_work.push(s.next);
+    let mut blocks: i32 = 0;
+    while ss_work.len > 0 {
+        let mut i = ss_work.pop();
+        while u.notnil(i) {
+            let f = ss_store_field(i);
+            if (f == 1) and ir.is_cint(i.a) and (i.a.cv == 0) {
+                break;
+            }
+            if (f < 0) and (i.op == ir.OP_LOAD) and (i.flags == 0) {
+                let mut l = gvn.loc_of(i.a, @bit_cast(i64, i.ty.size));
+                let lf = gvn.ss_field(&mut l);
+                if (lf == 3) or ((lf == 1) and (sf == 1)) or ((lf < 0) and gvn.noalias_global(l.obj)) {
+                    return false;
+                }
+            } else if (f < 0) and ss_reader(i, true) {
+                return false;
+            }
+            if ir.is_term(i.op) {
+                if ir.succ_count(i) == 0 {
+                    return false;
+                }
+                for k in 0..ir.succ_count(i) {
+                    let sb = ir.succ(i, k);
+                    if sb.mark != ss_mark {
+                        sb.mark = ss_mark;
+                        blocks += 1;
+                        if u.isnil(sb.first) or (blocks > 64) {
+                            return false;
+                        }
+                        ss_work.push(sb.first);
+                    }
+                }
+                break;
+            }
+            i = i.next;
+        }
+    }
+    return true;
+}
 
 // Is the push store s dead (see above)? Forward over the paths from s.
 fn push_dead(s: *mut ir.Value, slot: bool) bool {
@@ -574,6 +631,9 @@ pub fn ss_opt(f: *mut ir.Func) bool {
                     ir.remove_inst(i);
                     moved = true;
                 } else if (sf == 0) and push_dead(i, false) {
+                    ir.remove_inst(i);
+                    moved = true;
+                } else if ((sf == 1) or (sf == 3)) and etrace_dead(i, sf) {
                     ir.remove_inst(i);
                     moved = true;
                 }

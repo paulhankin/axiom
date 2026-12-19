@@ -14,6 +14,7 @@
 // the use, and a phi where both do (SSA repair).
 // =============================================================================
 import "ir.ax" as ir;
+import "isel.ax" as isel;
 import "opt.ax" as opt;
 import "target.ax" as tg;
 import "util.ax" as u;
@@ -3557,6 +3558,89 @@ fn unsigned_interval(p: ir.CmpPred, k: u64, max: u64) bool {
 // Moves all of a's instructions but its terminator before `before`.
 fn hoist_all(a: *mut ir.Block, before: *mut ir.Value) void {
     hoist(a, before);
+}
+
+// Both ways of d's branch return a value (`if c { return a; } return b;`):
+// with the returns joined (a phi of the two values, returned) the branch is a
+// diamond, which convert takes or not as any other; when it does not, the
+// returns stay apart.
+fn join_rets(f: *mut ir.Func, d: *mut ir.Block) bool {
+    let br = ir.terminator(d);
+    let t = br.t1;
+    let e = br.t2;
+    if (t == e) or (t == d) or (e == d) or (t.preds.len != 1) or (e.preds.len != 1) {
+        return false;
+    }
+    // (the overflow of an addition or a subtraction is a branch on its
+    // flags: isel.ax)
+    let mut kind: i32 = 0;
+    if u.notnil(isel.ov_match(br.a, &mut kind, 0)) {
+        return false;
+    }
+    let tt = ir.terminator(t);
+    let et = ir.terminator(e);
+    if u.isnil(tt) or u.isnil(et) or (tt.op != ir.OP_RET) or (et.op != ir.OP_RET) or u.isnil(tt.a) or u.isnil(et.a) or
+       (tt.xs.len != 0) or (et.xs.len != 0) {
+        return false;
+    }
+    let ty = tt.a.ty;
+    if (ty != et.a.ty) or ((ty.kind != ir.T_INT) and (ty.kind != ir.T_FLOAT) and (ty.kind != ir.T_PTR)) {
+        return false;
+    }
+    let tv = tt.a;
+    let ev = et.a;
+    let m = ir.append_block(f, "ret.join");
+    let bld = ir.new_builder();
+    ir.at_end(bld, m);
+    let ph = ir.phi(bld, ty);
+    ir.add_incoming(ph, tv, t);
+    ir.add_incoming(ph, ev, e);
+    ir.ret(bld, ph);
+    ir.remove_inst(tt);
+    ir.remove_inst(et);
+    ir.at_end(bld, t);
+    ir.br(bld, m);
+    ir.at_end(bld, e);
+    ir.br(bld, m);
+    opt.compute_preds(f);
+    if convert(f, d) {
+        return true;
+    }
+    ir.remove_inst(ir.terminator(t));
+    ir.remove_inst(ir.terminator(e));
+    ir.at_end(bld, t);
+    ir.ret(bld, tv);
+    ir.at_end(bld, e);
+    ir.ret(bld, ev);
+    ir.remove_inst(ir.terminator(m));
+    ir.remove_inst(ph);
+    ir.remove_block(m);
+    opt.compute_preds(f);
+    return false;
+}
+
+// The branches join_rets takes (after the threading of regions, which may
+// decide such a test on the ways to it: passes.ax, finish_func).
+pub fn select_returns(f: *mut ir.Func) bool {
+    if u.isnil(f.first) {
+        return false;
+    }
+    opt.compute_preds(f);
+    mark_addrs(f);
+    let mut any = false;
+    let mut b = f.first;
+    while u.notnil(b) {
+        let t = ir.terminator(b);
+        if u.notnil(t) and (t.op == ir.OP_CONDBR) and (t.a.ty.kind == ir.T_INT) and join_rets(f, b) {
+            any = true;
+            opt.compute_preds(f);
+        }
+        b = b.next;
+    }
+    if any {
+        ir.remove_unreachable(f);
+    }
+    return any;
 }
 
 // (preds_ok: f's predecessor lists are up to date)
