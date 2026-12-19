@@ -20,3 +20,7 @@
   `lib/net/tls` signs and checks TLS 1.3 handshakes with ML-DSA certificates
   (`mldsa44`, `mldsa65`, `mldsa87`). `x509.PrivateKey` has a new `MlDsa` case, so a
   `match` on it needs an arm for it; `PrivateKey.kind()` is new.
+- `lib/encoding/jwt` signs and verifies with ML-DSA: `Alg.ML_DSA_44`, `ML_DSA_65` and
+  `ML_DSA_87` ("ML-DSA-44" and so on, from the IETF draft for ML-DSA in JOSE, which may
+  still change), with an ML-DSA key from `lib/crypto/x509`. A `match` on `jwt.Alg` needs
+  arms for them.

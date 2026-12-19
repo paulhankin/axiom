@@ -1,7 +1,7 @@
 // =============================================================================
 // lib/encoding/jwt.ax - JSON Web Tokens (RFC 7519) in the JWS compact
-// serialization (RFC 7515), with the algorithms of RFC 7518 and EdDSA
-// (RFC 8037).
+// serialization (RFC 7515), with the algorithms of RFC 7518, EdDSA
+// (RFC 8037) and ML-DSA (FIPS 204, as draft-ietf-cose-dilithium has it).
 //
 // Signing (the claims are JSON text, built with std/encoding/json's Writer or
 // by hand):
@@ -43,6 +43,7 @@
 import "../crypto/curve25519.ax" as curve25519;
 import "../crypto/ec.ax" as ec;
 import "../crypto/hmac.ax" as hmac;
+import "../crypto/mldsa.ax" as mldsa;
 import "../crypto/rsa.ax" as rsa;
 import "../crypto/subtle.ax" as subtle;
 import "../crypto/x509.ax" as x509;
@@ -77,29 +78,35 @@ pub enum Alg: u8 {
     ES256,
     ES384,
     EDDSA,
+    ML_DSA_44,  // ML-DSA (FIPS 204, pure, empty context) as the JOSE draft for it
+    ML_DSA_65,
+    ML_DSA_87,
 
     /// The "alg" header value.
     pub fn name(self: Alg) []u8 {
         match self {
-            .HS256 => { return "HS256"; }
-            .HS384 => { return "HS384"; }
-            .HS512 => { return "HS512"; }
-            .RS256 => { return "RS256"; }
-            .RS384 => { return "RS384"; }
-            .RS512 => { return "RS512"; }
-            .PS256 => { return "PS256"; }
-            .PS384 => { return "PS384"; }
-            .PS512 => { return "PS512"; }
-            .ES256 => { return "ES256"; }
-            .ES384 => { return "ES384"; }
-            .EDDSA => { return "EdDSA"; }
+            .HS256     => { return "HS256"; }
+            .HS384     => { return "HS384"; }
+            .HS512     => { return "HS512"; }
+            .RS256     => { return "RS256"; }
+            .RS384     => { return "RS384"; }
+            .RS512     => { return "RS512"; }
+            .PS256     => { return "PS256"; }
+            .PS384     => { return "PS384"; }
+            .PS512     => { return "PS512"; }
+            .ES256     => { return "ES256"; }
+            .ES384     => { return "ES384"; }
+            .EDDSA     => { return "EdDSA"; }
+            .ML_DSA_44 => { return "ML-DSA-44"; }
+            .ML_DSA_65 => { return "ML-DSA-65"; }
+            .ML_DSA_87 => { return "ML-DSA-87"; }
         }
     }
 
     /// The algorithm with this "alg" name (exactly; NotFound otherwise).
     pub fn from_name(s: []u8) JwtError!Alg {
-        let all: [12]Alg = [Alg.HS256, Alg.HS384, Alg.HS512, Alg.RS256, Alg.RS384, Alg.RS512, Alg.PS256, Alg.PS384,
-                            Alg.PS512, Alg.ES256, Alg.ES384, Alg.EDDSA];
+        let all: [15]Alg = [Alg.HS256, Alg.HS384, Alg.HS512, Alg.RS256, Alg.RS384, Alg.RS512, Alg.PS256, Alg.PS384,
+                            Alg.PS512, Alg.ES256, Alg.ES384, Alg.EDDSA, Alg.ML_DSA_44, Alg.ML_DSA_65, Alg.ML_DSA_87];
         for a in all {
             if strs.eq(a.name(), s) {
                 return a;
@@ -191,6 +198,16 @@ fn is_pkcs1(a: Alg) bool {
     return (a == Alg.RS256) or (a == Alg.RS384) or (a == Alg.RS512);
 }
 
+// The x509 key kind an ML-DSA algorithm needs (UNSUPPORTED: not one).
+fn ml_dsa_kind(a: Alg) x509.KeyKind {
+    match a {
+        .ML_DSA_44 => { return x509.KeyKind.ML_DSA_44; }
+        .ML_DSA_65 => { return x509.KeyKind.ML_DSA_65; }
+        .ML_DSA_87 => { return x509.KeyKind.ML_DSA_87; }
+        else       => { return x509.KeyKind.UNSUPPORTED; }
+    }
+}
+
 fn is_pss(a: Alg) bool {
     return (a == Alg.PS256) or (a == Alg.PS384) or (a == Alg.PS512);
 }
@@ -198,7 +215,8 @@ fn is_pss(a: Alg) bool {
 /// RSA keys under 2048 bits are refused (RFC 7518 §3.3).
 const MIN_RSA_BITS: usize = 2048;
 
-/// Signs msg into out (at least 1024 bytes); returns the signature's length.
+/// Signs msg into out (at least 4627 bytes, ML-DSA-87's); returns the
+/// signature's length.
 fn sign_bytes(alg: Alg, key: SigningKey, msg: []u8, out: []mut u8) JwtError!usize {
     let h = alg.hash();
     let hl = sha2.digest_size(h);
@@ -250,8 +268,13 @@ fn sign_bytes(alg: Alg, key: SigningKey, msg: []u8, out: []mut u8) JwtError!usiz
                     return 64;
                 }
                 .MlDsa(k) => {
-                    _ = k;
-                    return error.InvalidKey;  // (no JWT algorithm here uses ML-DSA)
+                    let kind = k.kind();
+                    if ml_dsa_kind(alg) != p.kind() {
+                        return error.InvalidKey;
+                    }
+                    let n = kind.signature_size();
+                    k.sign(msg, "", out[..n]) catch return error.InvalidKey;
+                    return n;
                 }
             }
         }
@@ -260,7 +283,8 @@ fn sign_bytes(alg: Alg, key: SigningKey, msg: []u8, out: []mut u8) JwtError!usiz
 
 /// Checks sig over msg: InvalidKey if the key does not suit alg (a secret
 /// for HMAC, an RSA key for RS and PS, a P-256 key for ES256, P-384 for
-/// ES384, Ed25519 for EdDSA), InvalidSignature if it is wrong.
+/// ES384, Ed25519 for EdDSA, the ML-DSA parameter set the algorithm names),
+/// InvalidSignature if it is wrong.
 fn verify_bytes(alg: Alg, key: VerifyingKey, msg: []u8, sig: []u8) JwtError!void {
     let h = alg.hash();
     let hl = sha2.digest_size(h);
@@ -309,6 +333,11 @@ fn verify_bytes(alg: Alg, key: VerifyingKey, msg: []u8, sig: []u8) JwtError!void
                     return error.InvalidKey;
                 }
                 ok = curve25519.ed25519_verify(pk.point, msg, sig);
+            } else if ml_dsa_kind(alg) != x509.KeyKind.UNSUPPORTED {
+                if pk.kind != ml_dsa_kind(alg) {
+                    return error.InvalidKey;
+                }
+                ok = mldsa.verify(pk.kind.ml_dsa(), pk.point, msg, "", sig);
             } else {
                 return error.InvalidKey;  // an HMAC algorithm with a public key
             }
@@ -343,7 +372,7 @@ pub fn sign_to(w: io.Writer, alg: Alg, key: SigningKey, claims: []u8, kid: []u8)
     base64.encode_to(input.writer(), hdr.bytes(), base64.URL)!;
     input.push('.')!;
     base64.encode_to(input.writer(), claims, base64.URL)!;
-    let mut sig: [1024]u8 = [0; 1024];
+    let mut sig: [4627]u8 = [0; 4627];
     let n = sign_bytes(alg, key, input.bytes(), sig[..])!;
     w.write_all(input.bytes())!;
     w.write_all(".")!;
@@ -881,5 +910,69 @@ test "malformed tokens" {
 fn fails_header(token: []u8) bool {
     let mut d = header_unverified(token) catch return true;
     d.deinit();
+    return false;
+}
+
+// The JOSE examples of the draft for ML-DSA (testdata/mldsa_examples.txt):
+// for each parameter set, the public key of the all-zeros seed and a JWS of
+// a text payload (not claims) signed by it.
+test "ML-DSA tokens" {
+    let text = fs.read_file("lib/encoding/jwt/testdata/mldsa_examples.txt") catch return;
+    defer mem.free(text);
+    let zero: [32]u8 = [0; 32];
+    let mut n: usize = 0;
+    let mut lines = strs.split(text, "\n");
+    while let .some(line) = lines.next() {
+        if (line.len == 0) or (line[0] == '#') {
+            continue;
+        }
+        let mut f = strs.split(line, " ");
+        let name = f.next() ?? "";
+        let pub_b64 = f.next() ?? "";
+        let jws = f.next() ?? "";
+        let alg = Alg.from_name(name)!;
+        let kind = ml_dsa_kind(alg);
+        // the seed makes the draft's public key
+        let mut sk = x509.PrivateKey.MlDsa(mldsa.PrivateKey.from_seed(kind.ml_dsa(), zero[..])!);
+        defer sk.deinit();
+        let want = segment(pub_b64)!;
+        defer mem.free(want);
+        let mut pk: [2592]u8 = [0; 2592];
+        let pl = kind.ml_dsa().public_key_size();
+        match &sk {
+            .MlDsa(m) => { m.public_key(pk[..pl]); }
+            else      => { @expect(false); }
+        }
+        @expect_eq(pk[..pl], want);
+        let vk = VerifyingKey.Public(x509.PublicKey.{ kind: kind, point: pk[..pl], n: "", e: "" });
+        // its token's signature holds (the payload is text, so verify, which
+        // reads claims, stops after the signature)
+        let p = split(jws)!;
+        let sig = segment(p.sig)!;
+        defer mem.free(sig);
+        verify_bytes(alg, vk, p.input, sig)!;
+        @expect_eq(verify_result(jws, alg, vk), "InvalidToken");
+        sig[100] ^= 1;
+        @expect(fails_verify(verify_bytes(alg, vk, p.input, sig)));
+        // our own tokens, checked by the key and refused by other algorithms
+        let tok = sign(alg, SigningKey.Private(&sk), "{\"sub\":\"x\"}", "k")!;
+        defer mem.free(tok);
+        let mut t = verify(tok, alg, vk)!;
+        t.deinit();
+        @expect_eq(verify_result(tok, Alg.EDDSA, vk), "AlgorithmMismatch");
+        @expect_eq(verify_result(tok, alg, VerifyingKey.Secret("0123456789abcdef0123456789abcdef")), "InvalidKey");
+        let mut other = x509.KeyKind.ML_DSA_44;
+        if kind == x509.KeyKind.ML_DSA_44 {
+            other = x509.KeyKind.ML_DSA_65;
+        }
+        let wrong = VerifyingKey.Public(x509.PublicKey.{ kind: other, point: pk[..pl], n: "", e: "" });
+        @expect_eq(verify_result(tok, alg, wrong), "InvalidKey");
+        n += 1;
+    }
+    @expect_eq(n, 3);
+}
+
+fn fails_verify(r: JwtError!void) bool {
+    r catch return true;
     return false;
 }

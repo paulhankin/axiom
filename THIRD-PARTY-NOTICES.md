@@ -420,6 +420,9 @@ Copyright © WHATWG (Apple, Google, Mozilla, Microsoft), licensed under the
 - `lib/crypto/testdata/mlkem_acvp.txt` and `mldsa_acvp.txt`: test vectors from NIST's ACVP
   server, for ML-KEM and ML-DSA (a work of the US government, not subject to copyright in
   the United States).
+- `lib/encoding/jwt/testdata/mldsa_examples.txt`: the JOSE examples of the Internet-Draft
+  draft-ietf-cose-dilithium-11, Appendix A.1 (IETF Trust; code components under the
+  Revised BSD License).
 - `lib/crypto/testdata/rfc9881_examples.pem`: the examples of RFC 9881, Appendix C (IETF
   Trust; code components under the Revised BSD License).
 - `std/time/tz/testdata/`: zones from the tz database (public domain).
