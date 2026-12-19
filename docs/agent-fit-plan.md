@@ -785,7 +785,10 @@ is a compare and a branch), and integer reductions the vectorizer handles today.
 - **B5. The optimizer.** Checks are removed where a range is known. GVN already tracks
   bounds, and the common case is an induction variable below a limit. A reduction
   written with `+%` vectorizes as today. One written with `+` does not, because the
-  trap depends on the order of the additions. The spec says so.
+  trap depends on the order of the additions. The spec says so. (Since then a sum of
+  elements narrower than 64 bits does: the vector loop sums them exactly in 64-bit
+  lanes, and the loop runs as written when an addition could have overflowed;
+  `vectorize.ax`, checked sums.)
 - **B6. Bootstrapping.** Under F2 the compiler's sources must be correct in both
   meanings for one release. B4 guarantees that: a program that never overflows behaves
   the same in both.

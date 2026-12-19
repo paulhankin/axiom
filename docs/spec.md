@@ -1105,8 +1105,10 @@ Why trap by default: an unintended overflow is a wrong answer that goes on silen
 and a trap names the place. The check costs little where the processor has an overflow
 flag, and an optimizer leaves out the checks that the ranges of the operands show cannot
 fail (a counter below its limit, a difference of ordered values); measured over the
-compiler and its benchmarks the cost is within a few percent. It keeps the optimizer from vectorizing a
-reduction written with `+`, so such a loop that may wrap is written with `+%`. Trapping
+compiler and its benchmarks the cost is within a few percent. A reduction written with `+` is
+harder to vectorize, as the trap depends on the order of the additions: an optimizer can do it
+only where it can tell that none of them overflowed (a sum of elements narrower than 64 bits), so
+a loop that may wrap is written with `+%`. Trapping
 in debug builds and wrapping or saturating in release builds was rejected because tested
 and shipped programs would differ. A C program (§14.5) keeps C's arithmetic: the overflow
 mode does not apply to it.
