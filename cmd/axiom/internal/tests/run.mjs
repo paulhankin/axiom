@@ -1888,6 +1888,28 @@ await section('', {
     for (const w of want) if (!w.test(r.stderr)) return `stderr lacks ${w}:\n${r.stderr}`;
     return r.status === 0 ? 'the program exited normally' : null;
   },
+  // The Linux run time's exports that std calls are linked into a program
+  // that refers to them (cgrt.ax, lazy_runtime; the link's unreferenced sections
+  // in a program of separate units): cmd/axiom/internal/tests/size/plain.ax has no
+  // resolver, resolves.ax has it, and it works.
+  'cmd/axiom/internal/tests/size [the run time linked when used]': () => {
+    if (!native || process.platform !== 'linux') return { skip: true, reason: 'the Linux run time (--native on Linux)' };
+    const build = (name) => {
+      const out = path.join(tmp, 'size-' + name);
+      const b = spawnSync(compiler, ['build', path.join(root, `cmd/axiom/internal/tests/size/${name}.ax`), '-o', out, ...targetFlags, ...axFlags()], { encoding: 'utf8' });
+      return b.status !== 0 ? { err: `${name}.ax: build failed: ${b.stdout}${b.stderr}` } : { out, bytes: fs.readFileSync(out) };
+    };
+    const plain = build('plain');
+    if (plain.err) return plain.err;
+    const pr = spawnExe(plain.out, [], { encoding: 'utf8', timeout: 60000 });
+    if (pr.status !== 0) return `plain.ax exited with ${pr.status}: ${pr.stderr}`;
+    const res = build('resolves');
+    if (res.err) return res.err;
+    // (by size: a name may stay in the string table without its function)
+    if (plain.bytes.length * 2 > res.bytes.length) return `plain.ax (${plain.bytes.length} bytes) is not half the size of resolves.ax (${res.bytes.length} bytes): linked with the resolver?`;
+    const rr = spawnExe(res.out, [], { encoding: 'utf8', timeout: 60000 });
+    return rr.status !== 0 ? `resolves.ax exited with ${rr.status}: ${rr.stderr}` : null;
+  },
 }, { timed: false });
 
 // The address sanitizer (spec §16.8): the programs in cmd/axiom/internal/tests/sanitize/ are

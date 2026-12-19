@@ -539,6 +539,159 @@ pub fn loop_copies(f: *mut ir.Func) bool {
 }
 
 // -----------------------------------------------------------------------------
+// Straight-line copies: values loaded from consecutive places of one object
+// and stored, in the same order, to consecutive places of another (a struct
+// copied field by field: what is left of an aggregate loaded and stored),
+//
+//     x0 = load p + s;  x1 = load p + s + |x0|;  ...     (and address arithmetic)
+//     store x0, q + d;  store x1, q + d + |x0|;  ...
+//
+// are memmove(q + d, p + s, n): the loads all come before the stores, as a
+// memmove's reads before its writes. Each value is used by its store alone,
+// nothing between the first of the loads and the last store writes memory
+// or calls, and nothing between the stores reads it. At least two values
+// and 16 bytes, at most MAX_RUN.
+// -----------------------------------------------------------------------------
+const MAX_RUN: i64 = 256;
+
+// p as its base and a constant offset.
+fn base_off(p0: *mut ir.Value, off: *mut i64) *mut ir.Value {
+    let mut p = p0;
+    let mut o: i64 = 0;
+    while ir.is_op(p, ir.OP_PTRADD) and ir.is_cint(p.b) {
+        o +%= ir.sval(p.b);
+        p = p.a;
+    }
+    off.* = o;
+    return p;
+}
+
+// A plain store of a plain load of its block that only it uses.
+fn copy_store(s: *mut ir.Value) bool {
+    if (s.op != ir.OP_STORE) or (s.flags != 0) {
+        return false;
+    }
+    let l = s.a;
+    let k = l.ty.kind;
+    return ir.is_op(l, ir.OP_LOAD) and (l.flags == 0) and (l.blk == s.blk) and (l.nuses == 1) and
+           ((k == ir.T_INT) or (k == ir.T_FLOAT) or (k == ir.T_PTR) or (k == ir.T_VEC)) and
+           ((k != ir.T_INT) or ((l.ty.bits % 8) == 0));
+}
+
+// The run of copy stores that starts at s0 (see above), made a memmove.
+fn copy_run(s0: *mut ir.Value, bld: *mut ir.Builder) bool {
+    let mut d0: i64 = 0;
+    let mut src0: i64 = 0;
+    let q = base_off(s0.b, &mut d0);
+    let p = base_off(s0.a.a, &mut src0);
+    let mut n = @bit_cast(i64, s0.a.ty.size);
+    let mut count: usize = 1;
+    let mut last = s0;
+    // the stores that follow, with address arithmetic alone between them
+    let mut i = s0.next;
+    while u.notnil(i) and (n < MAX_RUN) {
+        if i.op == ir.OP_PTRADD {
+            i = i.next;
+            continue;
+        }
+        if not copy_store(i) {
+            break;
+        }
+        let mut d: i64 = 0;
+        let mut sr: i64 = 0;
+        if (base_off(i.b, &mut d) != q) or (base_off(i.a.a, &mut sr) != p) or (d != (d0 + n)) or (sr != (src0 + n)) {
+            break;
+        }
+        n += @bit_cast(i64, i.a.ty.size);
+        count += 1;
+        last = i;
+        i = i.next;
+    }
+    if (count < 2) or (n < 16) or (n > MAX_RUN) {
+        return false;
+    }
+    // back from s0 to the first of the loads: loads and address arithmetic
+    let mut left = count;
+    let mut j = s0.prev;
+    while (left > 0) and u.notnil(j) {
+        if j.op == ir.OP_LOAD {
+            if j.flags != 0 {
+                return false;
+            }
+            if (j.nuses == 1) and u.notnil(j.first_use) {
+                // one of the run's?
+                let mut m = s0;
+                loop {
+                    if (m.op == ir.OP_STORE) and (m.a == j) {
+                        left -= 1;
+                        break;
+                    }
+                    if m == last {
+                        break;
+                    }
+                    m = m.next;
+                }
+            }
+        } else if j.op != ir.OP_PTRADD {
+            return false;
+        }
+        j = j.prev;
+    }
+    if left > 0 {
+        return false;
+    }
+    ir.at_before(bld, s0);
+    let isz = ir.isz();
+    let dst = ir.ptradd(bld, q, ir.cint(isz, @bit_cast(u64, d0)));
+    let src = ir.ptradd(bld, p, ir.cint(isz, @bit_cast(u64, src0)));
+    _ = ir.memop(bld, ir.OP_MEMMOVE, dst, src, ir.cint(isz, @bit_cast(u64, n)));
+    let mut m = s0;
+    loop {
+        let next = m.next;
+        let done = m == last;
+        if m.op == ir.OP_STORE {
+            let l = m.a;
+            ir.remove_inst(m);
+            ir.remove_inst(l);
+        }
+        if done {
+            break;
+        }
+        m = next;
+    }
+    return true;
+}
+
+/// The straight-line copies of f made memmoves (above). True if any was.
+pub fn copy_runs(f: *mut ir.Func) bool {
+    if u.isnil(f.first) or implements_memops(f) {
+        return false;
+    }
+    let bld = ir.new_builder();
+    let mut any = false;
+    let mut b = f.first;
+    while u.notnil(b) {
+        let mut i = b.first;
+        while u.notnil(i) {
+            let prev = i.prev;
+            if copy_store(i) and copy_run(i, bld) {
+                any = true;
+                // (i is gone: on from what was before it)
+                if u.notnil(prev) and (prev.blk == b) {
+                    i = prev.next;
+                } else {
+                    i = b.first;
+                }
+                continue;
+            }
+            i = i.next;
+        }
+        b = b.next;
+    }
+    return any;
+}
+
+// -----------------------------------------------------------------------------
 // A module compiled in parts (backend.ax: compile_parts): the thread of each
 // part starts from what this module holds when the parts begin.
 // -----------------------------------------------------------------------------
