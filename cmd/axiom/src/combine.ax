@@ -296,6 +296,10 @@ fn simplify_icmp(B: *mut ir.Builder, i: *mut ir.Value) *mut ir.Value {
     }
     let bits = at.bits;
     if ir.is_cint(b) and (at.kind == ir.T_INT) {
+        let r0 = chained_overflow(B, p, a, b);
+        if u.notnil(r0) {
+            return r0;
+        }
         let r = icmp_const(B, i, p, a, b, at);
         if u.notnil(r) {
             return r;
@@ -508,6 +512,51 @@ fn widening_mul_overflow(B: *mut ir.Builder, a: *mut ir.Value, b: *mut ir.Value,
     return vnil();
 }
 
+// The signed overflow test of t + c2 for t = x + c1, whose sum simplify_add
+// made r = x + (c1 + c2): ((t ^ r) & (c2 ^ r)) p b. With c1 and c2 of one
+// sign and t not overflowing (F_NSW: its own test comes first), t + c2
+// overflows exactly when x + (c1 + c2) does: the test of that addition,
+// ((x ^ r) & ((c1 + c2) ^ r)) p b, which the code generators read from the
+// addition's flags (isel.ax, ov_match). Or nil.
+fn chained_overflow(B: *mut ir.Builder, p: ir.CmpPred, a: *mut ir.Value, b: *mut ir.Value) *mut ir.Value {
+    if not ir.is_signed_pred(p) or not ir.is_op(a, ir.OP_AND) or not ir.is_op(a.a, ir.OP_XOR) or
+       not ir.is_op(a.b, ir.OP_XOR) or (a.ty.bits > 64) {
+        return vnil();
+    }
+    _ = b;
+    for k in @as(usize, 0)..2 {
+        let mut p1 = a.a;  // (c2 ^ r)
+        let mut p2 = a.b;  // (t ^ r)
+        if k == 1 {
+            p1 = a.b;
+            p2 = a.a;
+        }
+        if not ir.is_cint(p1.b) {
+            continue;
+        }
+        let r = p1.a;
+        let mut t = p2.a;
+        if t == r {
+            t = p2.b;
+        } else if p2.b != r {
+            continue;
+        }
+        if not ir.is_op(r, ir.OP_ADD) or not ir.is_cint(r.b) or not ir.is_op(t, ir.OP_ADD) or not ir.is_cint(t.b) or
+           (t.a != r.a) or ((t.flags & ir.F_NSW) == 0) {
+            continue;
+        }
+        let c1 = ir.sval(t.b);
+        let c2 = ir.sval(p1.b);
+        let c3 = ir.sval(r.b);
+        if (c1 == 0) or (c2 == 0) or ((c1 < 0) != (c2 < 0)) or ((c3 < 0) != (c1 < 0)) or ((c1 +% c2) != c3) {
+            continue;
+        }
+        let x = r.a;
+        return mk_icmp(B, p, ir.and_(B, ir.binop(B, ir.OP_XOR, x, r), ir.binop(B, ir.OP_XOR, r, r.b)), b);
+    }
+    return vnil();
+}
+
 // Overflow checks: (x + c) <u x and (x + c) <=u x are x >u MAX - c (for
 // c != 0); (x + c) >=u x and (x + c) >u x are x <=u MAX - c. Or nil.
 fn icmp_overflow(B: *mut ir.Builder, p: ir.CmpPred, a: *mut ir.Value, b: *mut ir.Value, at: *mut ir.Ty) *mut ir.Value {
@@ -531,6 +580,30 @@ fn icmp_overflow(B: *mut ir.Builder, p: ir.CmpPred, a: *mut ir.Value, b: *mut ir
             return mk_icmp(B, ir.IntUGT, sum.a, lim);
         }
         return mk_icmp(B, ir.IntULE, sum.a, lim);
+    }
+    // (x + c3) <u (x + c1) for c1 <u c3, x + c1 not wrapping (F_NUW: its own
+    // test comes first): x + c3 wrapped, x >u MAX - c3 (the test of t + c2
+    // for t = x + c1, whose sum simplify_add made x + c3)
+    let mut big = a;
+    let mut small = b;
+    let mut qq = p;
+    for k in @as(usize, 0)..2 {
+        if k == 1 {
+            big = b;
+            small = a;
+            qq = ir.swap_pred(p);
+        }
+        if ir.is_op(big, ir.OP_ADD) and ir.is_cint(big.b) and ir.is_op(small, ir.OP_ADD) and ir.is_cint(small.b) and
+           (big.a == small.a) and ((small.flags & ir.F_NUW) != 0) and (ir.cint_val(small.b) < ir.cint_val(big.b)) and
+           (bits <= 64) and (ir.cint_val(big.b) <= ir.mask_bits(bits)) {
+            let lim = kt(at, ir.mask_bits(bits) -% ir.cint_val(big.b));
+            if (qq == ir.IntULT) or (qq == ir.IntULE) {
+                return mk_icmp(B, ir.IntUGT, big.a, lim);
+            }
+            if (qq == ir.IntUGE) or (qq == ir.IntUGT) {
+                return mk_icmp(B, ir.IntULE, big.a, lim);
+            }
+        }
     }
     // (x + c) <u c: the addition wrapped, x >u MAX - c; (x + c) >=u c: it did not
     if ir.is_op(a, ir.OP_ADD) and ir.is_cint(a.b) and ir.is_cint(b) and (ir.cint_val(a.b) == ir.cint_val(b)) and
