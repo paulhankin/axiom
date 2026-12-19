@@ -1,0 +1,89 @@
+// A sync.Once's first call is weighed as a seldom-taken path (opt.ax,
+// cmpxchg_succ): the values live across it are kept in memory there, in
+// registers the function does not save on the path every later call takes.
+// Each function here holds six values across the call, on the first call
+// (which runs the function, and in threads waits for it) and on later ones.
+// expect: 4999
+// expect: 4999
+// expect: 1
+// expect: 23996
+// expect: 1
+import "../lib/io.ax" as io;
+import "std/sync" as sync;
+import "std/thread" as thread;
+
+struct Six {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+}
+
+let mut once1: sync.Once = sync.ONCE_INIT;
+let mut once2: sync.Once = sync.ONCE_INIT;
+let mut key: u64 = 0;
+let mut spun: u64 = 0;
+let mut runs1: u32 = 0;
+let mut runs2: u32 = 0;
+
+fn set1(v: u64) void {
+    key = v;
+    runs1 += 1;
+}
+
+fn set2(v: u64) void {
+    // (long enough for the other threads to come and wait)
+    let mut x: u64 = 0;
+    for i in @as(u64, 0)..2000000 {
+        x = (x +% i) ^ (x >> 3);
+    }
+    spun = x;
+    _ = @atomic_add(&mut runs2, 1, "seq_cst");
+}
+
+fn mixed(s: *Six, k: u64, once: *mut sync.Once, f: fn(u64) void) u64 {
+    let a = s.a;
+    let b = s.b;
+    let c = s.c;
+    let d = s.d;
+    let e = s.e;
+    let g = s.f;
+    once.call(f, 100);
+    return (((((a *% 3) +% (b *% 5)) +% (c *% 7)) +% (d *% 11)) +% (e *% 13)) +% (g *% 17) +% (k *% key);
+}
+
+let mut mixed_p: fn(*Six, u64, *mut sync.Once, fn(u64) void) u64 = mixed;
+
+struct Arg {
+    s: *Six,
+    out: *mut u64,
+}
+
+fn worker(a: Arg) void {
+    a.out.* = mixed_p(a.s, 30, &mut once2, set2);
+}
+
+fn threads(s: *Six, outs: *mut [4]u64) !void {
+    let mut ts: [4]thread.Thread.[Arg] = [thread.spawn(worker, Arg.{ s: s, out: &mut outs[0] })!,
+                                          thread.spawn(worker, Arg.{ s: s, out: &mut outs[1] })!,
+                                          thread.spawn(worker, Arg.{ s: s, out: &mut outs[2] })!,
+                                          thread.spawn(worker, Arg.{ s: s, out: &mut outs[3] })!];
+    for &mut t in ts {
+        t.join();
+    }
+}
+
+export fn run() void {
+    let s = Six.{ a: 1, b: 20, c: 300, d: 4, e: 50, f: 6 };
+    io.uint(mixed_p(&s, 20, &mut once1, set1));
+    io.uint(mixed_p(&s, 20, &mut once1, set1));
+    io.uint(@as(u64, runs1));
+    let mut outs: [4]u64 = [0; 4];
+    threads(&s, &mut outs) catch {
+        io.uint(0);
+    };
+    io.uint(((outs[0] +% outs[1]) +% outs[2]) +% outs[3]);
+    io.uint(@as(u64, @atomic_load(&runs2, "seq_cst")));
+}

@@ -1695,7 +1695,10 @@ struct CallSites {
 // frequencies, two instructions each; the save and restore at the frequency
 // of the hottest block x is live in, at most the entry's (shrink_wrap may
 // move them there). A call in a loop runs as often as the loop iterates,
-// which the static estimate does not know: x then keeps the register. So a
+// which the static estimate does not know: x then keeps the register,
+// unless the loop is one on a seldom-taken path (loop_scale: it runs no more
+// often than the function is entered; the wait of sync.Once's slow path),
+// whose calls count like any other. So a
 // value live across one call on a seldom-taken path (a fallback, an
 // allocation on a tree's insertion path) is kept in a caller-saved register
 // everywhere else, while one live across a call in a loop, or across
@@ -1746,7 +1749,7 @@ fn save_dearer(f: *MFunc, t: *Target, cs: *CallSites, x: *Interval, c: u8) bool 
         let mut k = lo;
         while (k < n) and (((2 * cs.at.get(k).pos) + 1) <= rg.e) {
             if call_cut(t, c, cs.at.get(k)) {
-                if cs.deep.get(k) {
+                if cs.deep.get(k) and (cs.fq.get(k) > entry) {
                     return false;  // (in a loop: run as often as it iterates, which is not known)
                 }
                 cost += 2.0 * cs.fq.get(k);
@@ -3365,8 +3368,11 @@ fn rewrite_block(f: *mut MFunc, t: *Target, g: *mut Cfg, ms: *mut Split, rg: *Re
     let mut seg = ms.head[bj];
     let lbl = g.label[bi];
     let mut pend: i32 = ms.sload[bj];  // a region to reload before the next use
+    let mut floor = u.nil.[MInst]();   // the last instruction walked that stays, or the reload at the start
+    let mut early = true;              // (false: something walked since then was replaced or removed)
     if (pend >= 0) and not g.simple[bi] {
-        insert_start(b, ms.reload_into(f, t, rg.w[@int_cast(usize, pend)]));
+        floor = ms.reload_into(f, t, rg.w[@int_cast(usize, pend)]);
+        insert_start(b, floor);
         pend = -1;
     }
     // (where it is not named, only the calls and jumps; where it is, those
@@ -3403,6 +3409,7 @@ fn rewrite_block(f: *mut MFunc, t: *Target, g: *mut Cfg, ms: *mut Split, rg: *Re
                 replace_reg(i, v, nr);
                 insert_before(b, i, ms.reload_into(f, t, nr));
             }
+            early = false;
             i = walk_on(&mut wk, named, next, lout or (pend >= 0));
             continue;
         }
@@ -3414,6 +3421,7 @@ fn rewrite_block(f: *mut MFunc, t: *Target, g: *mut Cfg, ms: *mut Split, rg: *Re
             }
             mark_stale(g, i, v);
             remove(b, i);
+            early = false;
             i = walk_on(&mut wk, named, next, lout or (pend >= 0));
             continue;
         }
@@ -3447,12 +3455,23 @@ fn rewrite_block(f: *mut MFunc, t: *Target, g: *mut Cfg, ms: *mut Split, rg: *Re
             }
         }
         if (ck < ms.sg.cuts.len) and (ms.sg.cuts.get(ck) == i) {
+            // (the store for the call goes where the value was last named
+            // or entered its register, not after the moves and constants
+            // of the call's arguments: its register is then free for them,
+            // and it need not be one that none of them takes, a
+            // callee-saved one for a call of six arguments)
+            let mut at = i;
             if pend >= 0 {
                 insert_before(b, i, ms.reload_into(f, t, rg.w[@int_cast(usize, pend)]));  // (not used before the next call)
                 pend = -1;
+            } else if early and u.notnil(floor) and u.notnil(floor.next) {
+                at = floor.next;
+            } else if early and u.isnil(floor) {
+                at = b.first;  // (in its register from the block's start)
             }
+            early = true;
             if rg.at_exit[r] {
-                insert_before(b, i, ms.store_from(f, t, rg.w[r]));
+                insert_before(b, at, ms.store_from(f, t, rg.w[r]));
             }
             seg = ms.sg.cut_seg.get(ck) + 1;
             ck += 1;
@@ -3465,6 +3484,7 @@ fn rewrite_block(f: *mut MFunc, t: *Target, g: *mut Cfg, ms: *mut Split, rg: *Re
                 }
             }
         }
+        floor = i;
         i = walk_on(&mut wk, named, next, lout or (pend >= 0));
     }
     if pend >= 0 {
