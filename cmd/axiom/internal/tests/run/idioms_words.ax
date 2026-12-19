@@ -1,0 +1,307 @@
+// Idioms the optimizer reads as one operation, and the code around them that
+// must stay as written: bytes gathered into a word by shifts and ors (one
+// load, its bytes swapped when the first is the highest: combine.ax,
+// wide_bytes), a word's bytes reversed by shifts and masks (a bswap), a
+// rotation by a variable count, a floating-point minimum, maximum and clamp
+// written with `if` (minsd, maxsd: x64isel.ax; NaN and the zeros as the
+// tests have them), and a binary search, whose step is two selects
+// (thread.ax, halving_step). The expectations are the unoptimized build's.
+// expect: 10353309486307689453
+// expect: 0
+import "../lib/io.ax" as io;
+
+let mut bytes: [64]u8 = [0; 64];
+let mut sorted: [300]i32 = [0; 300];
+let mut sum: u64 = 0;
+let mut wrong: u64 = 0;
+
+fn mix(x: u64) void {
+    sum = (sum *% 0x100000001B3) ^ x;
+}
+
+fn le16(s: []u8, i: usize) u16 {
+    return @as(u16, s[i]) | (@as(u16, s[i + 1]) << 8);
+}
+
+fn le32(s: []u8, i: usize) u32 {
+    return @as(u32, s[i]) | (@as(u32, s[i + 1]) << 8) | (@as(u32, s[i + 2]) << 16) | (@as(u32, s[i + 3]) << 24);
+}
+
+fn be32(s: []u8, i: usize) u32 {
+    return (@as(u32, s[i]) << 24) | (@as(u32, s[i + 1]) << 16) | (@as(u32, s[i + 2]) << 8) | @as(u32, s[i + 3]);
+}
+
+fn le64(s: []u8, i: usize) u64 {
+    let mut r: u64 = 0;
+    for k in @as(usize, 0)..8 {
+        r |= @as(u64, s[i + k]) << @as(u64, 8 * k);
+    }
+    return r;
+}
+
+fn be64(s: []u8, i: usize) u64 {
+    let mut r: u64 = 0;
+    for k in @as(usize, 0)..8 {
+        r = (r << 8) | @as(u64, s[i + k]);
+    }
+    return r;
+}
+
+// Not a word of memory: a byte twice, bytes out of order, one missing.
+fn twice(s: []u8, i: usize) u32 {
+    return @as(u32, s[i]) | (@as(u32, s[i]) << 8) | (@as(u32, s[i + 2]) << 16) | (@as(u32, s[i + 3]) << 24);
+}
+
+fn shuffled(s: []u8, i: usize) u32 {
+    return @as(u32, s[i + 1]) | (@as(u32, s[i]) << 8) | (@as(u32, s[i + 2]) << 16) | (@as(u32, s[i + 3]) << 24);
+}
+
+fn three(s: []u8, i: usize) u32 {
+    return @as(u32, s[i]) | (@as(u32, s[i + 1]) << 8) | (@as(u32, s[i + 3]) << 24);
+}
+
+// A store between the loads: the first byte is the one read before it.
+fn stored_between(s: []mut u8, i: usize) u32 {
+    let b0 = s[i];
+    s[i] = b0 ^ 0xFF;
+    let b1 = s[i + 1];
+    s[i + 1] = b1 +% 1;
+    let b2 = s[i + 2];
+    let b3 = s[i + 3];
+    return @as(u32, b0) | (@as(u32, b1) << 8) | (@as(u32, b2) << 16) | (@as(u32, b3) << 24);
+}
+
+fn swap32(x: u32) u32 {
+    return ((x & 0xff) << 24) | ((x & 0xff00) << 8) | ((x >> 8) & 0xff00) | (x >> 24);
+}
+
+fn swap64(x: u64) u64 {
+    return ((x & 0xff) << 56) | ((x & 0xff00) << 40) | ((x & 0xff0000) << 24) | ((x & 0xff000000) << 8) |
+           ((x >> 8) & 0xff000000) | ((x >> 24) & 0xff0000) | ((x >> 40) & 0xff00) | (x >> 56);
+}
+
+// Not a swap: the middle bytes stay.
+fn swap_ends(x: u32) u32 {
+    return ((x & 0xff) << 24) | (x & 0xff00) | (x & 0xff0000) | (x >> 24);
+}
+
+fn rol32(x: u32, k: u32) u32 {
+    return (x << (k & 31)) | (x >> ((32 -% k) & 31));
+}
+
+fn rol64(x: u64, k: u64) u64 {
+    return (x << (k & 63)) | (x >> ((0 -% k) & 63));
+}
+
+fn ror32(x: u32, k: u32) u32 {
+    return (x >> (k & 31)) | (x << ((0 -% k) & 31));
+}
+
+fn fmax(a: f64, b: f64) f64 {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fn fmin(a: f64, b: f64) f64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn fmax_other(a: f64, b: f64) f64 {
+    if a < b {
+        return b;
+    }
+    return a;
+}
+
+fn fmin_other(a: f64, b: f64) f64 {
+    if a > b {
+        return b;
+    }
+    return a;
+}
+
+fn fmax_or_equal(a: f64, b: f64) f64 {
+    if a >= b {
+        return a;
+    }
+    return b;
+}
+
+fn fmin32(a: f32, b: f32) f32 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn clamp(x: f64, lo: f64, hi: f64) f64 {
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+
+fn clamp01(x: f64) f64 {
+    if x < 0.0 {
+        return 0.0;
+    }
+    if x > 1.0 {
+        return 1.0;
+    }
+    return x;
+}
+
+fn clamp_up(x: f32) f32 {
+    if x > 255.0 {
+        return 255.0;
+    }
+    if x < -4.5 {
+        return -4.5;
+    }
+    return x;
+}
+
+fn lower_bound(a: []i32, x: i32) usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = a.len;
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2);
+        if a[mid] < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn upper_bound(a: []i32, x: i32) usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = a.len;
+    while lo < hi {
+        let mid = (lo +% hi) / 2;
+        if a[mid] <= x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn count_below(a: []i32, x: i32, or_equal: bool) usize {
+    let mut n: usize = 0;
+    for i in 0..a.len {
+        if a[i] < x or (or_equal and a[i] == x) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn fbits(x: f64) u64 {
+    return @bit_cast(u64, x);
+}
+
+export fn run() void {
+    let mut x: u64 = 0x243F6A8885A308D3;
+    for i in @as(usize, 0)..64 {
+        x = (x *% 6364136223846793005) +% 1442695040888963407;
+        bytes[i] = @truncate(u8, x >> 33);
+    }
+    for i in @as(usize, 0)..40 {
+        let s = bytes[0..64];
+        mix(@as(u64, le16(s, i)));
+        mix(@as(u64, le32(s, i)));
+        mix(@as(u64, be32(s, i)));
+        mix(le64(s, i));
+        mix(be64(s, i));
+        mix(@as(u64, twice(s, i)));
+        mix(@as(u64, shuffled(s, i)));
+        mix(@as(u64, three(s, i)));
+        // (the loads against the bytes themselves)
+        let mut w: u64 = 0;
+        let mut k: usize = 8;
+        while k > 0 {
+            k -= 1;
+            w = (w *% 256) +% @as(u64, bytes[i + k]);
+        }
+        if le64(s, i) != w or @as(u64, le32(s, i)) != (w & 0xFFFFFFFF) or swap64(be64(s, i)) != w or
+           swap32(be32(s, i)) != le32(s, i) {
+            wrong += 1;
+        }
+        let before = le32(s, i);
+        let got = stored_between(bytes[0..64], i);
+        if got != before {
+            wrong += 1;
+        }
+        mix(@as(u64, le32(s, i)));
+        mix(@as(u64, swap32(got)));
+        mix(swap64(w));
+        mix(@as(u64, swap_ends(got)));
+        if swap32(swap32(got)) != got or swap64(swap64(w)) != w {
+            wrong += 1;
+        }
+    }
+    for k in @as(u64, 0)..140 {
+        let v32: u32 = 0x8421C3A5;
+        let v64: u64 = 0x0123456789ABCDEF;
+        let k32 = @truncate(u32, k);
+        mix(@as(u64, rol32(v32, k32)));
+        mix(rol64(v64, k));
+        mix(@as(u64, ror32(v32, k32)));
+        if rol32(v32, k32) != @rotl(v32, k32 & 31) or rol64(v64, k) != @rotl(v64, k & 63) or
+           ror32(rol32(v32, k32), k32) != v32 {
+            wrong += 1;
+        }
+    }
+    let nan = @bit_cast(f64, @as(u64, 0x7FF8000000000000));
+    let inf = @bit_cast(f64, @as(u64, 0x7FF0000000000000));
+    let vals: [11]f64 = [nan, 0.0 - inf, -3.5, -1.0, -0.0, 0.0, 0.25, 1.0, 1.5, 300.0, inf];
+    for a in vals {
+        for b in vals {
+            mix(fbits(fmax(a, b)));
+            mix(fbits(fmin(a, b)));
+            mix(fbits(fmax_other(a, b)));
+            mix(fbits(fmin_other(a, b)));
+            mix(fbits(fmax_or_equal(a, b)));
+            mix(@as(u64, @bit_cast(u32, fmin32(@float_cast(f32, a), @float_cast(f32, b)))));
+            mix(fbits(clamp(a, -1.0, b)));
+        }
+        mix(fbits(clamp01(a)));
+        mix(fbits(clamp(a, -0.0, 0.0)));
+        mix(fbits(clamp(a, 0.25, 1.5)));
+        mix(@as(u64, @bit_cast(u32, clamp_up(@float_cast(f32, a)))));
+    }
+    let mut v: i32 = -50;
+    for i in @as(usize, 0)..300 {
+        x = (x *% 6364136223846793005) +% 1442695040888963407;
+        v +%= @bit_cast(i32, @truncate(u32, (x >> 40) % 4));  // (runs of equal elements)
+        sorted[i] = v;
+    }
+    for n in @as(usize, 0)..300 {
+        if (n > 40) and ((n % 37) != 0) {
+            continue;
+        }
+        let a = sorted[0..n];
+        for key in @as(i32, -53)..(v + 3) {
+            let lb = lower_bound(a, key);
+            let ub = upper_bound(a, key);
+            if lb != count_below(a, key, false) or ub != count_below(a, key, true) {
+                wrong += 1;
+            }
+            mix(@as(u64, lb));
+            mix(@as(u64, ub));
+        }
+    }
+    io.uint(sum);
+    io.uint(wrong);
+}

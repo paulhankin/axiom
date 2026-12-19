@@ -2389,6 +2389,37 @@ fn proof_end(saved: i32) void {
     }
 }
 
+// x = a + w where w is h - a (a subtraction that does not wrap: a <= h) or
+// that shifted right by a constant: the h, which x is at most (a midpoint,
+// lo + (hi - lo) / 2), so the sum does not wrap either; else nil. low is a,
+// and halved says w is shifted by at least one (x is below h when a is).
+fn gap_top(x: *mut ir.Value, halved: *mut bool, low: *mut *mut ir.Value) *mut ir.Value {
+    if not ir.is_op(x, ir.OP_ADD) {
+        return vnil();
+    }
+    for side in @as(i32, 0)..2 {
+        let mut a = x.a;
+        let mut w = x.b;
+        if side == 1 {
+            a = x.b;
+            w = x.a;
+        }
+        let mut d = w;
+        let mut sh = false;
+        if ir.is_op(w, ir.OP_LSHR) and ir.is_cint(w.b) and (ir.cint_val(w.b) >= 1) and
+           (ir.cint_val(w.b) < @int_cast(u64, w.ty.bits)) {
+            d = w.a;
+            sh = true;
+        }
+        if ir.is_op(d, ir.OP_SUB) and ir.no_wrap(d, ir.F_NUW) and (d.b == a) {
+            halved.* = sh;
+            low.* = a;
+            return d.a;
+        }
+    }
+    return vnil();
+}
+
 // Is x <= y + bound (y nil: x <= bound)? acc is the weight so far.
 fn le_path(x: *mut ir.Value, y: *mut ir.Value, bound: i64, depth: i32) bool {
     if x == y {
@@ -2456,6 +2487,20 @@ fn le_path(x: *mut ir.Value, y: *mut ir.Value, bound: i64, depth: i32) bool {
     }
     if (op == ir.OP_UREM) and not ir.is_const(x.b) {
         return le_path(x.b, y, bound + 1, depth + 1);
+    }
+    if (op == ir.OP_ADD) and not ir.is_cint(x.b) {
+        // a midpoint a + (h - a) / 2: at most h, and below it when a is
+        let mut halved = false;
+        let mut low = vnil();
+        let h = gap_top(x, &mut halved, &mut low);
+        if u.isnil(h) {
+            return false;
+        }
+        if le_path(h, y, bound, depth + 1) {
+            return true;
+        }
+        return halved and (bound < 0x4000_0000_0000_0000) and le_path(h, y, bound + 1, depth + 1) and
+               le_path(low, h, -1, depth + 1);
     }
     if (op == ir.OP_ADD) and ir.is_cint(x.b) and (x.ty.bits <= 64) and (x.ty.bits > 1) {
         let c = ir.cint_val(x.b);
@@ -2663,6 +2708,14 @@ fn below_max(x: *mut ir.Value, d: i64, depth: i32) bool {
         if below_max(x.a, d, depth + 1) or ((x.op == ir.OP_AND) and small_k(x.b)) {
             return true;
         }
+    }
+    // a midpoint a + (h - a) / 2: at most h, and below it (so below MAX)
+    // when a is
+    let mut halved = false;
+    let mut low = vnil();
+    let h = gap_top(x, &mut halved, &mut low);
+    if u.notnil(h) and (below_max(h, d, depth + 1) or (halved and (d == 1) and le_path(low, h, -1, depth + 1))) {
+        return true;
     }
     // an upper bound (below 2^62, far below MAX - d): a remainder, a sum of
     // bounded values
@@ -3768,6 +3821,12 @@ fn decide(i: *mut ir.Value) *mut ir.Value {
         }
     }
     if ir.is_op(a, ir.OP_ADD) and ((a.a == b) or (a.b == b)) and ((p == ir.IntUGE) or (p == ir.IntULT)) {
+        // (a midpoint of b and a value it is at most: no wrap)
+        let mut halved = false;
+        let mut low = vnil();
+        if u.notnil(gap_top(a, &mut halved, &mut low)) and (low == b) {
+            return kb(p == ir.IntUGE);
+        }
         prove_budget = 64;
         let x = ub(a.a, 0);
         let y = ub(a.b, 0);

@@ -8,8 +8,10 @@
 // simplify(i) returns the value i can be replaced by, or nil; it may insert
 // new instructions before i. Floating point is left alone (no rewrite may
 // change a result, spec §7.7) but for division by a power of two, which is
-// multiplication by its exact reciprocal; vectors and 128-bit integers are
-// left alone too.
+// multiplication by its exact reciprocal, and a clamp's second test, made
+// one of the first's result (float_clamp); vectors and 128-bit integers are
+// left alone too. Shifts and ors that gather a word's bytes or reverse them
+// are one load or one bswap (wide_bytes).
 // =============================================================================
 import "ir.ax" as ir;
 import "target.ax" as tg;
@@ -777,17 +779,279 @@ fn rotation(B: *mut ir.Builder, a: *mut ir.Value, b: *mut ir.Value, t: *mut ir.T
         l = b;
         r = a;
     }
-    if not ir.is_op(l, ir.OP_SHL) or not ir.is_op(r, ir.OP_LSHR) or (l.a != r.a) or not ir.is_cint(l.b) or
-       not ir.is_cint(r.b) {
+    if not ir.is_op(l, ir.OP_SHL) or not ir.is_op(r, ir.OP_LSHR) or (l.a != r.a) {
         return vnil();
     }
-    let c = ir.cint_val(l.b);
     let bits = @int_cast(u64, t.bits);
+    if not ir.is_cint(l.b) or not ir.is_cint(r.b) {
+        // by a variable count: x << (k & m) and x >> ((c - k) & m), m the
+        // bits less one and c a multiple of the bits (bits - k, 0 - k). The
+        // count k & m is below the bits; at 0 both are x.
+        if not ir.is_op(l.b, ir.OP_AND) or not is_kv(l.b.b, bits - 1) or not ir.is_op(r.b, ir.OP_AND) or
+           not is_kv(r.b.b, bits - 1) {
+            return vnil();
+        }
+        let d = r.b.a;
+        if not ir.is_op(d, ir.OP_SUB) or not ir.is_cint(d.a) or ((ir.cint_val(d.a) % bits) != 0) or (d.b != l.b.a) {
+            return vnil();
+        }
+        let mut vargs: [2]*mut ir.Value = [l.a, l.b];
+        return ir.intr(B, ir.IN_ROTL, t, vargs[..]);
+    }
+    let c = ir.cint_val(l.b);
     if (c == 0) or (c >= bits) or ((c + ir.cint_val(r.b)) != bits) {
         return vnil();
     }
     let mut args: [2]*mut ir.Value = [l.a, l.b];
     return ir.intr(B, ir.IN_ROTL, t, args[..]);
+}
+
+// One byte of a value (bytes_of).
+struct ByteSrc {
+    kind: i32,
+    v: *mut ir.Value,   // BY_VAL: the value; BY_MEM: the address's base
+    at: i64,            // BY_VAL: which of its bytes (0 the lowest); BY_MEM: the offset from the base
+    ld: *mut ir.Value,  // BY_MEM: the load that reads it
+}
+
+const BY_ZERO: i32 = 0;  // zero
+const BY_VAL: i32 = 1;   // a byte of a value
+const BY_MEM: i32 = 2;   // a byte of memory
+const BY_UNK: i32 = 3;   // anything else
+
+fn no_byte(kind: i32) ByteSrc {
+    return ByteSrc.{ kind: kind, v: vnil(), at: 0, ld: vnil() };
+}
+
+// Where each byte of v (an integer of whole bytes, up to 8) comes from, the
+// lowest first: through ors of parts that do not overlap, masks of whole
+// bytes, shifts by whole bytes, extensions, truncations and byte swaps, down
+// to the bytes of other values and of loads. left is the count of values
+// it may still look into.
+fn bytes_of(v: *mut ir.Value, out: []mut ByteSrc, left: *mut i32) void {
+    let t = v.ty;
+    for k in @as(usize, 0)..8 {
+        out[k] = no_byte(BY_UNK);
+    }
+    if (t.kind != ir.T_INT) or (t.bits > 64) or ((t.bits % 8) != 0) {
+        return;
+    }
+    let nb = @int_cast(usize, t.bits / 8);
+    if ir.is_cint(v) {
+        let c = ir.cint_val(v);
+        for k in @as(usize, 0)..nb {
+            if ((c >> (8 * @truncate(u32, k))) & 0xff) == 0 {
+                out[k] = no_byte(BY_ZERO);
+            }
+        }
+        return;
+    }
+    for k in @as(usize, 0)..nb {
+        out[k] = ByteSrc.{ kind: BY_VAL, v: v, at: @int_cast(i64, k), ld: vnil() };
+    }
+    if (v.kind != ir.V_INST) or (left.* <= 0) {
+        return;
+    }
+    left.* -= 1;
+    let mut tmp: [8]ByteSrc = [no_byte(BY_UNK); 8];
+    let op = v.op;
+    if op == ir.OP_OR {
+        bytes_of(v.a, out, left);
+        bytes_of(v.b, tmp[..], left);
+        for k in @as(usize, 0)..nb {
+            if out[k].kind == BY_ZERO {
+                out[k] = tmp[k];
+            } else if tmp[k].kind != BY_ZERO {
+                out[k] = no_byte(BY_UNK);
+            }
+        }
+    } else if (op == ir.OP_AND) and ir.is_cint(v.b) {
+        let m = ir.cint_val(v.b);
+        bytes_of(v.a, out, left);
+        for k in @as(usize, 0)..nb {
+            let mb = (m >> (8 * @truncate(u32, k))) & 0xff;
+            if mb == 0 {
+                out[k] = no_byte(BY_ZERO);
+            } else if (mb != 0xff) and (out[k].kind != BY_ZERO) {
+                out[k] = no_byte(BY_UNK);
+            }
+        }
+    } else if ((op == ir.OP_SHL) or (op == ir.OP_LSHR)) and ir.is_cint(v.b) and ((ir.cint_val(v.b) % 8) == 0) and
+              (ir.cint_val(v.b) < @int_cast(u64, t.bits)) {
+        let by = @truncate(usize, ir.cint_val(v.b) / 8);
+        bytes_of(v.a, tmp[..], left);
+        for k in @as(usize, 0)..nb {
+            out[k] = no_byte(BY_ZERO);
+            if (op == ir.OP_SHL) and (k >= by) {
+                out[k] = tmp[k - by];
+            } else if (op == ir.OP_LSHR) and ((k + by) < nb) {
+                out[k] = tmp[k + by];
+            }
+        }
+    } else if (op == ir.OP_ZEXT) or (op == ir.OP_TRUNC) {
+        let st = v.a.ty;
+        if (st.kind != ir.T_INT) or (st.bits > 64) or ((st.bits % 8) != 0) {
+            return;
+        }
+        let sb = @int_cast(usize, st.bits / 8);
+        bytes_of(v.a, tmp[..], left);
+        for k in @as(usize, 0)..nb {
+            out[k] = no_byte(BY_ZERO);
+            if k < sb {
+                out[k] = tmp[k];
+            }
+        }
+    } else if (op == ir.OP_LOAD) and (v.flags == 0) {
+        let mut base = v.a;
+        let mut off: i64 = 0;
+        while ir.is_op(base, ir.OP_PTRADD) and ir.is_cint(base.b) {
+            off +%= @bit_cast(i64, ir.cint_val(base.b));
+            base = base.a;
+        }
+        for k in @as(usize, 0)..nb {
+            out[k] = ByteSrc.{ kind: BY_MEM, v: base, at: off +% @int_cast(i64, k), ld: v };
+        }
+    } else if (op == ir.OP_INTR) and (ir.intr_id(v) == ir.IN_BSWAP) and (v.xs.len == 1) {
+        bytes_of(v.xs.get(0), tmp[..], left);
+        for k in @as(usize, 0)..nb {
+            out[k] = tmp[(nb - 1) - k];
+        }
+    }
+}
+
+// The or i (of 32 or 64 bits; or 16, for a load) as one operation, when its
+// bytes are those of one value reversed (shifts and masks that swap them: a
+// bswap) or those of consecutive bytes of memory read by several loads: one
+// load of the whole, its bytes swapped when the first in memory is the
+// highest. Else nil. The loads are in one block with no store or call from
+// the first to the last, where the one load goes: it reads the bytes they
+// read, of the same memory.
+fn wide_bytes(B: *mut ir.Builder, i: *mut ir.Value, t: *mut ir.Ty) *mut ir.Value {
+    if (t.kind != ir.T_INT) or ((t.bits != 16) and (t.bits != 32) and (t.bits != 64)) {
+        return vnil();
+    }
+    // (cheap tests first: an or of two shifts, masks, extensions or ors)
+    let nb = @int_cast(usize, t.bits / 8);
+    let mut bs: [8]ByteSrc = [no_byte(BY_UNK); 8];
+    let mut budget: i32 = 48;
+    bytes_of(i, bs[..], &mut budget);
+    let kind = bs[0].kind;
+    if (kind != BY_VAL) and (kind != BY_MEM) {
+        return vnil();
+    }
+    let src = bs[0].v;
+    let mut up = true;    // (byte k is the source's byte at0 + k)
+    let mut down = true;  // (byte k is the source's byte at0 - k)
+    for k in @as(usize, 0)..nb {
+        if (bs[k].kind != kind) or (bs[k].v != src) {
+            return vnil();
+        }
+        if bs[k].at != (bs[0].at +% @int_cast(i64, k)) {
+            up = false;
+        }
+        if bs[k].at != (bs[0].at -% @int_cast(i64, k)) {
+            down = false;
+        }
+    }
+    let swaps = (t.bits != 16) and not tg.is_wasm();  // (bswap: of 32 and 64 bits; wasm has none)
+    if kind == BY_VAL {
+        if (src.ty != t) or (src == i) or not down or not swaps or (bs[0].at != @int_cast(i64, nb - 1)) {
+            return vnil();
+        }
+        let mut args: [1]*mut ir.Value = [src];
+        return ir.intr(B, ir.IN_BSWAP, t, args[..]);
+    }
+    if (not up and not down) or (down and not swaps) {
+        return vnil();
+    }
+    // the loads: more than one, in one block or in a chain of blocks each
+    // the next one's only predecessor (a bounds check between two loads);
+    // the first and the last there
+    let mut many = false;
+    for k in @as(usize, 0)..nb {
+        if bs[k].ld != bs[0].ld {
+            many = true;
+        }
+    }
+    if not many {
+        return vnil();
+    }
+    let mut last = vnil();
+    for e in @as(usize, 0)..nb {
+        // (the chain that ends at the block of byte e's load, the last first)
+        let mut chain: [8]*mut ir.Block = [bs[e].ld.blk; 8];
+        let mut n: usize = 1;
+        let mut all = false;
+        while not all {
+            all = true;
+            for k in @as(usize, 0)..nb {
+                let mut within = false;
+                for c in @as(usize, 0)..n {
+                    if chain[c] == bs[k].ld.blk {
+                        within = true;
+                    }
+                }
+                if not within {
+                    all = false;
+                }
+            }
+            if all or (n == 8) or (chain[n - 1].preds.len != 1) {
+                break;
+            }
+            chain[n] = chain[n - 1].preds.get(0);
+            n += 1;
+        }
+        if not all {
+            continue;
+        }
+        let mut left = nb;  // (bytes whose load is still ahead)
+        let mut seen = false;
+        let mut clean = true;
+        let mut c = n;
+        while (c > 0) and (left > 0) and clean {
+            c -= 1;
+            let mut x = chain[c].first;
+            while u.notnil(x) and (left > 0) {
+                let mut mine = false;
+                for k in @as(usize, 0)..nb {
+                    if bs[k].ld == x {
+                        mine = true;
+                        left -= 1;
+                    }
+                }
+                if mine {
+                    seen = true;
+                    last = x;
+                } else if seen and (x.op != ir.OP_LOAD) and (x.op != ir.OP_PHI) and (x.op != ir.OP_BR) and
+                          (x.op != ir.OP_CONDBR) and not (ir.op_pure(x.op) and (x.op != ir.OP_INTR)) and
+                          not ((x.op == ir.OP_INTR) and ir.inst_pure(x)) {
+                    clean = false;  // (it may write the memory between two of the loads)
+                    break;
+                }
+                x = x.next;
+            }
+        }
+        if clean and (left == 0) {
+            break;
+        }
+        last = vnil();
+    }
+    if u.isnil(last) {
+        return vnil();
+    }
+    let mut lowest = bs[0].at;
+    if not up {
+        lowest = bs[nb - 1].at;
+    }
+    let nbld = ir.new_builder();
+    ir.at_before(nbld, last);
+    let ld = ir.load(nbld, t, ir.ptradd(nbld, src, ir.cint(ir.isz(), @bit_cast(u64, lowest))));
+    ld.align = 1;
+    if up {
+        return ld;
+    }
+    let mut sargs: [1]*mut ir.Value = [ld];
+    return ir.intr(B, ir.IN_BSWAP, t, sargs[..]);
 }
 
 // A select of two integer constants on a scalar condition, used once (where
@@ -1135,6 +1399,12 @@ fn simplify_or(B: *mut ir.Builder, i: *mut ir.Value, a: *mut ir.Value, b: *mut i
     if u.notnil(r) {
         return r;
     }
+    // shifts and masks that reverse a value's bytes, or gather a word's
+    // bytes from memory: a bswap, a load
+    let parts = (ir.is_op(a, ir.OP_SHL) or ir.is_op(a, ir.OP_OR)) or (ir.is_op(b, ir.OP_SHL) or ir.is_op(b, ir.OP_OR));
+    if parts {
+        return wide_bytes(B, i, t);
+    }
     return vnil();
 }
 
@@ -1213,6 +1483,61 @@ fn under(B: *mut ir.Builder, c: *mut ir.Value, v: *mut ir.Value, when: bool, dep
     return v;
 }
 
+// The value of floating-point constant v, or false.
+fn float_const(v: *mut ir.Value, out: *mut f64) bool {
+    if v.ty.kind != ir.T_FLOAT {
+        return false;
+    }
+    if v.kind == ir.V_ZERO {
+        out.* = 0.0;
+        return true;
+    }
+    if v.kind != ir.V_CFP {
+        return false;
+    }
+    out.* = ir.fv_of(v);
+    return true;
+}
+
+// A clamp written with two tests of x,
+//
+//     i = x < lo ? lo : t,   t = x > hi ? hi : x     (lo < hi; or the two
+//                                                     the other way round)
+//
+// with its outer test made one of t: t < lo ? lo : t. The two agree: where x
+// is below lo so is t (it is x), and elsewhere t is x or hi, neither below
+// lo; a NaN x is t, and fails both. Each select is then a minimum or a
+// maximum of its own two operands (maxsd, minsd). Else nil.
+fn float_clamp(B: *mut ir.Builder, i: *mut ir.Value) *mut ir.Value {
+    let c = i.a;
+    let t = i.c;
+    if (i.ty.kind != ir.T_FLOAT) or not ir.is_op(c, ir.OP_FCMP) or not ir.is_op(t, ir.OP_SELECT) or ir.fp_pinned(c) or
+       ir.fp_pinned(i) {
+        return vnil();
+    }
+    let tc = t.a;
+    if not ir.is_op(tc, ir.OP_FCMP) or ir.fp_pinned(tc) or (tc.a != c.a) or (t.c != c.a) {
+        return vnil();
+    }
+    let p1 = ir.pred_of(c);
+    let p2 = ir.pred_of(tc);
+    let mut k1: f64 = 0.0;
+    let mut k2: f64 = 0.0;
+    let mut kb: f64 = 0.0;
+    let mut ktb: f64 = 0.0;
+    if not float_const(c.b, &mut k1) or not float_const(tc.b, &mut k2) or not float_const(i.b, &mut kb) or
+       not float_const(t.b, &mut ktb) or (@bit_cast(u64, kb) != @bit_cast(u64, k1)) or
+       (@bit_cast(u64, ktb) != @bit_cast(u64, k2)) {
+        return vnil();
+    }
+    let below = (p1 == ir.RealOLT) and (p2 == ir.RealOGT) and (k1 < k2);
+    let above = (p1 == ir.RealOGT) and (p2 == ir.RealOLT) and (k1 > k2);
+    if not below and not above {
+        return vnil();
+    }
+    return ir.select(B, ir.fcmp(B, p1, t, c.b), i.b, t);
+}
+
 fn simplify_select(B: *mut ir.Builder, i: *mut ir.Value) *mut ir.Value {
     let c = i.a;
     if c.kind == ir.V_CINT {
@@ -1226,6 +1551,10 @@ fn simplify_select(B: *mut ir.Builder, i: *mut ir.Value) *mut ir.Value {
     }
     if c.ty.kind != ir.T_INT {
         return vnil();  // vector masks
+    }
+    let fc = float_clamp(B, i);
+    if u.notnil(fc) {
+        return fc;
     }
     // select (not c), x, y  ->  select c, y, x
     if ir.is_op(c, ir.OP_XOR) and is_kv(c.b, 1) {

@@ -2475,6 +2475,57 @@ fn mark_addrs(f: *mut ir.Func) void {
     }
 }
 
+// Is v the midpoint of two values, a + ((b - a) >> k) or (a + b) >> 1, or
+// one more than it? a and b are then the two.
+fn midpoint(v0: *mut ir.Value, a: *mut *mut ir.Value, b: *mut *mut ir.Value) bool {
+    let mut v = v0;
+    if ir.is_op(v, ir.OP_ADD) and ir.is_cint(v.b) and (ir.cint_val(v.b) == 1) {
+        v = v.a;
+    }
+    if ir.is_op(v, ir.OP_LSHR) and ir.is_cint(v.b) and (ir.cint_val(v.b) == 1) and ir.is_op(v.a, ir.OP_ADD) and
+       not ir.is_const(v.a.b) {
+        a.* = v.a.a;
+        b.* = v.a.b;
+        return true;
+    }
+    if not ir.is_op(v, ir.OP_ADD) {
+        return false;
+    }
+    for side in @as(i32, 0)..2 {
+        let mut lo = v.a;
+        let mut w = v.b;
+        if side == 1 {
+            lo = v.b;
+            w = v.a;
+        }
+        if ir.is_op(w, ir.OP_LSHR) and ir.is_cint(w.b) and (ir.cint_val(w.b) >= 1) and ir.is_op(w.a, ir.OP_SUB) and
+           (w.a.b == lo) {
+            a.* = lo;
+            b.* = w.a.a;
+            return true;
+        }
+    }
+    return false;
+}
+
+// The two values of a select-to-be, x and y: one of them the midpoint of two
+// values (or the one after it) and the other one of those two: a step of a
+// binary search, which narrows [lo, hi) to one side of mid. Its test is of
+// the element at mid, which no predictor guesses for keys in no order: the
+// select is taken though it goes into the next load's address (mark_addr).
+// The load then waits for the compare, where a branch would start it early:
+// a search of an array far larger than the caches, or for keys in order,
+// is slower for it, and the common one, of an array the caches hold, much
+// faster.
+fn halving_step(x: *mut ir.Value, y: *mut ir.Value) bool {
+    let mut a = vnil();
+    let mut b = vnil();
+    if midpoint(x, &mut a, &mut b) and ((y == a) or (y == b)) {
+        return true;
+    }
+    return midpoint(y, &mut a, &mut b) and ((x == a) or (x == b));
+}
+
 // D ends in condbr c -> t, e. Converts the triangles d -> t -> e, d -> e
 // and d -> e -> t, d -> t, and the diamond d -> t -> m, d -> e -> m.
 fn convert(f: *mut ir.Func, d: *mut ir.Block) bool {
@@ -2543,7 +2594,7 @@ fn convert(f: *mut ir.Func, d: *mut ir.Block) bool {
     }
     let mut p0 = m.first;
     while u.notnil(p0) and (p0.op == ir.OP_PHI) {
-        if p0.aux2 == addr_gen {
+        if (p0.aux2 == addr_gen) and not halving_step(ir.incoming(p0, tb), ir.incoming(p0, eb)) {
             return false;
         }
         if values_only and
