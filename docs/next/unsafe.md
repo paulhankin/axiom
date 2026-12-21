@@ -1,12 +1,19 @@
-## Language
+## Language (breaking)
 
-- `unsafe { ... }`, `unsafe(e)` and `unsafe fn` (spec §12.9) mark the code that relies on
-  a promise the compiler can't check: the raw-pointer builtins (`@ptr_add`, `@ptr_sub`,
-  `@ptr_from_int`, `@ptr_cast`, `@slice_from_ptr`, and `@bit_cast` and `@cast_slice`
-  when they can make pointers), C functions, and functions declared `unsafe`. Using an
-  `unsafe fn` outside `unsafe` is an error (`E0712`). The other operations are still
-  allowed outside it, and are to become errors in a later release: `--warn=W0712` finds
-  them. An `unsafe` that nothing needs is a warning (`W0713`).
+- Code that relies on a promise the compiler can't check must be marked with
+  `unsafe { ... }` or `unsafe(e)` (spec §12.9); outside it is an error (`E0712`):
+  - the raw-pointer builtins: `@ptr_add`, `@ptr_sub`, `@ptr_from_int`, `@ptr_cast`,
+    `@slice_from_ptr`, `@memory_discard`, and `@bit_cast` and `@cast_slice` when they can
+    make pointers;
+  - C functions;
+  - functions declared `unsafe fn`, which is new too;
+  - `mem.alloc`, `mem.alloc_aligned`, `mem.new` and `mem.realloc` for types that can hold
+    pointers. `mem.alloc_zeroed` and its like need no mark.
+
+  To update a program, apply each error's fix, or look at the place first: the fix wraps
+  the one operation, or names the zeroed function. `--allow-unmarked` turns the error off
+  meanwhile, and `--warn=W0712` then lists what it allows. An `unsafe` that nothing needs
+  is a warning (`W0713`).
 
 ## Tools
 

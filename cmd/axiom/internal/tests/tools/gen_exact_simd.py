@@ -707,8 +707,8 @@ def gen_mem():
             def s_ptr(a, b, k1=k1, k2=k2, put=put, get=get):
                 put(k1, a)
                 return get(k2)
-            stmts.append(Stmt('ptr store load', f'@ptr_cast(*{vt}, &{buf}[{k2}]).*', s_ptr, vt,
-                              pre=[f'let pm = @ptr_cast(*mut {vt}, &mut {buf}[{k1}]);', 'pm.* = a;']))
+            stmts.append(Stmt('ptr store load', f'unsafe(@ptr_cast(*{vt}, &{buf}[{k2}])).*', s_ptr, vt,
+                              pre=[f'let pm = unsafe(@ptr_cast(*mut {vt}, &mut {buf}[{k1}]));', 'pm.* = a;']))
 
             def s_slice(a, b, k3=k3, k4=k4, put=put, get=get):
                 put(k3, b)
@@ -721,7 +721,7 @@ def gen_mem():
                 return av[2]
             stmts.append(Stmt('array of vectors', 'q.*', s_arr, vt,
                               pre=[f'let mut av: [3]{vt} = [a, b, a];', 'for &mut x in av[1..] {',
-                                   f'    x.* = x.* {op} a;', '}', 'let q = @ptr_add(&av[0], 2);']))
+                                   f'    x.* = x.* {op} a;', '}', 'let q = unsafe(@ptr_add(&av[0], 2));']))
 
             def s_mod(a, b, opf=opf):
                 v1 = [opf(x, y) for x, y in zip(b, a)]
@@ -743,7 +743,7 @@ def gen_mem():
 
             def s_sfp(a, b, get=get, n=n):
                 return [opf(x, y) for x, y in zip(get(3), get(3 + n))]
-            stmts.append(Stmt('slice_from_ptr', f'vsum_{vt}(@slice_from_ptr(@ptr_cast(*{vt}, &{buf}[3]), 2))',
+            stmts.append(Stmt('slice_from_ptr', f'vsum_{vt}(unsafe(@slice_from_ptr(@ptr_cast(*{vt}, &{buf}[3]), 2)))',
                               s_sfp, vt))
 
             def s_field(a, b, opf=opf):

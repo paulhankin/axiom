@@ -702,8 +702,8 @@ may have moved or merged the accesses, so loads and stores through it break the 
 rule (§12.1) and comparisons with it give unspecified results.
 
 ```axiom
-let row = @ptr_add(base, r * 8);          // base: *f32x4, after checking the matrix's length
-acc = acc + @ptr_add(row, 1).* * x;       // the second f32x4 of the row
+let row = unsafe(@ptr_add(base, r * 8));          // base: *f32x4, after checking the matrix's length
+acc = acc + unsafe(@ptr_add(row, 1)).* * x;       // the second f32x4 of the row
 ```
 
 For an offset in bytes, or one that may leave the object, use
@@ -2281,6 +2281,10 @@ These operations need `unsafe`:
   such elements. Plain numbers are integers, floats and vectors, and arrays and structs of
   them; a type parameter is not known to be one;
 - `@memory_discard`, which drops the contents of memory that may be in use;
+- `mem.alloc`, `mem.alloc_aligned`, `mem.new` and `mem.realloc` for a type that is not
+  plain numbers (or `bool`s), as their memory has unspecified contents, which could be
+  forged pointers. `mem.alloc_zeroed`, `mem.alloc_zeroed_aligned`, `mem.new_zeroed` and
+  `mem.create` don't;
 - calling a function of an `extern "C"` block, or taking it as a value: its code is not
   checked;
 - calling an `unsafe fn`, or taking it as a value or a generic argument.
@@ -2308,10 +2312,11 @@ function is unsafe, so taking the value is what needs `unsafe`, and calling it d
 `unsafe` changes nothing else: everything that is checked elsewhere (types, bounds,
 overflow, `nocopy`, escaping pointers) is checked in it.
 
-- An `unsafe fn` used outside `unsafe` is an error (`E0712`).
-- The other operations outside `unsafe` are allowed for now, as code written before
-  `unsafe` has them. `--warn=W0712` warns of them. They are to become errors once the
-  standard library is marked.
+- One of these operations outside `unsafe` is an error (`E0712`).
+- `--allow-unmarked` makes it one only for an `unsafe fn`, for a program written before
+  `unsafe` that is being changed over, and `--warn=W0712` then warns of the others. The
+  modules of `std` and `lib` are always read so: a few of them, which the compiler itself
+  is built from, are not marked yet. `axiom audit --all` shows which.
 - An `unsafe` that holds nothing that needs one is a warning (`W0713`), as is an outer one
   when all that needs it is in an inner one.
 
@@ -3186,7 +3191,7 @@ it does (and that each is asserted by a test):
 | E0708 | Cannot copy or repeat a `nocopy` value from a place (§5.9) |
 | E0709 | Use of a moved `nocopy` local variable (§5.9) |
 | E0710 | Returning or storing into a global or caller-reachable place a pointer or slice derived from a local variable (§12.2) |
-| E0712 | An `unsafe fn` used outside `unsafe` (§12.9) |
+| E0712 | An operation that needs `unsafe` outside it: a raw-pointer builtin, a C function, an `unsafe fn`, or uninitialized memory for a type that may hold pointers (§12.9) |
 | E0801 | Type not allowed at the export or import boundary |
 | E0802 | Export name used more than once |
 | E0810 | Comparing vectors with `==` or `<` (use `@lanes_eq`, …) |
@@ -3216,7 +3221,7 @@ it does (and that each is asserted by a test):
 | W0631 | Unreachable `match` arm after `else` |
 | W0655 | An inline error set contains errors the function can never return (§11.3) |
 | W0711 | A local slice or pointer used after the memory it points into was freed or may have moved (§12.1): after it was passed to `mem.free` or `mem.destroy`, or, when it came from a container through a `*Self` method (or from a function given `&container`) that returns a slice or pointer, after a `*mut Self` method that returns none was called on the same container (or it was given as `&mut`). A heuristic, within one function: it has false positives (a `*mut Self` method that does not move the memory) and misses uses through other variables. On by default, for the modules whose tests would run (§17.2); `--no-warn=W0711` turns it off |
-| W0712 | A builtin that needs `unsafe` or a C function used outside `unsafe` (§12.9). Off by default: `--warn=W0712` turns it on, for the modules whose tests would run (§17.2) |
+| W0712 | `E0712` where `--allow-unmarked` allows it (§12.9). Off by default: `--warn=W0712` turns it on, for the modules whose tests would run (§17.2) |
 | W0713 | An `unsafe` that holds nothing that needs one (§12.9), in the modules whose tests would run (§17.2) |
 
 ### 16.4 Runtime trap reporting and stack traces
@@ -3384,7 +3389,7 @@ axiom profile <file.ax> | <package dir> [--target=wasm32|native] [-O0..-O3]
 
 `axiom profile` builds the program, runs its `main`, and reports where the time went.
 Arguments after `--` are passed to the program, and its standard input is the
-profiler's (so `axiom profile cmd/axiom/src/main.ax -- build app.ax -O2` profiles the
+profiler's (so `axiom profile cmd/axiom/src/main.ax --allow-unmarked -- build app.ax -O2` profiles the
 compiler).
 It is a **sampling profiler**. About `--rate` times a second (default 999) it copies the
 running thread's shadow stack (§16.4.1), so every sample is an exact source-level call

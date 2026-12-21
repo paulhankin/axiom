@@ -1166,7 +1166,7 @@ function cDriverCases() {
       return null;
     },
     'C: C and Axiom in one program: the command line': async () => {
-      write({ 'm.ax': 'extern "C" {\n    fn c_f(x: i32) i32;\n}\n\nexport fn main() i32 {\n    return c_f(2) - 4;\n}\n',
+      write({ 'm.ax': 'extern "C" {\n    fn c_f(x: i32) i32;\n}\n\nexport fn main() i32 {\n    return unsafe(c_f(2)) - 4;\n}\n',
         'f.c': '#ifndef K\n#error K\n#endif\nint c_f(int x) { return x * K; }\n',
         'cm.c': 'int ax_g(int);\nint main(void) { return ax_g(3) - 9; }\n',
         'g.ax': 'export fn ax_g(x: i32) i32 {\n    return x * 3;\n}\n' });
@@ -1183,7 +1183,7 @@ function cDriverCases() {
       if (!p) p = await run(['cm.c', '--link=g.ax', '-O1']);
       // the header of the Axiom program's exports is written before the C units are read
       write({ 'h.ax': 'extern "C" {\n    fn c_h() i32;\n}\n\nexport fn ax_h(x: i32) i32 {\n    return x + 1;\n}\n\n' +
-        'export fn main() i32 {\n    return c_h() - 8;\n}\n', 'h.c': '#include "gen/h.h"\nint c_h(void) { return ax_h(7); }\n' });
+        'export fn main() i32 {\n    return unsafe(c_h()) - 8;\n}\n', 'h.c': '#include "gen/h.h"\nint c_h(void) { return ax_h(7); }\n' });
       fs.mkdirSync(path.join(dir, 'gen'), { recursive: true });
       if (!p) p = await run(['h.ax', 'h.c', '--emit-header=gen/h.h', '--c-std=c11']);
       if (p) return p;
@@ -1207,7 +1207,7 @@ function cDriverCases() {
       write({ 'lib.c': lib, 'hello.c': 'int lib_f7(int);\nint main(void) { return lib_f7(3) & 1; }\n',
         'alone.c': 'static int lib_f7(int x) { int s = 0; for (int k = 0; k < x; k++) s += k * 7 + (s >> 3); return s ^ 7; }\n' +
           'int main(void) { return lib_f7(3) & 1; }\n',
-        'ax.ax': 'extern "C" {\n    fn lib_f7(x: i32) i32;\n}\n\nexport fn main() i32 {\n    return lib_f7(3) & 1;\n}\n' });
+        'ax.ax': 'extern "C" {\n    fn lib_f7(x: i32) i32;\n}\n\nexport fn main() i32 {\n    return unsafe(lib_f7(3)) & 1;\n}\n' });
       const targets = ['wasm32', 'x86_64', 'aarch64', 'x86_64-windows', 'aarch64-macos'];
       for (const t of targets) {
         for (const o of ['-O0', '-O2']) {
@@ -1261,7 +1261,7 @@ function cDriverCases() {
     'C: a package with C sources (c-sources)': async () => {
       write({ 'pk/axiom.toml': '[package]\nname = "pk"\nversion = "0.1.0"\nc-sources = "csrc"\n',
         'pk/src/main.ax': 'extern "C" {\n    fn c_sq(x: i32) i32;\n}\n\nexport fn ax_one() i32 {\n    return 1;\n}\n\n' +
-          'export fn main() i32 {\n    return c_sq(5) - 26;\n}\n',
+          'export fn main() i32 {\n    return unsafe(c_sq(5)) - 26;\n}\n',
         'pk/csrc/sq.c': '#include "inc/k.h"\nint c_sq(int x) { return x * x + ONE(); }\n',
         'pk/csrc/inc/k.h': 'int ax_one(void);\n#define ONE() ax_one()\n',
         'bad/axiom.toml': '[package]\nname = "bad"\nversion = "0.1.0"\nc-sources = "nope"\n', 'bad/src/main.ax': '' });
@@ -2183,31 +2183,55 @@ await section('axiom test', {
     const off = warnings(['--no-warn=W0711']);
     return off ? `with --no-warn=W0711: ${off}` : null;
   },
-  // (testing/unsafe_marks.ax: what needs `unsafe` (spec §12.9), in it and
+  // (testing/audit/unsafe_marks.ax: what needs `unsafe` (spec §12.9), in it and
   // outside it; its comments say which lines are which)
-  '--warn=W0712 reports what needs unsafe, and its fixes satisfy it': () => {
-    const src = fs.readFileSync(path.join(root, 'cmd/axiom/internal/tests/testing/unsafe_marks.ax'), 'utf8');
+  'E0712 and W0712 report what needs unsafe, and the fixes satisfy it': () => {
+    const src = fs.readFileSync(path.join(root, 'cmd/axiom/internal/tests/testing/audit/unsafe_marks.ax'), 'utf8');
     const f = path.join(tmp, 'unsafe_marks.ax');
     fs.writeFileSync(f, src);
     const check = (flags) => {
       const r = spawnSync(compiler, ['check', f, '--format=agent-json', ...flags], { encoding: 'utf8' });
       return JSON.parse(r.stdout).diagnostics;
     };
-    const byDefault = check([]);
-    if (byDefault.length) return `by default: ${byDefault.map((d) => d.code).join(' ')}`;
+    const allowed = check(['--allow-unmarked']);
+    if (allowed.length) return `with --allow-unmarked: ${allowed.map((d) => d.code).join(' ')}`;
     const want = src.split('\n').flatMap((l, i) => (l.includes('// W0712') ? [`W0712:${i + 1}`] : [])).join(' ');
-    const diags = check(['--warn=W0712']);
-    const got = diags.map((d) => `${d.code}:${d.span.start_line}`).join(' ');
-    if (got !== want) return `expected ${want}\ngot      ${got}`;
+    const lines = (ds) => ds.map((d) => `${d.code}:${d.span.start_line}`).join(' ');
+    const warned = lines(check(['--allow-unmarked', '--warn=W0712']));
+    if (warned !== want) return `expected ${want}\ngot      ${warned}`;
+    const diags = check([]);
+    if (lines(diags) !== want.replaceAll('W0712', 'E0712')) return `by default: ${lines(diags)}`;
     const edits = diags.flatMap((d) => d.fixes[0].edits).sort((a, b) => b.start_byte - a.start_byte);
     let b = Buffer.from(src);
     for (const e of edits) b = Buffer.concat([b.subarray(0, e.start_byte), Buffer.from(e.replacement), b.subarray(e.end_byte)]);
     fs.writeFileSync(f, b);
-    const after = check(['--warn=W0712']);
+    const after = check([]);
     return after.length ? `after the fixes: ${after.map((d) => `${d.code}:${d.span.start_line}`).join(' ')}` : null;
   },
+  // (the compiler imports the modules that have some, or links them, and its seed does not
+  // know `unsafe`: sema_unsafe.ax; with a seed that does, there should be none)
+  'std and lib mark what needs unsafe, but for modules of the compiler': () => {
+    const unmarked = (file, target) => {
+      const r = spawnSync(compiler, ['audit', file, '--all', '--format=agent-json', `--target=${target}`, `--std=${path.join(root, 'std')}`],
+        { encoding: 'utf8', cwd: root, maxBuffer: 1 << 28 });
+      if (r.status !== 0) return [];  // (a part file, or a module for other targets)
+      return JSON.parse(r.stdout).packages.filter((p) => p.name === 'std' || p.name === 'lib')
+        .flatMap((p) => p.sites.filter((s) => !s.unsafe && !s.file.startsWith('std/internal/runtime/')).map((s) => s.file));
+    };
+    const targets = ['x86_64', 'aarch64-macos', 'x86_64-windows', 'wasm32'];
+    const own = new Set(targets.flatMap((t) => unmarked('cmd/axiom/src/main.ax', t)));
+    const walk = (d) => fs.readdirSync(path.join(root, d), { withFileTypes: true })
+      .flatMap((e) => (e.isDirectory() ? walk(`${d}/${e.name}`) : e.name.endsWith('.ax') ? [`${d}/${e.name}`] : []));
+    const bad = new Set();
+    for (const f of [...walk('std'), ...walk('lib')]) {
+      if (f.startsWith('std/internal/runtime/')) continue;  // (linked into the compiler)
+      if (!/@ptr_|@slice_from_ptr|@bit_cast|@cast_slice|@memory_discard|extern "C"|import part/.test(fs.readFileSync(path.join(root, f), 'utf8'))) continue;
+      for (const t of targets) for (const s of unmarked(f, t)) if (!own.has(s)) bad.add(s);
+    }
+    return bad.size ? `operations outside unsafe in: ${[...bad].join(' ')}` : null;
+  },
   'axiom audit': () => {
-    const f = 'cmd/axiom/internal/tests/testing/unsafe_marks.ax';
+    const f = 'cmd/axiom/internal/tests/testing/audit/unsafe_marks.ax';
     const audit = (flags, file = f) => spawnSync(compiler, ['audit', file, ...flags, `--std=${path.join(root, 'std')}`], { encoding: 'utf8', cwd: root });
     const lines = fs.readFileSync(path.join(root, f), 'utf8').split('\n');
     const at = (mark) => lines.flatMap((l, i) => (l.includes(mark) ? [i + 1] : [])).join(' ');
@@ -2223,7 +2247,7 @@ await section('axiom test', {
     if (where(true) !== at('// marked')) return `marked: ${where(true)}, expected ${at('// marked')}`;
     if (mine.unsafe_functions !== 1) return `${mine.unsafe_functions} unsafe functions`;
     const kinds = [...new Set(mine.sites.map((s) => s.kind))].sort().join(' ');
-    if (kinds !== 'builtin extern unsafe-fn') return `kinds: ${kinds}`;
+    if (kinds !== 'builtin extern uninit unsafe-fn') return `kinds: ${kinds}`;
     const all = JSON.parse(audit(['--format=agent-json', '--all']).stdout).packages.find((p) => p.name === 'std');
     if (all.sites.length !== all.marked + all.unmarked) return `--all lists ${all.sites.length} of std's`;
     const h = audit([]);
@@ -2627,7 +2651,7 @@ await section('spec §15.3', {
       const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(path.join(d, e.name)) : e.name.endsWith('.ax') ? [path.join(d, e.name)] : []);
       const missing = walk(srcDir).filter((f) => /^test "/m.test(fs.readFileSync(f, 'utf8'))).map((f) => path.relative(srcDir, f)).filter((f) => !imported.has(f));
       if (missing.length) return `modules with tests that unit/compiler.ax does not import: ${missing.join(', ')}`;
-      const c = spawnSync(compiler, ['test', drv, ...targetFlags], { encoding: 'utf8' });
+      const c = spawnSync(compiler, ['test', drv, '--allow-unmarked', ...targetFlags], { encoding: 'utf8' });
       return c.status === 0 && /\n\d+ passed, 0 failed/.test(c.stdout) ? null : `${c.stdout}${c.stderr}`;
     },
     // --coverage=afl (spec §16.9): an instrumented program runs as usual, and
@@ -2789,7 +2813,7 @@ await section('spec §15.3', {
 if (!skipPlatform) {
   await section('', {
     'cmd/axiom/src checks for wasm32': () => {
-      const c = spawnSync(compiler, ['check', path.join(root, 'cmd/axiom/src/main.ax'), '--target=wasm32'], { encoding: 'utf8' });
+      const c = spawnSync(compiler, ['check', path.join(root, 'cmd/axiom/src/main.ax'), '--target=wasm32', '--allow-unmarked'], { encoding: 'utf8' });
       return c.status !== 0 ? `\n${c.stdout}${c.stderr}` : null;
     },
   }, { timed: false });
@@ -2815,7 +2839,7 @@ await section('', {
       '    return @as(i32, v) - 7;',
       '}', ''].join('\n'));
     const out = path.join(tmp, 'stdcopy-prog' + (native ? '' : '.wasm'));
-    const c = spawnSync(compiler, ['build', 'std/app.ax', '-o', out, '--sanitize=address', '--units=module', ...targetFlags],
+    const c = spawnSync(compiler, ['build', 'std/app.ax', '-o', out, '--allow-unmarked', '--sanitize=address', '--units=module', ...targetFlags],
       { encoding: 'utf8', cwd: dir, env: { ...process.env, AXIOM_CACHE: path.join(tmp, 'stdcopy-cache') } });
     if (c.status !== 0) return `build failed:\n${c.stdout}${c.stderr}`;
     const r = hostRun(out);
@@ -2897,7 +2921,7 @@ await section('spec §4.1', {
       for (let i = 0; i < n / 10; i++) e = `(${[e, ...Array(9).fill('x')].join(' + ')})`;
       return fn(`    return ${e};`);
     },
-    'a postfix chain': (n) => fn(`    let mut a = N.{ n: @ptr_from_int(*N, 8), v: x };\n    a.n = &a;\n    return a${'.n'.repeat(n)}.v;`,
+    'a postfix chain': (n) => fn(`    let mut a = N.{ n: unsafe(@ptr_from_int(*N, 8)), v: x };\n    a.n = &a;\n    return a${'.n'.repeat(n)}.v;`,
       'struct N {\n    n: *N,\n    v: i32,\n}\n\n'),
     blocks: (n) => fn(`    let mut y: i32 = 0;\n    ${'{'.repeat(n)}y += 1;${'}'.repeat(n)}\n    return y - 1;`),
     types: (n) => fn('    return x;', `fn f(p: ${'*'.repeat(n)}i32) void {\n}\n\n`),

@@ -79,7 +79,7 @@ export default async function macosSection({ root, compiler, tmp, skipPlatform, 
       return null;
     },
     'the compiler': () => {
-      const p = check(path.join(root, 'cmd/axiom/src/main.ax'), 'axiom', ['-O1']);
+      const p = check(path.join(root, 'cmd/axiom/src/main.ax'), 'axiom', ['-O1', '--allow-unmarked']);
       if (p || !onMac) return p;
       // the Mac-built compiler builds a program that runs
       const src = path.join(tmp, 'macos-hello.ax');
@@ -193,7 +193,7 @@ export default async function macosSection({ root, compiler, tmp, skipPlatform, 
       }
       return null;
     },
-    'x86_64-macos: the compiler': () => x86(path.join(root, 'cmd/axiom/src/main.ax'), 'x-axiom', ['-O2']),
+    'x86_64-macos: the compiler': () => x86(path.join(root, 'cmd/axiom/src/main.ax'), 'x-axiom', ['-O2', '--allow-unmarked']),
     'x86_64-macos: frameworks checked, examples on Metal built (structs on the stack: lib/os/objc)': () => {
       for (const f of fs.readdirSync(path.join(root, 'cmd/axiom/internal/tests/macos')).filter((n) => n.endsWith('.ax')).sort()) {
         const c = spawnSync(compiler, ['check', `cmd/axiom/internal/tests/macos/${f}`, '--target=x86_64-macos'], { encoding: 'utf8', cwd: root });

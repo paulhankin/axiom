@@ -309,7 +309,7 @@ export default async function windowsSection({ root, compiler, tmp, skipPlatform
       const r = spawnSync(out('a-c'), ['x'], { encoding: 'utf8' });
       return r.status === 3 && r.stdout === 'x 42 2.50\r\nbye\r\n' ? null : `status ${r.status}: ${JSON.stringify(r.stdout)}${r.stderr}`;
     },
-    'aarch64-windows: the compiler': () => arm(path.join(root, 'cmd/axiom/src/main.ax'), 'a-axiom', ['-O2']),
+    'aarch64-windows: the compiler': () => arm(path.join(root, 'cmd/axiom/src/main.ax'), 'a-axiom', ['-O2', '--allow-unmarked']),
     'aarch64-windows: axiom test --no-run': () => {
       const t = out('a-tests');
       const r = spawnSync(compiler, ['test', path.join(root, 'std/str.ax'), '--target=aarch64-windows', `--no-run=${t}`], { encoding: 'utf8', cwd: root });
@@ -320,7 +320,7 @@ export default async function windowsSection({ root, compiler, tmp, skipPlatform
       return onArm64Windows || (q.status !== 0 && /E9001/.test(q.stderr)) ? null : `axiom test: status ${q.status}: ${q.stderr}`;
     },
     'the compiler': () => {
-      const c = build(path.join(root, 'cmd/axiom/src/main.ax'), 'axiom', ['-O1']);
+      const c = build(path.join(root, 'cmd/axiom/src/main.ax'), 'axiom', ['-O1', '--allow-unmarked']);
       if (c.status !== 0) return `build failed:\n${c.stdout}${c.stderr}`;
       const p = checkPE(out('axiom'));
       if (p || !wine) return p;

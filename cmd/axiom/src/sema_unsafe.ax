@@ -5,6 +5,11 @@
 // unsafes); an operation that needs one looks itself up there by its span, so
 // the tree holds nothing for it. E0712 is reported here, as the use is
 // checked; W0712, W0713 and `axiom audit` (audit.ax) read the lists after.
+//
+// std's and lib's modules may hold operations outside `unsafe`: the compiler
+// imports some, and its seed (cmd/axiom/seed.toml) does not know the word yet.
+// The suite checks that only those do. The compiler's own sources are built
+// with --allow-unmarked for the same reason.
 // =============================================================================
 import "ast.ax" as ast;
 import "diag.ax" as dg;
@@ -17,6 +22,7 @@ pub enum UnsafeKind: u8 {
     BUILTIN,  // a raw-pointer builtin
     C_CALL,   // a use of an extern "C" function
     FN_USE,   // a use of an `unsafe fn`
+    UNINIT,   // std/mem's memory of unspecified contents for a type that could hold a forged pointer
 }
 
 /// One of them, for W0712 and `axiom audit`.
@@ -33,6 +39,9 @@ pub struct UnsafeSite {
 pub threadlocal let mut g_unsafe_sites_wanted: bool = false;
 pub threadlocal let mut g_unsafe_sites: u.List.[UnsafeSite] = u.List.[UnsafeSite].{
     data: @ptr_from_int(*mut UnsafeSite, 0), len: 0, cap: 0 };
+
+/// --allow-unmarked: only an `unsafe fn` needs `unsafe`, as in std and lib.
+pub threadlocal let mut g_allow_unmarked: bool = false;
 
 // Whether sp is in an `unsafe` block or expression of its file; the
 // innermost is marked as used.
@@ -65,26 +74,87 @@ fn in_unsafe(sp: u.Span) bool {
 // The operation at sp needs `unsafe`. wrap: it is an expression, which
 // `unsafe(...)` can hold (a generic argument is not).
 fn needs_unsafe(kind: UnsafeKind, sp: u.Span, name: []u8, wrap: bool) void {
-    let marked = in_unsafe(sp);
-    if g_unsafe_sites_wanted {
-        let mut m = u.nil.[ast.Module]();
-        let mut fnd = dnil();
-        if u.notnil(C) {
-            fnd = C.fnd;
-            m = C.tc.mod;
-            if u.isnil(m) and u.notnil(fnd) {
-                m = fnd.module;
-            }
-        }
-        g_unsafe_sites.push(UnsafeSite.{ kind: kind, span: sp, name: name, marked: marked, module: m, fnd: fnd });
-    }
-    if marked or (kind != UnsafeKind.FN_USE) {
-        return;
-    }
-    let d = dg.err(sp, "E0712", u.f1("'%s' is an unsafe function: only 'unsafe' code may use it", name));
-    if wrap {
+    let d = unmarked(kind, sp, name);
+    if wrap and u.notnil(d) {
         wrap_fix(d, sp);
     }
+}
+
+// The same without the fix: the error reported, or nil.
+fn unmarked(kind: UnsafeKind, sp: u.Span, name: []u8) *mut dg.Diag {
+    let marked = in_unsafe(sp);
+    if marked and not g_unsafe_sites_wanted {
+        return u.nil.[dg.Diag]();
+    }
+    let mut m = u.nil.[ast.Module]();
+    let mut fnd = dnil();
+    if u.notnil(C) {
+        fnd = C.fnd;
+        m = C.tc.mod;
+        if u.isnil(m) and u.notnil(fnd) {
+            m = fnd.module;
+        }
+    }
+    if g_unsafe_sites_wanted {
+        g_unsafe_sites.push(UnsafeSite.{ kind: kind, span: sp, name: name, marked: marked, module: m, fnd: fnd });
+    }
+    if marked {
+        return u.nil.[dg.Diag]();
+    }
+    if (kind != UnsafeKind.FN_USE) and (g_allow_unmarked or (u.notnil(m) and modl.is_library_module(m))) {
+        return u.nil.[dg.Diag]();
+    }
+    let mut msg = u.f1("'%s' is an unsafe function: only 'unsafe' code may use it", name);
+    if kind == UnsafeKind.BUILTIN {
+        msg = u.f1("@%s needs 'unsafe': nothing checks what its result reaches", name);
+        if u.str_eq(name, "memory_discard") {
+            msg = "@memory_discard needs 'unsafe': nothing checks that the memory is unused";
+        }
+    } else if kind == UnsafeKind.C_CALL {
+        msg = u.f1("the C function '%s' needs 'unsafe': its code is not checked", name);
+    } else if kind == UnsafeKind.UNINIT {
+        msg = u.f1("mem.%s leaves the contents unspecified, which could be forged pointers: it needs 'unsafe'", name);
+    }
+    return dg.err(sp, "E0712", msg);
+}
+
+// f, a function given the generic arguments gargs, is used at sp: whether it
+// gives memory of unspecified contents (std/mem's functions that do) for
+// elements that could then hold a forged pointer. callee: what names it.
+fn use_uninit(f: *mut ast.Decl, gargs: []*mut ast.Type, callee: u.Span, sp: u.Span) void {
+    if u.isnil(f.module) or (gargs.len != 1) or u.notnil(f.owner) or any_bits(gargs[0]) or
+       not u.ends(f.module.path, "/mem.ax") or not modl.is_library_module(f.module) {
+        return;
+    }
+    let grows = u.str_eq(f.name, "realloc");
+    if not grows and not u.str_eq(f.name, "alloc") and not u.str_eq(f.name, "new") and
+       not u.str_eq(f.name, "alloc_aligned") {
+        return;
+    }
+    let d = unmarked(UnsafeKind.UNINIT, sp, f.name);
+    if u.isnil(d) {
+        return;
+    }
+    // (the zeroed function's name: each is the name with `_zeroed` after its first word)
+    let text = u.file_of(callee.file).text[@as(usize, callee.start)..@as(usize, callee.end)];
+    let mut at = @as(i64, -1);
+    for i in 0..text.len {
+        if (text[i] == '.') and u.starts(text[i + 1..], f.name) {
+            at = @int_cast(i64, i);
+            break;
+        }
+    }
+    if grows or (at < 0) {
+        wrap_fix(d, sp);
+        return;
+    }
+    let start = callee.start + @int_cast(u32, at) + 1;
+    let mut to = u.cat2(f.name, "_zeroed");
+    if u.str_eq(f.name, "alloc_aligned") {
+        to = "alloc_zeroed_aligned";
+    }
+    let fx = dg.fix(d, u.f1("write 'mem.%s'", to), "machine");
+    dg.edit(fx, u.mkspan(callee.file, start, start + @int_cast(u32, f.name.len)), to);
 }
 
 // The function f is used at sp (called, or taken as a value).
@@ -107,18 +177,20 @@ fn site_what(s: *UnsafeSite) []u8 {
         .BUILTIN => { return u.f1("@%s", s.name); }
         .C_CALL  => { return u.f1("the C function '%s'", s.name); }
         .FN_USE  => { return u.f1("the unsafe function '%s'", s.name); }
+        .UNINIT  => { return u.f1("mem.%s of a type that is not plain data", s.name); }
     }
 }
 
-/// W0712 (--warn=W0712) for the program's own modules: a raw-pointer builtin
-/// or a C function used outside `unsafe`.
+/// W0712 (--warn=W0712) for the program's own modules: an operation outside
+/// `unsafe` where that is not an error (std, lib and --allow-unmarked).
 pub fn warn_unmarked() void {
     let mut last = u.mkspan(-1, 0, 0);
     for i in 0..g_unsafe_sites.len {
         let s = g_unsafe_sites.get(i);
         let again = (s.span.file == last.file) and (s.span.start == last.start) and (s.span.end == last.end);
         last = s.span;
-        if again or s.marked or (s.kind == UnsafeKind.FN_USE) or u.isnil(s.module) or not modl.own_module(s.module) {
+        if again or s.marked or (s.kind == UnsafeKind.FN_USE) or u.isnil(s.module) or not modl.own_module(s.module) or
+           (not g_allow_unmarked and not modl.is_library_module(s.module)) {
             continue;
         }
         let d = dg.warning(s.span, "W0712", u.f1("%s is used outside 'unsafe'", site_what(&s)));
@@ -151,15 +223,17 @@ pub fn warn_unneeded_unsafe() void {
     }
 }
 
-// Whether every pattern of t's bytes is one of its values, and none reaches
-// memory: numbers and vectors, and arrays and structs of them. What a type
+// Whether every pattern of t's bytes can be used as one of its values, and none
+// reaches memory: numbers, bools and vectors, and arrays and structs of them. What a type
 // parameter stands for is not known.
 fn any_bits(t: *mut ast.Type) bool {
     if u.isnil(t) {
         return false;
     }
     let k = t.kind;
-    if (k == ast.TY_INT) or (k == ast.TY_FLOAT) or (k == ast.TY_VEC) or (k == ast.TY_V128) or (k == ast.TY_INVALID) {
+    // (a load of a bool is true for any byte but 0: spec §5.3)
+    if (k == ast.TY_INT) or (k == ast.TY_FLOAT) or (k == ast.TY_VEC) or (k == ast.TY_V128) or (k == ast.TY_BOOL) or
+       (k == ast.TY_INVALID) {
         return true;
     }
     if k == ast.TY_ARRAY {

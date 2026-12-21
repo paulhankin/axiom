@@ -37,7 +37,7 @@ releases when the compiler's sources need a newer language than the last release
 
 Seeds exist for the platforms the compiler is built on: Linux on x86-64 and AArch64,
 and macOS on Apple silicon. Another platform's compiler is built by cross-compiling
-(`axiom build cmd/axiom/src/main.ax --target=...`) from one of these.
+(`axiom build cmd/axiom/src/main.ax --allow-unmarked --target=...`) from one of these.
 
 ## The rule a pinned seed brings
 

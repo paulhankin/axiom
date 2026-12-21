@@ -41,7 +41,7 @@ for t in "linux-x86_64 x86_64" "linux-aarch64 aarch64" "macos-aarch64 aarch64-ma
     d=$R/stage/$name
     mkdir -p "$d/bin"
     echo "build $name"
-    $A build cmd/axiom/src/main.ax --target="$2" -O2 -o "$d/bin/axiom"
+    $A build cmd/axiom/src/main.ax --allow-unmarked --target="$2" -O2 -o "$d/bin/axiom"
     cp LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$d/"
     printf 'A seed for building Axiom from source (%s), built from commit %s:\nthe compiler without the standard library. See docs/bootstrap-chain.md in\nhttps://github.com/paulhankin/axiom. It is not a release.\n\nAxiom is experimental software, provided "as is", without warranty of any kind.\nUse it at your own risk; see LICENSE-MIT and LICENSE-APACHE for the full terms.\n' \
         "$1" "$commit" > "$d/README.txt"
