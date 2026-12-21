@@ -202,9 +202,9 @@ that lacks the extensions it was built with.
 | `--emit-header=<file.h>` | Also write a C header for the program's `export`ed functions (spec §14.5). |
 | `--format=human\|agent-json` | Diagnostics as text on stderr, or as one JSON object on stdout (spec §16.2). |
 | `--warn=W0320` | Also warn of each public item, and public method of a public type, that has no `///` comment, in the modules whose tests would run: the input module and its package's modules, or outside a package those not in the standard library (spec §16.3). Off by default. |
-| `--allow-unmarked` | Allow raw-pointer builtins, C functions and uninitialized memory for pointers outside `unsafe`, which is otherwise an error (`E0712`, spec §12.9): for a program written before `unsafe`, while it is changed over. An `unsafe fn` still needs it. |
+| `--allow-unmarked` | Allow raw-pointer builtins, C functions and uninitialized memory for pointers outside `unsafe`, which is otherwise an error (`E0712`, spec §12.9): for a program written before `unsafe`, while it is changed over. An `unsafe fn` still needs it. It also turns off the checks that follow pointers through calls (`E0710`, §12.2) and makes `E0711` (§12.1) a warning, `W0711`. |
 | `--warn=W0712` | With `--allow-unmarked` (or in a module of `std` or `lib`), warn of what it allows. Off by default. |
-| `--no-warn=W0711` | Turn off `W0711`, which is on by default: a warning of a local slice or pointer used after the memory it points into was freed or may have moved, within one function: after `mem.free` or `mem.destroy` of it, or after a `*mut Self` method was called on the container it came from through a `*Self` method (`let xs = v.items(); v.push(x)!; xs[0]`), in the modules whose tests would run (spec §16.3). A heuristic, with false positives (a `*mut Self` method that does not move the memory). The address sanitizer, on in `axiom test`, catches these at run time. |
+| `--no-warn=W0711` | Turn off `W0711`, which is on by default: `E0711` (a local slice or pointer used after the memory it points into was freed or may have moved, spec §12.1) where it is a warning, in the modules of `std` and `lib` and with `--allow-unmarked`. |
 
 ### C sources
 

@@ -1,0 +1,174 @@
+// The functions of errors/use_after_free.ax that use no freed memory: they build
+// without an error, and give these.
+import "../lib/io.ax" as io;
+import "std/collections/arena" as arena;
+import "std/collections/vec" as vec;
+import "std/mem" as mem;
+
+fn freed_then_length() usize {
+    let buf = mem.alloc.[u8](4) catch return 0;
+    mem.free(buf);
+    return buf.len;  // (its length is the slice's own: no access)
+}
+
+fn freed_on_a_path_that_leaves(bad: bool) u8 {
+    let buf = mem.alloc.[u8](4) catch return 0;
+    buf[0] = 1;
+    if bad {
+        mem.free(buf);
+        return 0;
+    }
+    let v = buf[0];
+    mem.free(buf);
+    return v;
+}
+
+fn freed_then_replaced() u8 {
+    let mut buf = mem.alloc.[u8](4) catch return 0;
+    mem.free(buf);
+    buf = mem.alloc.[u8](4) catch return 0;
+    defer mem.free(buf);
+    buf[0] = 2;
+    return buf[0];
+}
+
+fn freed_by_defer() u8 {
+    let buf = mem.alloc.[u8](4) catch return 0;
+    defer mem.free(buf);
+    buf[0] = 3;
+    return buf[0];
+}
+
+fn view_after_the_push() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    v.push(2) catch return 0;
+    let xs = v.items();
+    return xs[0] + xs[1];
+}
+
+fn view_then_a_mutable_view() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    let xs = v.items();
+    let ys = v.items_mut();  // (a *mut Self method that returns a view: an accessor)
+    ys[0] = 4;
+    return xs[0];
+}
+
+fn element_that_is_a_pointer(n: *mut u32) u32 {
+    let mut v = vec.Vec.[*mut u32].init();
+    defer v.deinit();
+    v.push(n) catch return 0;
+    let p = v.get(0);  // (an element, not a view of v's memory)
+    v.push(n) catch return 0;
+    return p.*;
+}
+
+fn taken_again_in_each_iteration() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    let mut sum: u32 = 0;
+    for i in @as(u32, 0)..3 {
+        let xs = v.items();
+        sum += xs[0];
+        v.push(i) catch return 0;
+    }
+    return sum;
+}
+
+fn moved_on_the_way_out() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    v.push(2) catch return 0;
+    for x in v.items() {
+        if x == 2 {
+            v.push(3) catch return 0;
+            break;
+        }
+    }
+    return @int_cast(u32, v.len());
+}
+
+fn allowed() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.reserve(8) catch return 0;
+    v.push(5) catch return 0;
+    let xs = v.items();
+    v.push(6) catch return 0;
+    return unsafe(xs[0]);  // (there was room, so nothing moved)
+}
+
+fn kept_by_an_arena() u32 {
+    let mut a = arena.Arena.init();
+    defer a.deinit();
+    let first = a.dup("ab") catch return 0;
+    for i in @as(u32, 0)..9000 {
+        let more = a.bytes(9) catch return 0;
+        more[0] = @truncate(u8, i);
+    }
+    return @as(u32, first[0]) + @as(u32, first[1]);  // (a chunk stays where it is)
+}
+
+union V {
+    Num: u64,
+    Text: []u8,
+    List: vec.Vec.[u32],
+}
+struct Box {
+    v: V,
+    n: u32,
+}
+
+fn look(v: *V) u32 {
+    _ = v;
+    return 1;
+}
+
+fn union_payload(b: *mut Box) u32 {
+    match &mut b.v {
+        .Text(s) => {
+            b.n += look(&b.v);
+            let t = s.*;
+            b.v = V.Num(@as(u64, s.*.len));
+            return @as(u32, t[0]) + b.n;  // (what the payload pointed at is still there)
+        }
+        .List(l) => {
+            l.push(4) catch return 0;
+            l.push(5) catch return 0;
+            return l.items()[1];
+        }
+        else => {
+            b.v = V.Text("a");
+            return b.n;
+        }
+    }
+}
+
+export fn run() void {
+    io.uint(@as(u64, freed_then_length()));                 // expect: 4
+    io.uint(@as(u64, freed_on_a_path_that_leaves(false)));  // expect: 1
+    io.uint(@as(u64, freed_then_replaced()));               // expect: 2
+    io.uint(@as(u64, freed_by_defer()));                    // expect: 3
+    io.uint(@as(u64, view_after_the_push()));               // expect: 3
+    io.uint(@as(u64, view_then_a_mutable_view()));          // expect: 4
+    let mut n: u32 = 6;
+    io.uint(@as(u64, element_that_is_a_pointer(&mut n)));  // expect: 6
+    io.uint(@as(u64, taken_again_in_each_iteration()));    // expect: 3
+    io.uint(@as(u64, moved_on_the_way_out()));             // expect: 3
+    io.uint(@as(u64, allowed()));                          // expect: 5
+    io.uint(@as(u64, kept_by_an_arena()));                 // expect: 195
+    let mut b = Box.{ v: V.Num(1), n: 9 };
+    io.uint(@as(u64, union_payload(&mut b)));  // expect: 9
+    io.uint(@as(u64, union_payload(&mut b)));  // expect: 107
+    b.v = V.List(vec.Vec.[u32].init());
+    io.uint(@as(u64, union_payload(&mut b)));  // expect: 5
+    if let .List(l) = &mut b.v {
+        l.deinit();
+    }
+}

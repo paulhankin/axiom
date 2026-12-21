@@ -8,8 +8,9 @@ WebAssembly. Its design mandate is:
 - **context-compact grammar**: LL(1), context-free, no macros, one canonical form
 - **every operation checked or defined, but for two rules**: arithmetic, slices, arrays and every other
   operation have a defined result or a deterministic trap, as long as the program keeps two rules itself: a raw
-  pointer stays inside its object, and memory is not used after it is freed (spec §12.1). The address sanitizer
-  (`--sanitize=address`, on in `axiom test`) catches breaks of the second
+  pointer stays inside its object, and memory is not used after it is freed (spec §12.1). Breaking the first takes
+  code marked `unsafe`, which `axiom audit` lists; the compiler rejects the breaks of the second that it can see,
+  and the address sanitizer (`--sanitize=address`, on in `axiom test`) catches the rest at run time
 - **first-class SIMD**: vector primitives of 128, 256 and 512 bits, with the same (WebAssembly's) semantics on every target
 - **explicit allocation**: one global allocator (`std/mem`, written in Axiom), called explicitly; no language construct allocates
 

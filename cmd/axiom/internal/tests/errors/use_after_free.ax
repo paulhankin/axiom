@@ -1,0 +1,261 @@
+// E0711 (spec §12.1): a local slice or pointer used after the memory it points
+// into was freed, or may have moved: it was given to a function that frees it,
+// or it came from a container that was since given to one that frees or moves
+// its memory. run/lifetime_ok.ax runs the functions here that have no error.
+import "std/collections/arena" as arena;
+import "std/collections/vec" as vec;
+import "std/mem" as mem;
+
+fn freed_then_read() u8 {
+    let buf = mem.alloc.[u8](4) catch return 0;
+    buf[0] = 1;
+    mem.free(buf);
+    return buf[0];  // expect-error: E0711
+}
+
+fn freed_then_length() usize {
+    let buf = mem.alloc.[u8](4) catch return 0;
+    mem.free(buf);
+    return buf.len;  // (its length is the slice's own: no access)
+}
+
+fn freed_on_a_path_that_leaves(bad: bool) u8 {
+    let buf = mem.alloc.[u8](4) catch return 0;
+    buf[0] = 1;
+    if bad {
+        mem.free(buf);
+        return 0;
+    }
+    let v = buf[0];
+    mem.free(buf);
+    return v;
+}
+
+fn freed_on_a_path_that_goes_on(bad: bool) u8 {
+    let buf = mem.alloc.[u8](4) catch return 0;
+    buf[0] = 1;
+    if bad {
+        mem.free(buf);
+    }
+    return buf[0];  // expect-error: E0711
+}
+
+fn freed_then_replaced() u8 {
+    let mut buf = mem.alloc.[u8](4) catch return 0;
+    mem.free(buf);
+    buf = mem.alloc.[u8](4) catch return 0;
+    defer mem.free(buf);
+    buf[0] = 2;
+    return buf[0];
+}
+
+fn freed_by_defer() u8 {
+    let buf = mem.alloc.[u8](4) catch return 0;
+    defer mem.free(buf);
+    buf[0] = 3;
+    return buf[0];
+}
+
+fn destroyed_then_read() u32 {
+    let p = mem.create.[u32](5) catch return 0;
+    mem.destroy(p);
+    return p.*;  // expect-error: E0711
+}
+
+fn view_across_a_push() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    let xs = v.items();
+    v.push(2) catch return 0;
+    return xs[0];  // expect-error: E0711
+}
+
+fn view_across_pushes_in_a_loop() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    let xs = v.items();
+    for i in @as(u32, 0)..100 {
+        v.push(i) catch return 0;
+    }
+    return xs[0];  // expect-error: E0711
+}
+
+fn view_after_the_push() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    v.push(2) catch return 0;
+    let xs = v.items();
+    return xs[0] + xs[1];
+}
+
+fn view_then_a_mutable_view() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    let xs = v.items();
+    let ys = v.items_mut();  // (a *mut Self method that returns a view: an accessor)
+    ys[0] = 4;
+    return xs[0];
+}
+
+fn element_that_is_a_pointer(n: *mut u32) u32 {
+    let mut v = vec.Vec.[*mut u32].init();
+    defer v.deinit();
+    v.push(n) catch return 0;
+    let p = v.get(0);  // (an element, not a view of v's memory)
+    v.push(n) catch return 0;
+    return p.*;
+}
+
+fn first(v: *vec.Vec.[u32]) []u32 {
+    return v.items();
+}
+
+fn grow(v: *mut vec.Vec.[u32]) void {
+    v.push(7) catch return;
+}
+
+fn view_through_functions() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    let xs = first(&v);
+    grow(&mut v);
+    return xs[0];  // expect-error: E0711
+}
+
+struct Bag {
+    items: vec.Vec.[u32],
+
+    fn first_and_add(self: *mut Bag) u32 {
+        let xs = self.items.items();
+        self.items.push(9) catch return 0;
+        return xs[0];  // expect-error: E0711
+    }
+}
+
+struct Table {
+    rows: vec.Vec.[u32],
+    n: usize,
+
+    fn all(self: *Table) []u32 {
+        return first(&self.rows);
+    }
+
+    fn more(self: *mut Table) void {
+        grow(&mut self.rows);
+    }
+
+    fn touch(self: *mut Table) void {
+        self.n += 1;
+    }
+}
+
+fn drop(p: []mut u32) void {
+    mem.free(p);
+}
+
+fn freed_by_a_helper() u32 {
+    let buf = mem.alloc.[u32](4) catch return 0;
+    drop(buf);
+    return buf[0];  // expect-error: E0711
+}
+
+fn moved_by_a_method_of_a_method(t: *mut Table) u32 {
+    let xs = t.all();
+    t.more();
+    return xs[0];  // expect-error: E0711
+}
+
+fn unmoved_by_a_method(t: *mut Table) u32 {
+    let xs = t.all();
+    t.touch();  // (it changes no memory that all's result points into)
+    return xs[0];
+}
+
+fn moved_while_looping() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    let mut sum: u32 = 0;
+    for x in v.items() {  // expect-error: E0711
+        sum += x;
+        v.push(x) catch return 0;
+    }
+    return sum;
+}
+
+fn moved_by_the_iteration_before() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    let xs = v.items();
+    let mut sum: u32 = 0;
+    for i in @as(u32, 0)..3 {
+        sum += xs[0];  // expect-error: E0711
+        v.push(i) catch return 0;
+    }
+    return sum;
+}
+
+fn taken_again_in_each_iteration() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    let mut sum: u32 = 0;
+    for i in @as(u32, 0)..3 {
+        let xs = v.items();
+        sum += xs[0];
+        v.push(i) catch return 0;
+    }
+    return sum;
+}
+
+fn moved_on_the_way_out() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.push(1) catch return 0;
+    v.push(2) catch return 0;
+    for x in v.items() {
+        if x == 2 {
+            v.push(3) catch return 0;
+            break;
+        }
+    }
+    return @int_cast(u32, v.len());
+}
+
+fn allowed() u32 {
+    let mut v = vec.Vec.[u32].init();
+    defer v.deinit();
+    v.reserve(8) catch return 0;
+    v.push(5) catch return 0;
+    let xs = v.items();
+    v.push(6) catch return 0;
+    return unsafe(xs[0]);  // (there was room, so nothing moved)
+}
+
+export fn run() void {
+    _ = freed_then_read;
+    _ = freed_on_a_path_that_goes_on;
+    _ = destroyed_then_read;
+    _ = view_across_a_push;
+    _ = view_across_pushes_in_a_loop;
+    _ = view_through_functions;
+    _ = freed_by_a_helper;
+    _ = moved_by_a_method_of_a_method;
+    _ = moved_while_looping;
+    _ = moved_by_the_iteration_before;
+}
+
+fn arena_freed() u8 {
+    let mut a = arena.Arena.init();
+    let xs = a.dup("ab") catch return 0;
+    let ys = a.dup("cd") catch return 0;
+    a.deinit();
+    return xs[0] +  // expect-error: E0711
+        ys[0];      // expect-error: E0711
+}

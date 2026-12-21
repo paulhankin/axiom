@@ -371,11 +371,14 @@ functions as generic arguments, because the language has no traits to find them 
 
 The checks stop at two rules a program keeps itself (spec §12.1). Raw pointers (`*T`,
 `*mut T`) exist for the allocator, the runtime and C interop, and a raw pointer must stay
-inside the object it came from. And memory is not used after it is freed: a slice of a
-buffer that was freed, or that a `Vec` moved when it grew, still reaches the old memory,
-unchecked. The address sanitizer catches that: it is on in `axiom test`, and in other
-builds with `--sanitize=address`. Everything else is
-checked.
+inside the object it came from. What could break that must be marked `unsafe`, and
+`axiom audit` lists every such place in a program and its dependencies. And memory is not
+used after it is freed: a slice of a buffer that was freed, or that a `Vec` moved when it
+grew, still reaches the old memory. The compiler rejects that where it can see it, in a
+function's local variables and through the functions it calls (`E0710`, `E0711`). A
+pointer kept in a field or a global is not followed: the address sanitizer catches those
+at run time, in `axiom test` and in other builds with `--sanitize=address`. Everything
+else is checked.
 
 ## Generics
 

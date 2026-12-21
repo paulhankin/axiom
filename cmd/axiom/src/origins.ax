@@ -1,0 +1,1866 @@
+// =============================================================================
+// origins.ax - pointers into locals followed through calls and stores, to
+// report one that outlives its local (E0710, spec §12.2). sema_moves.ax reports
+// the plain cases as a function is checked; this runs over the whole program
+// once it has no errors, and knows what each function does with its arguments.
+//
+// An origin is the storage of a local (STOR), what a parameter's own pointers
+// point at (DIR), what is loaded through those (DEEP, DEEP2), or memory reached
+// from a local that is no local's or parameter's (VIA: the heap). Each local
+// has one set, of every pointer its storage may hold, by top-level field and
+// wherever in the function, and one for its VIA memory. A function's summary
+// says which parameters its result may come from, which it may store through
+// which, and which it may keep in a global. Summaries are inferred, callees
+// first; functions that call each other are repeated until theirs are stable.
+//
+// A call through a function value may be of any function of its type that is
+// used as a value in the program. A C or host function is taken to store
+// nothing: calling one is `unsafe` (§12.9). The analysis
+// covers the functions of the program and those they call; it reports in the
+// program's modules and its dependencies, not in std and lib.
+// =============================================================================
+import "ast.ax" as ast;
+import "diag.ax" as dg;
+import "lexer.ax" as lx;
+import "modload.ax" as modl;
+import "sema.ax" as sema;
+import "types.ax" as ty;
+import "util.ax" as u;
+
+const STOR: u32 = 0;
+const DIR: u32 = 1;
+const DEEP: u32 = 2;
+const DEEP2: u32 = 3;  // loaded through two pointers or more
+const VIA: u32 = 4;    // memory reached from the local that is no local's or parameter's (the heap)
+
+const ANY: i32 = -1;    // a field of the value that is not known
+const WHOLE: i32 = -2;  // all of it
+const MAXF: i32 = 60;   // fields past it are ANY
+
+// An origin: kind | (field + 1) << 3 | local << 9 (the local's slot in the
+// function).
+fn org_of(k: u32, l: u32, f: i32) u32 {
+    let mut g: u32 = 0;
+    if (f >= 0) and (f < MAXF) {
+        g = @int_cast(u32, f + 1);
+    }
+    return k | (g << 3) | (l << 9);
+}
+
+fn kind_of(o: u32) u32 {
+    return o & 7;
+}
+
+fn field_of(o: u32) i32 {
+    return @int_cast(i32, (o >> 3) & 63) - 1;
+}
+
+fn local_of(o: u32) usize {
+    return @as(usize, o >> 9);
+}
+
+// A set of origins being built. Past a few, g_mark says which are in it (a
+// set built at the same time may take a mark over: then one is in it twice).
+struct Set {
+    v: u.List.[u32],
+    gen: u32,
+}
+
+struct Sum {
+    n: usize,
+    own: bool,    // st is this copy's own, to free
+    ret: [3]u64,  // by level (DIR, DEEP, DEEP2): the parameters the result may come from
+    esc: [3]u64,  // those kept in a global
+    frd: u64,     // the parameters whose own memory is freed, for sure if anything is
+    fl: [3]u64,   // by level: the parameters whose memory may be freed or moved
+    // [parameter * 6 + (0: its own memory, 1: deeper) * 3 + level]: the
+    // parameters stored through it
+    // Then, by parameter, of what is DEEP the fields of what it points at that
+    // the result may come from (rf), and those whose memory may be freed (ff).
+    st: u.List.[u64],
+}
+
+// A slot may stand for one field of the local of another (a pointer to the
+// field), or, for a parameter, of what the parameter points at.
+struct Sub {
+    base: usize,  // that other, or itself
+    f: i32,       // the field, or ANY
+    next: usize,  // the next of base's, or 0
+}
+
+// A function of the call graph.
+struct Node {
+    d: *mut ast.Decl,  // nil: a call through a value of type ty, of any of calls
+    ty: *mut ast.Type,
+    calls: u.List.[u32],
+    low: u32,    // Tarjan's: its order, the lowest it reaches
+    order: u32,  // 0: not visited
+    on: bool,    // on the stack
+    next: usize,
+}
+
+threadlocal let mut g_nodes: u.List.[Node] = u.List.[Node].{ data: @ptr_from_int(*mut Node, 0), len: 0, cap: 0 };
+threadlocal let mut g_sums: u.List.[Sum] = u.List.[Sum].{ data: @ptr_from_int(*mut Sum, 0), len: 0, cap: 0 };  // as g_nodes
+// of the function being checked, by slot
+threadlocal let mut g_locals: u.List.[*mut ast.Local] =
+    u.List.[*mut ast.Local].{ data: @ptr_from_int(*mut *mut ast.Local, 0), len: 0, cap: 0 };
+threadlocal let mut g_vals: u.List.[u.List.[u32]] = u.List.[u.List.[u32]].{
+    data: @ptr_from_int(*mut u.List.[u32], 0), len: 0, cap: 0 };
+threadlocal let mut g_deeps: u.List.[u.List.[u32]] = u.List.[u.List.[u32]].{
+    data: @ptr_from_int(*mut u.List.[u32], 0), len: 0, cap: 0 };
+threadlocal let mut g_nslots: usize = 0;
+threadlocal let mut g_subs: u.List.[Sub] = u.List.[Sub].{ data: @ptr_from_int(*mut Sub, 0), len: 0, cap: 0 };  // by slot
+threadlocal let mut g_gen: i32 = 0;
+threadlocal let mut g_mark: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 };
+threadlocal let mut g_mark_gen: u32 = 0;
+threadlocal let mut g_fn: *mut ast.Decl = @ptr_from_int(*mut ast.Decl, 0);
+threadlocal let mut g_cur: usize = 0;  // g_fn's node
+// the pass over the body that last read each slot's sets
+threadlocal let mut g_vals_read: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 };
+threadlocal let mut g_deeps_read: u.List.[u32] = u.List.[u32].{ data: @ptr_from_int(*mut u32, 0), len: 0, cap: 0 };
+threadlocal let mut g_changed: bool = false;  // a set grew after the pass had read it
+threadlocal let mut g_found: bool = false;    // there is something to report
+threadlocal let mut g_report: bool = false;
+threadlocal let mut g_tgt: bool = false;  // finding where a store goes: every local's heap memory counts
+
+fn can_hold_rec(t: *mut ast.Type, depth: i32) bool {
+    if u.isnil(t) or (depth >= 8) {
+        return false;
+    }
+    let k = t.kind;
+    if (k == ast.TY_PTR) or (k == ast.TY_SLICE) or (k == ast.TY_PARAM) {
+        return true;
+    }
+    if (k == ast.TY_OPT) or (k == ast.TY_ERRUNION) or (k == ast.TY_ARRAY) {
+        return can_hold_rec(t.elem, depth + 1);
+    }
+    if k == ast.TY_STRUCT {
+        let d = t.decl;
+        if u.isnil(d) {
+            return false;
+        }
+        for i in 0..d.fields.len {
+            if u.notnil(d.fields.at(i).ty) and can_hold_rec(ty.type_field(t, i), depth + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if k == ast.TY_UNION {
+        let d = t.decl;
+        if u.isnil(d) {
+            return false;
+        }
+        for i in 0..d.variants.len {
+            if u.isnil(d.variants.at(i).ty) {
+                continue;
+            }
+            let vt = ty.type_variant(t, i);
+            if u.notnil(vt) and can_hold_rec(vt, depth + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+// Whether a value of type t can hold a pointer.
+fn can_hold(t: *mut ast.Type) bool {
+    if u.isnil(t) {
+        return false;
+    }
+    if t.holds == 0 {
+        t.holds = 1;
+        if can_hold_rec(t, 0) {
+            t.holds = 2;
+        }
+    }
+    return t.holds == 2;
+}
+
+fn set() Set {
+    return Set.{ v: u.List.[u32].empty(), gen: 0 };
+}
+
+fn mark(gen: u32, o: u32) bool {
+    let i = @as(usize, o);
+    while g_mark.len <= i {
+        g_mark.push(0);
+    }
+    if g_mark.get(i) == gen {
+        return false;
+    }
+    g_mark.set(i, gen);
+    return true;
+}
+
+fn put(s: *mut Set, o: u32) void {
+    if s.gen == 0 {
+        for i in 0..s.v.len {
+            if s.v.get(i) == o {
+                return;
+            }
+        }
+        if s.v.len < 12 {
+            s.v.push(o);
+            return;
+        }
+        g_mark_gen += 1;
+        s.gen = g_mark_gen;
+        for i in 0..s.v.len {
+            _ = mark(s.gen, s.v.get(i));
+        }
+    }
+    if mark(s.gen, o) {
+        s.v.push(o);
+    }
+}
+
+fn put_all(s: *mut Set, o: *Set) void {
+    for i in 0..o.v.len {
+        put(s, o.v.get(i));
+    }
+}
+
+// The pointers of s as those of field f.
+fn retag(s: *Set, f: i32, out: *mut Set) void {
+    for i in 0..s.v.len {
+        let x = s.v.get(i);
+        put(out, org_of(kind_of(x), x >> 9, f));
+    }
+}
+
+// The pointers of s that field f may hold.
+fn pick(s: *Set, f: i32, out: *mut Set) void {
+    for i in 0..s.v.len {
+        let x = s.v.get(i);
+        if (field_of(x) == f) or (field_of(x) == ANY) or (f < 0) or (f >= MAXF) {
+            put(out, org_of(kind_of(x), x >> 9, ANY));
+        }
+    }
+}
+
+// The field of its local or pointee that a stored-to place is in (WHOLE:
+// all of it; ANY: unknown).
+fn top_field(e: *mut ast.Expr) i32 {
+    if u.isnil(e) {
+        return ANY;
+    }
+    let k = e.kind;
+    if (k == ast.E_IDENT) or (k == ast.E_DEREF) {
+        return WHOLE;
+    }
+    if (k == ast.E_FIELD) and (ast.field_kind_of(e) == ast.FK_STRUCT) {
+        if ast.self_mode_of(e) == ast.SELF_DEREF {
+            return ast.index_of(e);
+        }
+        let r = top_field(e.a);
+        if r == WHOLE {
+            return ast.index_of(e);
+        }
+        return r;
+    }
+    if (k == ast.E_INDEX) and (ast.index_kind_of(e) == ast.IDX_ARRAY) {
+        let r = top_field(e.a);
+        if r == WHOLE {
+            return ANY;
+        }
+        return r;
+    }
+    return ANY;
+}
+
+fn new_slot(l: *mut ast.Local) usize {
+    let v = g_nslots;
+    g_nslots += 1;
+    if g_vals.len < g_nslots {
+        g_locals.push(l);
+        g_subs.push(Sub.{ base: v, f: ANY, next: 0 });
+        g_vals_read.push(0);
+        g_deeps_read.push(0);
+        g_vals.push(u.List.[u32].empty());
+        g_deeps.push(u.List.[u32].empty());
+    } else {
+        g_locals.set(v, l);
+        g_subs.set(v, Sub.{ base: v, f: ANY, next: 0 });
+        g_vals.at_mut(v).len = 0;
+        g_deeps.at_mut(v).len = 0;
+    }
+    return v;
+}
+
+fn slot(l: *mut ast.Local) usize {
+    if l.org_gen != g_gen {
+        l.org_gen = g_gen;
+        l.org = @int_cast(i32, new_slot(l));
+    }
+    return @int_cast(usize, l.org);
+}
+
+// The slot of field f of what slot v is.
+fn sub(v: usize, f: i32) usize {
+    if (f < 0) or (f >= MAXF) or (g_subs.at(v).f != ANY) or (g_nslots >= SLOTS) {
+        return v;
+    }
+    let mut i = g_subs.at(v).next;
+    while i != 0 {
+        if g_subs.at(i).f == f {
+            return i;
+        }
+        i = g_subs.at(i).next;
+    }
+    i = new_slot(g_locals.get(v));
+    g_subs.set(i, Sub.{ base: v, f: f, next: g_subs.at(v).next });
+    g_subs.at_mut(v).next = i;
+    return i;
+}
+
+const SLOTS: usize = 4000000;  // (a slot fits an origin's bits)
+
+// s's pointers, as ones to field f of what they point at.
+fn to_field(s: *Set, f: i32, out: *mut Set) void {
+    for i in 0..s.v.len {
+        let x = s.v.get(i);
+        if (kind_of(x) == STOR) or (kind_of(x) == DIR) {
+            put(out, org_of(kind_of(x), @int_cast(u32, sub(local_of(x), f)), field_of(x)));
+        } else {
+            put(out, x);
+        }
+    }
+}
+
+// The heap memory reached from the local in slot v, if it holds a pointer that
+// matters, or a store is looking for it. If g_coarse, slot 0 stands for that
+// of every local.
+fn put_heap(v0: usize, out: *mut Set) void {
+    if g_locals.get(v0).is_param {
+        return;
+    }
+    let mut v = g_subs.at(v0).base;
+    if g_coarse {
+        v = 0;
+    }
+    g_deeps_read.set(v, g_round);
+    if g_tgt or (g_deeps.at(v).len > 0) {
+        put(out, org_of(VIA, @int_cast(u32, v), ANY));
+    }
+}
+
+fn add(to: *mut u.List.[u32], o: *Set, read: u32) void {
+    if o.v.len == 0 {
+        return;
+    }
+    let n0 = to.len;
+    // (in marks of its own: a persistent set is not marked between uses)
+    if n0 + o.v.len > 24 {
+        g_mark_gen += 1;
+        let gen = g_mark_gen;
+        for i in 0..n0 {
+            _ = mark(gen, to.get(i));
+        }
+        for i in 0..o.v.len {
+            if mark(gen, o.v.get(i)) {
+                to.push(o.v.get(i));
+            }
+        }
+    } else {
+        for i in 0..o.v.len {
+            let x = o.v.get(i);
+            let mut there = false;
+            for j in 0..to.len {
+                if to.get(j) == x {
+                    there = true;
+                    break;
+                }
+            }
+            if not there {
+                to.push(x);
+            }
+        }
+    }
+    if (to.len != n0) and (read == g_round) {
+        g_changed = true;
+    }
+}
+
+// The storage of the local in slot s may now hold the pointers of o.
+fn add_val(s0: usize, o0: *Set) void {
+    let mut s = s0;
+    let mut o = o0;
+    let mut t = set();
+    defer t.v.deinit();
+    let b = g_subs.get(s0);
+    if b.f != ANY {
+        retag(o0, b.f, &mut t);
+        o = &t;
+        s = b.base;
+    }
+    add(g_vals.at_mut(s), o, g_vals_read.get(s));
+}
+
+// The memory reached from it may.
+fn add_deep(s: usize, o0: *Set) void {
+    // (as of no field: a pointer to a field of it is not told from one to it)
+    let mut t = set();
+    defer t.v.deinit();
+    retag(o0, ANY, &mut t);
+    let o = &t;
+    add(g_deeps.at_mut(s), o, g_deeps_read.get(s));
+}
+
+// What the pointers stored in the memory at origin x point at: of field f
+// alone (WHOLE: of every field, each as its own). flat: as of no field.
+fn contents_one(x: u32, f0: i32, flat0: bool, out: *mut Set) void {
+    let k = kind_of(x);
+    let mut f = f0;
+    let mut flat = flat0;
+    if (k == STOR) or (k == VIA) {
+        let mut v = local_of(x);
+        let b = g_subs.get(v);
+        if b.f != ANY {
+            // (fields of a field are not told apart)
+            v = b.base;
+            f = b.f;
+            flat = true;
+        }
+        let mut l = g_vals.at(v);
+        if k == STOR {
+            g_vals_read.set(v, g_round);
+        }
+        if k == VIA {
+            g_deeps_read.set(v, g_round);
+            l = g_deeps.at(v);
+        }
+        for j in 0..l.len {
+            let y = l.get(j);
+            if f == WHOLE {
+                if flat {
+                    put(out, org_of(kind_of(y), y >> 9, ANY));
+                } else {
+                    put(out, y);
+                }
+            } else if (field_of(y) == f) or (field_of(y) == ANY) or (f == ANY) or (f >= MAXF) {
+                put(out, org_of(kind_of(y), y >> 9, ANY));
+            }
+        }
+        if k == VIA {
+            put(out, org_of(VIA, x >> 9, ANY));
+        } else {
+            put_heap(v, out);
+        }
+    } else if k == DIR {
+        put(out, org_of(DEEP, @int_cast(u32, sub(local_of(x), f)), ANY));
+    } else {
+        put(out, org_of(DEEP2, x >> 9, ANY));
+    }
+}
+
+fn contents(s: *Set, out: *mut Set) void {
+    contents_of(s, WHOLE, out);
+}
+
+fn contents_of(s: *Set, f: i32, out: *mut Set) void {
+    for i in 0..s.v.len {
+        contents_one(s.v.get(i), f, false, out);
+    }
+}
+
+// s and all that is reached from it.
+fn reach(s: *Set, out: *mut Set) void {
+    retag(s, ANY, out);
+    let mut done: usize = 0;
+    while done < out.v.len {
+        let x = out.v.get(done);
+        done += 1;
+        contents_one(x, WHOLE, true, out);
+    }
+}
+
+// What a parameter's argument gives at a level (0: DIR, 1: DEEP, 2: DEEP2).
+fn level(a: *Set, k: usize, out: *mut Set) void {
+    if k == 0 {
+        put_all(out, a);
+        return;
+    }
+    let mut c1 = set();
+    defer c1.v.deinit();
+    contents(a, &mut c1);
+    if k == 1 {
+        put_all(out, &c1);
+        return;
+    }
+    let mut c2 = set();
+    defer c2.v.deinit();
+    contents(&c1, &mut c2);
+    reach(&c2, out);
+}
+
+// As level(a, 1, out), of the fields in m only.
+fn level_fields(a: *Set, m: u64, out: *mut Set) void {
+    if m == ALLF {
+        level(a, 1, out);
+        return;
+    }
+    for i in 0..a.v.len {
+        let x = a.v.get(i);
+        for f in @as(i32, 0)..MAXF {
+            if (m & bit(f)) != 0 {
+                contents_one(x, f, false, out);
+            }
+        }
+    }
+}
+
+/// Every field, in a mask of fields.
+pub const ALLF: u64 = 0xffff_ffff_ffff_ffff;
+
+// The field slot v is of, for Sum.rf and ff.
+fn field_mask(v: usize) u64 {
+    let f = g_subs.at(v).f;
+    if f == ANY {
+        return ALLF;
+    }
+    return bit(f);
+}
+
+fn rf(s: *Sum, i: usize) u64 {
+    return s.st.get((s.n * 6) + i);
+}
+
+fn ff(s: *Sum, i: usize) u64 {
+    return s.st.get((s.n * 7) + i);
+}
+
+fn or_at(s: *mut Sum, i: usize, m: u64) void {
+    s.st.set(i, s.st.get(i) | m);
+}
+
+fn sum_free(s: *Sum) void {
+    if s.own {
+        let mut l = s.st;
+        l.deinit();
+    }
+}
+
+fn free_args(args: *mut u.List.[Set]) void {
+    for i in 0..args.len {
+        args.at_mut(i).v.deinit();
+    }
+    args.deinit();
+}
+
+fn kidx(k: u32) usize {
+    if k == DIR {
+        return 0;
+    }
+    if k == DEEP {
+        return 1;
+    }
+    return 2;
+}
+
+// The parameter whose local is in slot l, or -1.
+fn pidx(l: usize) i32 {
+    let p = g_locals.get(l);
+    for i in 0..g_fn.params.len {
+        if g_fn.params.at(i).local == p {
+            if i >= 64 {
+                return -1;
+            }
+            return @int_cast(i32, i);
+        }
+    }
+    return -1;
+}
+
+fn bit(i: i32) u64 {
+    return @as(u64, 1) << @int_cast(u32, i);
+}
+
+// The pointer into the local in slot l escapes at sp.
+fn escapes(sp: u.Span, l: usize, before: []u8, after: []u8) void {
+    g_found = true;
+    if not g_report or sema.in_unsafe(sp) {
+        return;
+    }
+    let p = g_locals.get(l);
+    let d = dg.err(sp, "E0710", u.cat3(before, u.f1("local '%s'", p.name), after));
+    dg.note(d, p.span,
+            u.f1("'%s' declared here; its storage ends when the function returns (if nothing uses the pointer then, 'unsafe(...)' allows it)",
+                 p.name));
+}
+
+// The storage a place is in.
+fn place_base(e: *mut ast.Expr, out: *mut Set) void {
+    if u.isnil(e) {
+        return;
+    }
+    let k = e.kind;
+    if k == ast.E_IDENT {
+        let l = ast.local_of(e);
+        if u.notnil(l) {
+            put(out, org_of(STOR, @int_cast(u32, slot(l)), ANY));
+        }
+        return;
+    }
+    if k == ast.E_FIELD {
+        if ast.field_kind_of(e) != ast.FK_STRUCT {
+            return;
+        }
+        let mut b = set();
+        defer b.v.deinit();
+        if ast.self_mode_of(e) == ast.SELF_DEREF {
+            org(e.a, &mut b);
+        } else {
+            place_base(e.a, &mut b);
+        }
+        to_field(&b, ast.index_of(e), out);
+        return;
+    }
+    if k == ast.E_INDEX {
+        if ast.index_kind_of(e) == ast.IDX_ARRAY {
+            place_base(e.a, out);
+        } else {
+            org(e.a, out);
+        }
+        return;
+    }
+    if k == ast.E_DEREF {
+        org(e.a, out);
+    }
+}
+
+fn root_global(e0: *mut ast.Expr) bool {
+    let mut e = e0;
+    while u.notnil(e) {
+        if e.kind == ast.E_IDENT {
+            if u.notnil(ast.local_of(e)) {
+                return false;
+            }
+            let d = ast.decl_of(e);
+            return u.notnil(d) and (d.kind == ast.D_GLOBAL);
+        }
+        if (e.kind == ast.E_FIELD) and (ast.field_kind_of(e) == ast.FK_STRUCT) and
+           (ast.self_mode_of(e) != ast.SELF_DEREF) {
+            if u.isnil(e.a) or (e.a.cat != ast.CAT_VALUE) {
+                let d = ast.decl_of(e);
+                return u.notnil(d) and (d.kind == ast.D_GLOBAL);
+            }
+            e = e.a;
+        } else if (e.kind == ast.E_INDEX) and (ast.index_kind_of(e) == ast.IDX_ARRAY) {
+            e = e.a;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+fn sum_new(n: usize) Sum {
+    let mut s = Sum.{ n: n, own: true, ret: [0, 0, 0], esc: [0, 0, 0], frd: 0, fl: [0, 0, 0],
+                      st: u.List.[u64].empty() };
+    for i in 0..n * 8 {
+        _ = i;
+        s.st.push(0);
+    }
+    return s;
+}
+
+// What a C or host function may do: its result may point where its arguments
+// do, and it stores nothing (calling it is `unsafe`).
+fn outside(pt: []mut *mut ast.Type, ret: *mut ast.Type) Sum {
+    let mut s = sum_new(pt.len);
+    if can_hold(ret) {
+        for i in 0..pt.len {
+            if (i < 64) and can_hold(pt[i]) {
+                s.ret[0] = s.ret[0] | bit(@int_cast(i32, i));
+            }
+        }
+        s.ret[1] = s.ret[0];
+        s.ret[2] = s.ret[0];
+        for i in 0..pt.len {
+            or_at(&mut s, (s.n * 6) + i, ALLF);
+        }
+    }
+    return s;
+}
+
+fn is_mem_free(f: *mut ast.Decl) bool {
+    if u.isnil(f.module) or u.notnil(f.owner) or not u.ends(f.module.path, "/mem.ax") {
+        return false;
+    }
+    if not u.str_eq(f.name, "free") and not u.str_eq(f.name, "destroy") and not u.str_eq(f.name, "realloc") {
+        return false;
+    }
+    return modl.is_library_module(f.module);
+}
+
+fn set_has(s: *Set, o: u32) bool {
+    for i in 0..s.v.len {
+        if s.v.get(i) == o {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn callee(e: *mut ast.Expr) *mut ast.Decl {
+    let mut f = ast.decl_of(e);
+    if u.isnil(f) and u.notnil(e.a) and ((e.a.kind == ast.E_IDENT) or (e.a.kind == ast.E_FIELD)) {
+        f = ast.decl_of(e.a);
+    }
+    if u.notnil(f) and (f.kind != ast.D_FN) and (f.kind != ast.D_HOST_FN) {
+        return u.nil.[ast.Decl]();
+    }
+    return f;
+}
+
+fn receiver(e: *mut ast.Expr) *mut ast.Expr {
+    let r = ast.b_of(e);
+    if u.notnil(r) {
+        return r;
+    }
+    if u.notnil(e.a) and (e.a.kind == ast.E_FIELD) {
+        return e.a.a;
+    }
+    return u.nil.[ast.Expr]();
+}
+
+// A call's summary and its arguments' origins, one set for each parameter.
+fn call_args(e: *mut ast.Expr, args: *mut u.List.[Set]) Sum {
+    let f = callee(e);
+    let list = ast.args_of(e);
+    let mut s = sum_new(0);
+    let mut np: usize = list.len;
+    let mut first: usize = 0;
+    if u.notnil(f) {
+        np = f.param_types.len;
+        if f.org_node > 0 {
+            s = g_sums.get(@int_cast(usize, f.org_node));
+            s.own = false;
+        } else {
+            s = outside(f.param_types, f.ret_type);
+        }
+        if is_mem_free(f) {
+            s.fl[0] = 1;
+            if not u.str_eq(f.name, "realloc") {
+                s.frd = 1;  // (a realloc that fails leaves its memory as it was)
+            }
+        }
+        if (f.self_kind != ast.SELF_NONE) and (list.len + 1 == np) {
+            first = 1;
+            let mut a = set();
+            let r = receiver(e);
+            if u.notnil(r) and u.notnil(r.ty) and (r.cat == ast.CAT_VALUE) {
+                let is_ptr = r.ty.kind == ast.TY_PTR;
+                if f.self_kind == ast.SELF_VALUE {
+                    if is_ptr {
+                        let mut p = set();
+                        defer p.v.deinit();
+                        org(r, &mut p);
+                        contents(&p, &mut a);
+                    } else {
+                        org(r, &mut a);
+                    }
+                } else if is_ptr {
+                    org(r, &mut a);
+                } else {
+                    place_base(r, &mut a);
+                }
+            }
+            args.push(a);
+        }
+    } else if u.notnil(e.a) and u.notnil(e.a.ty) and (e.a.ty.kind == ast.TY_FN) {
+        np = e.a.ty.params.len;
+        if e.a.ty.org_node > 0 {
+            s = g_sums.get(@int_cast(usize, e.a.ty.org_node));
+            s.own = false;
+        } else {
+            s = outside(e.a.ty.params, e.a.ty.ret);
+        }
+    } else {
+        return s;
+    }
+    for i in 0..list.len {
+        if first + i >= np {
+            break;
+        }
+        let mut a = set();
+        org(list.get(i), &mut a);
+        args.push(a);
+    }
+    return s;
+}
+
+// The origins of a call's result, which are asked for again by each call it is
+// an argument of: kept for a pass over the body.
+struct Memo {
+    key: usize,  // the call, and whether g_tgt
+    round: u32,
+    v: u.List.[u32],
+}
+
+const MEMO: usize = 4096;
+threadlocal let mut g_memo: u.List.[Memo] = u.List.[Memo].{ data: @ptr_from_int(*mut Memo, 0), len: 0, cap: 0 };
+threadlocal let mut g_round: u32 = 0;
+
+fn memo_key(e: *mut ast.Expr) usize {
+    if g_tgt {
+        return @int_from_ptr(e) | 1;
+    }
+    return @int_from_ptr(e);
+}
+
+// Where the call e is or goes in g_memo, or -1 (no place near its own).
+fn memo_slot(e: *mut ast.Expr) i64 {
+    let key = memo_key(e);
+    let mut h = ((key >> 4) ^ (key >> 15) ^ (key << 3)) & (MEMO - 1);
+    for i in @as(usize, 0)..8 {
+        _ = i;
+        let c = g_memo.at(h);
+        if (c.round != g_round) or (c.key == key) {
+            return @int_cast(i64, h);
+        }
+        h = (h + 1) & (MEMO - 1);
+    }
+    return -1;
+}
+
+// Where the pointers in e's value may point.
+fn org(e: *mut ast.Expr, out: *mut Set) void {
+    if u.isnil(e) or u.isnil(e.ty) or (e.cat != ast.CAT_VALUE) or not can_hold(e.ty) {
+        return;
+    }
+    let k = e.kind;
+    if k == ast.E_IDENT {
+        let l = ast.local_of(e);
+        if u.notnil(l) {
+            let v = slot(l);
+            g_vals_read.set(v, g_round);
+            let n = g_vals.at(v).len;
+            for j in 0..n {
+                put(out, g_vals.at(v).get(j));
+            }
+            put_heap(v, out);
+        }
+        return;
+    }
+    if k == ast.E_CONV {
+        if (e.ty.kind == ast.TY_SLICE) and u.notnil(e.a) and u.notnil(e.a.ty) and (e.a.ty.kind == ast.TY_ARRAY) {
+            place_base(e.a, out);
+        } else {
+            org(e.a, out);
+        }
+        return;
+    }
+    if k == ast.E_UNARY {
+        if ast.op_of(e) == lx.TK_AMP {
+            place_base(e.a, out);
+        }
+        return;
+    }
+    if k == ast.E_SLICE {
+        if ast.index_kind_of(e) == ast.IDX_ARRAY {
+            place_base(e.a, out);
+        } else {
+            org(e.a, out);
+        }
+        return;
+    }
+    if k == ast.E_FIELD {
+        let fk = ast.field_kind_of(e);
+        if fk == ast.FK_SLICE_PTR {
+            org(e.a, out);
+        } else if fk == ast.FK_STRUCT {
+            let mut p = set();
+            defer p.v.deinit();
+            org(e.a, &mut p);
+            if ast.self_mode_of(e) == ast.SELF_DEREF {
+                contents_of(&p, ast.index_of(e), out);
+            } else {
+                pick(&p, ast.index_of(e), out);
+            }
+        }
+        return;
+    }
+    if k == ast.E_DEREF {
+        let mut p = set();
+        defer p.v.deinit();
+        org(e.a, &mut p);
+        contents(&p, out);
+        return;
+    }
+    if k == ast.E_INDEX {
+        if ast.index_kind_of(e) == ast.IDX_ARRAY {
+            org(e.a, out);
+        } else {
+            let mut p = set();
+            defer p.v.deinit();
+            org(e.a, &mut p);
+            contents(&p, out);
+        }
+        return;
+    }
+    if k == ast.E_STRUCT_LIT {
+        if u.notnil(e.more) {
+            let mut d = u.nil.[ast.Decl]();
+            if e.ty.kind == ast.TY_STRUCT {
+                d = e.ty.decl;
+            }
+            for i in 0..e.more.inits.len {
+                let fi = e.more.inits.at_mut(i);
+                let mut p = set();
+                defer p.v.deinit();
+                org(fi.value, &mut p);
+                let mut f: i32 = ANY;
+                if u.notnil(d) {
+                    for j in 0..d.fields.len {
+                        if u.str_eq(d.fields.at(j).name, fi.name) {
+                            f = @int_cast(i32, j);
+                            break;
+                        }
+                    }
+                }
+                retag(&p, f, out);
+            }
+        }
+        return;
+    }
+    if (k == ast.E_CATCH) or (k == ast.E_ORELSE) {
+        org(e.a, out);
+        org(ast.handler_expr(e), out);
+        return;
+    }
+    if k == ast.E_BUILTIN {
+        if ast.builtin_of(e) == ast.BI_PTR_FROM_INT {
+            return;
+        }
+        if u.notnil(e.more) {
+            for i in 0..e.more.bargs.len {
+                org(e.more.bargs.at_mut(i).e, out);
+            }
+        }
+        return;
+    }
+    if k == ast.E_CALL {
+        if ast.call_kind_of(e) == ast.CALLK_VARIANT {
+            for a in ast.args_of(e).items() {
+                org(a, out);
+            }
+            return;
+        }
+        let m = memo_slot(e);
+        if (m >= 0) and (g_memo.at(@int_cast(usize, m)).round == g_round) {
+            let c = g_memo.at(@int_cast(usize, m));
+            for i in 0..c.v.len {
+                put(out, c.v.get(i));
+            }
+            return;
+        }
+        let mut args = u.List.[Set].empty();
+        defer free_args(&mut args);
+        let s = call_args(e, &mut args);
+        defer sum_free(&s);
+        let mut r = set();
+        defer r.v.deinit();
+        for i in 0..args.len {
+            if i >= 64 {
+                break;
+            }
+            let b = bit(@int_cast(i32, i));
+            for kk in @as(usize, 0)..3 {
+                if (s.ret[kk] & b) != 0 {
+                    if kk == 1 {
+                        level_fields(args.at(i), rf(&s, i), &mut r);
+                    } else {
+                        level(args.at(i), kk, &mut r);
+                    }
+                }
+            }
+        }
+        let mut ra = set();
+        defer ra.v.deinit();
+        retag(&r, ANY, &mut ra);
+        put_all(out, &ra);
+        // (the arguments' calls may have taken the slot)
+        let mi = memo_slot(e);
+        if mi >= 0 {
+            let c = g_memo.at_mut(@int_cast(usize, mi));
+            c.key = memo_key(e);
+            c.round = g_round;
+            c.v.len = 0;
+            for i in 0..ra.v.len {
+                c.v.push(ra.v.get(i));
+            }
+        }
+        return;
+    }
+    if (k == ast.E_OPT_SOME) or (k == ast.E_TRY) or (k == ast.E_ARRAY_REPEAT) {
+        org(e.a, out);
+        return;
+    }
+    if k == ast.E_ARRAY_LIT {
+        for a in ast.args_of(e).items() {
+            org(a, out);
+        }
+    }
+}
+
+// The pointers of o are stored in a global.
+// The parameters of o, and of what the heap memory in o reaches, in masks
+// by level.
+fn param_masks(o: *Set, m: *mut [3]u64) void {
+    let mut h = set();
+    defer h.v.deinit();
+    for i in 0..o.v.len {
+        let x = o.v.get(i);
+        if kind_of(x) == VIA {
+            h.v.push(x);
+        }
+    }
+    let mut all = set();
+    defer all.v.deinit();
+    put_all(&mut all, o);
+    if h.v.len > 0 {
+        reach(&h, &mut all);
+    }
+    for i in 0..all.v.len {
+        let x = all.v.get(i);
+        if (kind_of(x) == STOR) or (kind_of(x) == VIA) {
+            continue;
+        }
+        let p = pidx(local_of(x));
+        if p >= 0 {
+            m[kidx(kind_of(x))] = m[kidx(kind_of(x))] | bit(p);
+        }
+    }
+}
+
+fn to_global(o: *Set, sp: u.Span, by: []u8) void {
+    let mut r = set();
+    defer r.v.deinit();
+    reach(o, &mut r);
+    for i in 0..r.v.len {
+        let x = r.v.get(i);
+        if kind_of(x) == STOR {
+            if by.len == 0 {
+                escapes(sp, local_of(x), "this stores a pointer into ", " in a global");
+            } else {
+                escapes(sp, local_of(x), u.f1("'%s' may keep a pointer into ", by), " in a global");
+            }
+        }
+    }
+    let mut m: [3]u64 = [0, 0, 0];
+    param_masks(o, &mut m);
+    for kk in @as(usize, 0)..3 {
+        g_sums.at_mut(g_cur).esc[kk] = g_sums.at_mut(g_cur).esc[kk] | m[kk];
+    }
+}
+
+// The pointers of o are stored in the memory of t.
+fn store_set(t: *Set, o: *Set, sp: u.Span, by: []u8) void {
+    if o.v.len == 0 {
+        return;
+    }
+    let mut r = set();
+    defer r.v.deinit();
+    let mut m: [3]u64 = [0, 0, 0];
+    let mut have = false;
+    for i in 0..t.v.len {
+        let x = t.v.get(i);
+        if kind_of(x) == STOR {
+            add_val(local_of(x), o);
+            continue;
+        }
+        if kind_of(x) == VIA {
+            add_deep(local_of(x), o);
+            continue;
+        }
+        let p = pidx(local_of(x));
+        if not have {
+            have = true;
+            reach(o, &mut r);
+            param_masks(o, &mut m);
+        }
+        for j in 0..r.v.len {
+            let y = r.v.get(j);
+            if kind_of(y) == STOR {
+                let to = u.f1(" where the caller can reach it, through '%s'", g_locals.get(local_of(x)).name);
+                if by.len == 0 {
+                    escapes(sp, local_of(y), "this stores a pointer into ", to);
+                } else {
+                    escapes(sp, local_of(y), u.f1("'%s' may store a pointer into ", by), to);
+                }
+            }
+        }
+        if p < 0 {
+            continue;
+        }
+        let mut tl: usize = 1;
+        if kind_of(x) == DIR {
+            tl = 0;
+        }
+        for kk in @as(usize, 0)..3 {
+            let idx = @int_cast(usize, p) * 6 + tl * 3 + kk;
+            let old = g_sums.at(g_cur).st.get(idx);
+            let new = old | (m[kk] & ~bit(p));
+            if new != old {
+                g_sums.at_mut(g_cur).st.set(idx, new);
+            }
+        }
+    }
+}
+
+fn store(place: *mut ast.Expr, o: *Set, sp: u.Span) void {
+    if u.isnil(place) or (o.v.len == 0) {
+        return;
+    }
+    if root_global(place) {
+        to_global(o, sp, "");
+        return;
+    }
+    let mut t = set();
+    defer t.v.deinit();
+    g_tgt = true;
+    place_base(place, &mut t);
+    g_tgt = false;
+    let f = top_field(place);
+    if f == WHOLE {
+        store_set(&t, o, sp, "");
+    } else {
+        let mut of = set();
+        defer of.v.deinit();
+        retag(o, f, &mut of);
+        store_set(&t, &of, sp, "");
+    }
+}
+
+fn returned(e: *mut ast.Expr) void {
+    let mut o = set();
+    defer o.v.deinit();
+    org(e, &mut o);
+    let mut r = set();
+    defer r.v.deinit();
+    reach(&o, &mut r);
+    for i in 0..r.v.len {
+        let x = r.v.get(i);
+        if kind_of(x) == STOR {
+            escapes(e.span, local_of(x), "this may point into ", ", whose storage ends when the function returns");
+        }
+    }
+    let mut m: [3]u64 = [0, 0, 0];
+    param_masks(&o, &mut m);
+    let me = g_sums.at_mut(g_cur);
+    for kk in @as(usize, 0)..3 {
+        me.ret[kk] = me.ret[kk] | m[kk];
+    }
+    for i in 0..r.v.len {
+        let x = r.v.get(i);
+        if kind_of(x) == DEEP {
+            let p = pidx(local_of(x));
+            if p >= 0 {
+                or_at(me, (me.n * 6) + @int_cast(usize, p), field_mask(local_of(x)));
+            }
+        }
+    }
+}
+
+// What a call stores and keeps.
+fn call_done(e: *mut ast.Expr) void {
+    if ast.call_kind_of(e) == ast.CALLK_VARIANT {
+        return;
+    }
+    let mut args = u.List.[Set].empty();
+    defer free_args(&mut args);
+    g_tgt = true;
+    let s = call_args(e, &mut args);
+    g_tgt = false;
+    defer sum_free(&s);
+    let f = callee(e);
+    let mut name: []u8 = "the function called";
+    if u.notnil(f) {
+        name = f.name;
+    }
+    for i in 0..args.len {
+        if (i >= 64) or (i >= s.n) {
+            break;
+        }
+        let b = bit(@int_cast(i32, i));
+        for kk in @as(usize, 0)..3 {
+            if (s.fl[kk] & b) == 0 {
+                continue;
+            }
+            let mut c = set();
+            defer c.v.deinit();
+            if kk == 1 {
+                level_fields(args.at(i), ff(&s, i), &mut c);
+            } else {
+                level(args.at(i), kk, &mut c);
+            }
+            for j in 0..c.v.len {
+                let x = c.v.get(j);
+                if (kind_of(x) == STOR) or (kind_of(x) == VIA) {
+                    continue;
+                }
+                let v = local_of(x);
+                let p = pidx(v);
+                if p < 0 {
+                    continue;
+                }
+                let me = g_sums.at_mut(g_cur);
+                let lv = kidx(kind_of(x));
+                me.fl[lv] = me.fl[lv] | bit(p);
+                if lv == 1 {
+                    or_at(me, (me.n * 7) + @int_cast(usize, p), field_mask(v));
+                }
+                if (lv == 0) and (kk == 0) and ((s.frd & b) != 0) {
+                    me.frd = me.frd | bit(p);
+                }
+            }
+        }
+        for kk in @as(usize, 0)..3 {
+            if ((s.esc[kk] & b) != 0) and (args.at(i).v.len > 0) {
+                let mut c = set();
+                defer c.v.deinit();
+                level(args.at(i), kk, &mut c);
+                to_global(&c, e.span, name);
+            }
+        }
+        if args.at(i).v.len == 0 {
+            continue;
+        }
+        for tl in @as(usize, 0)..2 {
+            let mut o = set();
+            defer o.v.deinit();
+            for kk in @as(usize, 0)..3 {
+                let mask = s.st.get(i * 6 + tl * 3 + kk);
+                if mask == 0 {
+                    continue;
+                }
+                for j in 0..args.len {
+                    if j >= 64 {
+                        break;
+                    }
+                    if (mask & bit(@int_cast(i32, j))) != 0 {
+                        level(args.at(j), kk, &mut o);
+                    }
+                }
+            }
+            if o.v.len == 0 {
+                continue;
+            }
+            let mut oa = set();
+            defer oa.v.deinit();
+            retag(&o, ANY, &mut oa);
+            if tl == 0 {
+                store_set(args.at(i), &oa, e.span, name);
+            } else {
+                // (deeper: what the argument's own parameters reach, and
+                // the locals and heap memory one load from the rest)
+                let mut tg = set();
+                defer tg.v.deinit();
+                g_tgt = true;
+                for j in 0..args.at(i).v.len {
+                    let x = args.at(i).v.get(j);
+                    let mut one = set();
+                    defer one.v.deinit();
+                    one.v.push(x);
+                    let mut c1 = set();
+                    defer c1.v.deinit();
+                    contents(&one, &mut c1);
+                    for q in 0..c1.v.len {
+                        let y = c1.v.get(q);
+                        if ((kind_of(x) != STOR) and (kind_of(x) != VIA)) or (kind_of(y) == STOR) or
+                           (kind_of(y) == VIA) {
+                            put(&mut tg, org_of(kind_of(y), y >> 9, ANY));
+                        }
+                    }
+                }
+                g_tgt = false;
+                store_set(&tg, &oa, e.span, name);
+            }
+        }
+    }
+}
+
+fn ex(e: *mut ast.Expr) void {
+    if u.isnil(e) {
+        return;
+    }
+    let k = e.kind;
+    if (k == ast.E_IDENT) or (k == ast.E_INT) or (k == ast.E_STRING) or (k == ast.E_BOOL) or (k == ast.E_FLOAT) {
+        return;
+    }
+    if k == ast.E_BUILTIN {
+        if u.notnil(e.more) {
+            for i in 0..e.more.bargs.len {
+                ex(e.more.bargs.at_mut(i).e);
+            }
+        }
+        return;
+    }
+    if k == ast.E_STRUCT_LIT {
+        ex(e.a);
+        if u.notnil(e.more) {
+            for i in 0..e.more.inits.len {
+                ex(e.more.inits.at_mut(i).value);
+            }
+        }
+        return;
+    }
+    if (k == ast.E_CATCH) or (k == ast.E_ORELSE) {
+        ex(e.a);
+        ex(ast.handler_expr(e));
+        stmt(ast.handler_block(e));
+        if k == ast.E_CATCH {
+            match ast.more(e).handler {
+                .Return(h) => {
+                    if u.notnil(h) {
+                        returned(h);
+                    }
+                }
+                else => {}
+            }
+        }
+        return;
+    }
+    if k == ast.E_CALL {
+        ex(e.a);
+        let r = ast.b_of(e);
+        if (r != e.a) and (u.isnil(e.a) or (r != e.a.a)) {
+            ex(r);
+        }
+        for a in ast.args_of(e).items() {
+            ex(a);
+        }
+        call_done(e);
+        return;
+    }
+    ex(e.a);
+    let b = ast.b_of(e);
+    if b != e.a {
+        ex(b);  // (a method's receiver is both: twice is exponential in a chain of calls)
+    }
+    ex(ast.c_of(e));
+    for a in ast.args_of(e).items() {
+        ex(a);
+    }
+}
+
+fn stmt(s: *mut ast.Stmt) void {
+    if u.isnil(s) {
+        return;
+    }
+    let k = s.kind;
+    if k == ast.S_LET {
+        ex(s.e);
+        if u.notnil(s.local) and not s.undef {
+            let mut o = set();
+            defer o.v.deinit();
+            org(s.e, &mut o);
+            add_val(slot(s.local), &o);
+        }
+        return;
+    }
+    if k == ast.S_ASSIGN {
+        ex(s.e);
+        ex(s.e2);
+        if s.op == lx.TK_EQ {
+            let mut o = set();
+            defer o.v.deinit();
+            org(s.e2, &mut o);
+            store(s.e, &o, s.span);
+        }
+        return;
+    }
+    if k == ast.S_RETURN {
+        ex(s.e);
+        if u.notnil(s.e) {
+            returned(s.e);
+        }
+        return;
+    }
+    if k == ast.S_FOR {
+        ex(s.e);
+        ex(s.e2);
+        if u.notnil(s.local) and u.notnil(s.e) and u.notnil(s.e.ty) and can_hold(s.local.ty) {
+            let mut o = set();
+            defer o.v.deinit();
+            let by_ref = u.notnil(s.more) and s.more.ref_iter;
+            if s.e.ty.kind == ast.TY_ARRAY {
+                if by_ref {
+                    place_base(s.e, &mut o);
+                } else {
+                    org(s.e, &mut o);
+                }
+            } else {
+                let mut p = set();
+                defer p.v.deinit();
+                org(s.e, &mut p);
+                if by_ref {
+                    put_all(&mut o, &p);
+                } else {
+                    contents(&p, &mut o);
+                }
+            }
+            add_val(slot(s.local), &o);
+        }
+        stmt(s.body);
+        return;
+    }
+    if k == ast.S_MATCH {
+        ex(s.e);
+        if u.notnil(s.more) {
+            for i in 0..s.more.arms.len {
+                let a = s.more.arms.at_mut(i);
+                if u.notnil(a.bind_local) and can_hold(a.bind_local.ty) {
+                    let mut o = set();
+                    defer o.v.deinit();
+                    org(s.e, &mut o);
+                    if u.notnil(s.e) and u.notnil(s.e.ty) and (s.e.ty.kind == ast.TY_PTR) {
+                        let mut oc = set();
+                        defer oc.v.deinit();
+                        put_all(&mut oc, &o);
+                        contents(&oc, &mut o);
+                    }
+                    add_val(slot(a.bind_local), &o);
+                }
+                if not a.alt {
+                    stmt(a.body);
+                }
+            }
+        }
+        return;
+    }
+    ex(s.e);
+    ex(s.e2);
+    stmt(s.body);
+    stmt(s.els);
+    for st in s.stmts.items() {
+        stmt(st);
+    }
+}
+
+// One pass over g_fn's body.
+fn pass(d: *mut ast.Decl) void {
+    g_round += 1;
+    stmt(d.body);
+}
+
+fn same_sum(a: *Sum, st: *u.List.[u64], b: *Sum) bool {
+    for kk in @as(usize, 0)..3 {
+        if (a.ret[kk] != b.ret[kk]) or (a.esc[kk] != b.esc[kk]) {
+            return false;
+        }
+    }
+    if (a.frd != b.frd) or (a.fl[0] != b.fl[0]) or (a.fl[1] != b.fl[1]) or (a.fl[2] != b.fl[2]) {
+        return false;
+    }
+    for i in 0..b.st.len {
+        if st.get(i) != b.st.get(i) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The function of node n: whether its summary changed. A pointer that escapes
+// is reported if last (the summaries of what it calls are final).
+fn check_fn(n: usize, last: bool) bool {
+    let d = g_nodes.at_mut(n).d;
+    if u.isnil(d) {
+        let was = g_sums.get(n);
+        let mut st = was.st.copy();
+        defer st.deinit();
+        for c in g_nodes.at(n).calls.items() {
+            let o = g_sums.get(@as(usize, c));
+            join(g_sums.at_mut(n), &o);
+        }
+        return not same_sum(&was, &st, g_sums.at(n));
+    }
+    // (with a set for each local's heap memory, a long function of many locals
+    // that hold pointers takes long; one for all of them, which is no less
+    // than it, does if nothing escapes then)
+    if d.locals.len > COARSE {
+        let before = g_sums.get(n);
+        let mut st = before.st.copy();
+        defer st.deinit();
+        g_coarse = true;
+        solve(n);
+        g_coarse = false;
+        if not g_found {
+            return not same_sum(&before, &st, g_sums.at(n));
+        }
+        // (what the coarse pass added to the summary is taken back)
+        let s = g_sums.at_mut(n);
+        s.ret = before.ret;
+        s.esc = before.esc;
+        s.fl = before.fl;
+        s.frd = before.frd;
+        for i in 0..st.len {
+            s.st.set(i, st.get(i));
+        }
+    }
+    let before = g_sums.get(n);
+    let mut st = before.st.copy();
+    defer st.deinit();
+    solve(n);
+    if last and g_found and u.notnil(d.module) and (g_all or not modl.is_library_module(d.module)) {
+        g_report = true;
+        pass(d);
+        g_report = false;
+    }
+    return not same_sum(&before, &st, g_sums.at(n));
+}
+
+const COARSE: usize = 40;
+threadlocal let mut g_coarse: bool = false;
+
+// The sets and the summary of node n's function, from what the summary is.
+fn solve(n: usize) void {
+    let d = g_nodes.at_mut(n).d;
+    g_fn = d;
+    g_cur = n;
+    g_gen += 1;
+    g_nslots = 0;
+    if g_coarse {
+        _ = new_slot(u.nil.[ast.Local]());
+    }
+    for i in 0..d.params.len {
+        let l = d.params.at_mut(i).local;
+        if u.notnil(l) and can_hold(l.ty) {
+            let s = slot(l);
+            let mut o = set();
+            defer o.v.deinit();
+            put(&mut o, org_of(DIR, @int_cast(u32, s), ANY));
+            add_val(s, &o);
+        }
+    }
+    g_found = false;
+    loop {
+        g_changed = false;
+        pass(d);
+        if not g_changed {
+            break;
+        }
+    }
+}
+
+/// Whether to report in std and lib too (to look for errors there).
+pub threadlocal let mut g_all: bool = false;
+
+// The node of function f, added if it is new; 0 if it has no body.
+fn node(f: *mut ast.Decl) u32 {
+    if u.isnil(f) or (f.kind != ast.D_FN) or u.isnil(f.body) or f.poisoned {
+        return 0;
+    }
+    if f.org_node == 0 {
+        f.org_node = @int_cast(i32, g_nodes.len);
+        g_nodes.push(Node.{ d: f, ty: u.nil.[ast.Type](), calls: u.List.[u32].empty(), low: 0, order: 0, on: false,
+                            next: 0 });
+        g_sums.push(sum_new(f.param_types.len));
+    }
+    return @int_cast(u32, f.org_node);
+}
+
+// Whether a function of type a may be called through a value of type b: their
+// parameters are the same, or are of a generic function's types. (A result's
+// error set may be widened: spec §3.8.)
+fn may_be(a: *mut ast.Type, b: *mut ast.Type) bool {
+    if u.isnil(a) or (a.kind != ast.TY_FN) or (a.params.len != b.params.len) {
+        return false;
+    }
+    for i in 0..a.params.len {
+        let p = a.params[i];
+        let q = b.params[i];
+        if (p != q) and not p.has_params and not q.has_params {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The node of the calls through values of type t: of the functions that are
+// used as values somewhere, those it may be. (A value made in another way is
+// made in `unsafe`.)
+fn node_of_type(t: *mut ast.Type) u32 {
+    if t.org_node == 0 {
+        t.org_node = @int_cast(i32, g_nodes.len);
+        g_nodes.push(Node.{ d: u.nil.[ast.Decl](), ty: t, calls: u.List.[u32].empty(), low: 0, order: 0, on: false,
+                            next: 0 });
+        g_sums.push(sum_new(t.params.len));
+        let n = @int_cast(usize, t.org_node);
+        for f in sema.g_fn_values.items() {
+            if may_be(f.ty, t) {
+                let c = node(f);
+                if c > 0 {
+                    g_nodes.at_mut(n).calls.push(c);
+                } else {
+                    let o = outside(t.params, t.ret);
+                    join(g_sums.at_mut(n), &o);
+                    sum_free(&o);
+                }
+            }
+        }
+    }
+    return @int_cast(u32, t.org_node);
+}
+
+// s, with what o may do.
+fn join(s: *mut Sum, o: *Sum) void {
+    for kk in @as(usize, 0)..3 {
+        s.ret[kk] = s.ret[kk] | o.ret[kk];
+        s.esc[kk] = s.esc[kk] | o.esc[kk];
+    }
+    s.frd = s.frd | o.frd;
+    for kk in @as(usize, 0)..3 {
+        s.fl[kk] = s.fl[kk] | o.fl[kk];
+    }
+    for i in 0..s.st.len {
+        s.st.set(i, s.st.get(i) | o.st.get(i));
+    }
+}
+
+// The functions e calls, to n's.
+fn calls_e(n: usize, e: *mut ast.Expr) void {
+    if u.isnil(e) {
+        return;
+    }
+    let k = e.kind;
+    if (k == ast.E_IDENT) or (k == ast.E_INT) or (k == ast.E_STRING) or (k == ast.E_BOOL) or (k == ast.E_FLOAT) {
+        return;
+    }
+    if (k == ast.E_CALL) and (ast.call_kind_of(e) != ast.CALLK_VARIANT) {
+        let f = callee(e);
+        let mut c = node(f);
+        if u.isnil(f) and u.notnil(e.a) and u.notnil(e.a.ty) and (e.a.ty.kind == ast.TY_FN) {
+            c = node_of_type(e.a.ty);
+        }
+        if c > 0 {
+            g_nodes.at_mut(n).calls.push(c);
+        }
+    }
+    calls_e(n, e.a);
+    if k == ast.E_BUILTIN {
+        if u.notnil(e.more) {
+            for i in 0..e.more.bargs.len {
+                calls_e(n, e.more.bargs.at_mut(i).e);
+            }
+        }
+        return;
+    }
+    if k == ast.E_STRUCT_LIT {
+        if u.notnil(e.more) {
+            for i in 0..e.more.inits.len {
+                calls_e(n, e.more.inits.at_mut(i).value);
+            }
+        }
+        return;
+    }
+    if (k == ast.E_CATCH) or (k == ast.E_ORELSE) {
+        calls_e(n, ast.handler_expr(e));
+        calls_s(n, ast.handler_block(e));
+        if k == ast.E_CATCH {
+            match ast.more(e).handler {
+                .Return(h) => { calls_e(n, h); }
+                else => {}
+            }
+        }
+        return;
+    }
+    let b = ast.b_of(e);
+    if (b != e.a) and (u.isnil(e.a) or (b != e.a.a)) {
+        calls_e(n, b);
+    }
+    if k != ast.E_CALL {
+        calls_e(n, ast.c_of(e));
+    }
+    for a in ast.args_of(e).items() {
+        calls_e(n, a);
+    }
+}
+
+fn calls_s(n: usize, s: *mut ast.Stmt) void {
+    if u.isnil(s) {
+        return;
+    }
+    calls_e(n, s.e);
+    calls_e(n, s.e2);
+    calls_s(n, s.body);
+    calls_s(n, s.els);
+    for x in s.stmts.items() {
+        calls_s(n, x);
+    }
+    if (s.kind == ast.S_MATCH) and u.notnil(s.more) {
+        for i in 0..s.more.arms.len {
+            if not s.more.arms.at(i).alt {
+                calls_s(n, s.more.arms.at_mut(i).body);
+            }
+        }
+    }
+}
+
+// The strongly connected component of the call graph on top of the stack,
+// down to node n: its callees are done.
+fn component(stack: *mut u.List.[u32], n: u32) void {
+    let mut first = stack.len;
+    loop {
+        first -= 1;
+        let x = stack.get(first);
+        g_nodes.at_mut(@as(usize, x)).on = false;
+        if x == n {
+            break;
+        }
+    }
+    let one = first + 1 == stack.len;
+    if one {
+        let mut again = false;
+        let nd = g_nodes.at(@as(usize, n));
+        for c in nd.calls.items() {
+            again = again or (c == n);
+        }
+        if again {
+            while check_fn(@as(usize, n), false) {}
+        }
+    } else {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for i in first..stack.len {
+                if check_fn(@as(usize, stack.get(i)), false) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    for i in first..stack.len {
+        _ = check_fn(@as(usize, stack.get(i)), true);
+    }
+    stack.len = first;
+}
+
+/// E0710 for the program: called once it checks without an error.
+pub fn check_program() void {
+    g_nodes = u.List.[Node].empty();
+    g_sums = u.List.[Sum].empty();
+    g_nodes.push(Node.{ d: u.nil.[ast.Decl](), ty: u.nil.[ast.Type](), calls: u.List.[u32].empty(), low: 0, order: 0,
+                        on: false, next: 0 });
+    g_sums.push(sum_new(0));
+    if g_memo.len == 0 {
+        for i in 0..MEMO {
+            _ = i;
+            g_memo.push(Memo.{ key: 0, round: 0, v: u.List.[u32].empty() });
+        }
+    }
+    for m in modl.g_prog.modules.items() {
+        if not g_all and modl.is_library_module(m) and not modl.own_module(m) {
+            continue;
+        }
+        for d in m.decls.items() {
+            _ = node(d);
+            for md in d.methods.items() {
+                _ = node(md);
+            }
+        }
+    }
+    let mut stack = u.List.[u32].empty();
+    let mut path = u.List.[u32].empty();
+    let mut order: u32 = 0;
+    let mut root: usize = 1;
+    // (g_nodes grows as bodies are walked)
+    while root < g_nodes.len {
+        if g_nodes.at(root).order == 0 {
+            path.push(@int_cast(u32, root));
+        }
+        while path.len > 0 {
+            let v = path.get(path.len - 1);
+            let vi = @as(usize, v);
+            if g_nodes.at(vi).order == 0 {
+                order += 1;
+                let nd = g_nodes.at_mut(vi);
+                nd.order = order;
+                nd.low = order;
+                nd.on = true;
+                stack.push(v);
+                if u.notnil(nd.d) {
+                    calls_s(vi, nd.d.body);
+                }
+            }
+            let nd = g_nodes.at_mut(vi);
+            if nd.next < nd.calls.len {
+                let w = nd.calls.get(nd.next);
+                nd.next += 1;
+                let wn = g_nodes.at(@as(usize, w));
+                if wn.order == 0 {
+                    path.push(w);
+                } else if wn.on and (wn.order < nd.low) {
+                    nd.low = wn.order;
+                }
+                continue;
+            }
+            path.len -= 1;
+            let low = nd.low;
+            if low == nd.order {
+                component(&mut stack, v);
+            }
+            if path.len > 0 {
+                let up = g_nodes.at_mut(@as(usize, path.get(path.len - 1)));
+                if low < up.low {
+                    up.low = low;
+                }
+            }
+        }
+        root += 1;
+    }
+}
+
+/// For lifetime.ax: what the call e does with its argument i (a method's
+/// receiver first, if has_receiver).
+pub struct ArgUse {
+    pub from: u64,      // the fields of what it points at whose memory the result may point into
+    pub freed: u64,     // those whose memory may be freed or moved
+    pub is_free: bool,  // it is freed itself
+}
+
+pub fn has_receiver(e: *mut ast.Expr) bool {
+    let f = callee(e);
+    return u.notnil(f) and (f.self_kind != ast.SELF_NONE) and (ast.args_of(e).len + 1 == f.param_types.len);
+}
+
+pub fn arg_use(e: *mut ast.Expr, i: usize) ArgUse {
+    let mut r = ArgUse.{ from: 0, freed: 0, is_free: false };
+    if ast.call_kind_of(e) == ast.CALLK_VARIANT {
+        return r;
+    }
+    let f = callee(e);
+    let mut n: i32 = 0;
+    if u.notnil(f) {
+        n = f.org_node;
+    } else if u.notnil(e.a) and u.notnil(e.a.ty) and (e.a.ty.kind == ast.TY_FN) {
+        n = e.a.ty.org_node;
+    }
+    if n <= 0 {
+        return r;
+    }
+    let s = g_sums.at(@int_cast(usize, n));
+    if (i >= s.n) or (i >= 64) {
+        return r;
+    }
+    let b = bit(@int_cast(i32, i));
+    if (s.ret[0] & b) != 0 {
+        r.from = ALLF;
+    } else if (s.ret[1] & b) != 0 {
+        r.from = rf(s, i);  // (not a pointer that is an element of what it owns)
+    }
+    r.is_free = (s.frd & b) != 0;
+    if (s.fl[0] & b) != 0 {
+        r.freed = ALLF;
+    } else if (s.fl[1] & b) != 0 {
+        r.freed = ff(s, i);
+        if (s.fl[2] & b) != 0 {
+            r.freed = ALLF;  // (all it owns: a slice kept beside a list of the same is freed too)
+        }
+    }
+    return r;
+}

@@ -1,30 +1,33 @@
 // =============================================================================
-// lifetime.ax - W0711 (on by default; --no-warn=W0711): a local slice or
-// pointer used after the memory it points into was freed, or may have moved,
-// in the two plain shapes one function shows by itself (spec §16.3):
-//   - it was passed to mem.free (or mem.destroy);
-//   - it came from a container through a *Self method (or from a function
-//     given &container), and since then a *mut Self method was called on the
-//     same container (or the container was given as &mut).
-// A heuristic, run after checking over each function's statements in
-// order: a branch that falls through carries what it freed on, a loop's body
-// is walked once, and a defer is not followed. It has false positives (a
-// *mut Self method that does not move the buffer, such as a set) and misses
-// what goes through another variable, a field or another function.
+// lifetime.ax - E0711: a local slice or pointer used after the memory it
+// points into was freed, or may have moved (spec §12.1). It was given to a
+// function that frees it, or it came from a container that was since given to
+// a function that frees or moves its memory. In std and lib, and with
+// --allow-unmarked, it is a warning, W0711 (--no-warn=W0711).
+//
+// It runs after checking, over each function's statements in order: a branch
+// that falls through carries what it freed on, a loop's body is walked again
+// with what its end left, and a defer is not followed. origins.ax says what
+// the functions called do (without it, a *mut Self method is taken to move
+// memory). It misses what goes through a field, a global or another thread.
 // =============================================================================
 import "ast.ax" as ast;
 import "diag.ax" as dg;
 import "lexer.ax" as lx;
 import "modload.ax" as modl;
+import "origins.ax" as org;
+import "sema.ax" as sema;
+import "types.ax" as ty;
 import "util.ax" as u;
 
 // A local whose memory was freed, or may have moved, at `at`.
 struct Stale {
     l: *mut ast.Local,
     at: u.Span,
-    freed: bool,  // passed to std/mem (else its container changed)
-    what: []u8,   // the call: "mem.free", "v.push takes *mut Self"
-    whose: []u8,  // the container ("v", "self.items"), when not freed
+    freed: bool,    // passed to std/mem (else its container changed)
+    what: []u8,     // the call: "mem.free", "v.push takes *mut Self"
+    whose: []u8,    // the container ("v", "self.items"), when not freed
+    payload: bool,  // that is a union, which was overwritten
 }
 
 // A local slice or pointer that came from the container root.path.
@@ -32,10 +35,15 @@ struct Derived {
     l: *mut ast.Local,
     root: *mut ast.Local,
     path: []u8,
+    fields: u64,    // into the memory of these fields of it
+    payload: bool,  // rather, into the payload of the union root.path is
 }
 
 let mut g_stale: u.List.[Stale] = u.List.[Stale].{ data: @ptr_from_int(*mut Stale, 0), len: 0, cap: 0 };
 let mut g_derived: u.List.[Derived] = u.List.[Derived].{ data: @ptr_from_int(*mut Derived, 0), len: 0, cap: 0 };
+/// Whether origins.ax's summaries of functions are there to follow calls with.
+pub let mut g_origins: bool = false;
+let mut g_errors: bool = false;  // in a module where they are errors
 let mut g_reported: u.List.[Stale] = u.List.[Stale].{ data: @ptr_from_int(*mut Stale, 0), len: 0, cap: 0 };
 
 fn is_ref(t: *mut ast.Type) bool {
@@ -206,6 +214,8 @@ fn derive(l: *mut ast.Local, init: *mut ast.Expr) void {
     }
     let mut path: []u8 = "";
     let mut root = u.nil.[ast.Local]();
+    let mut fields: u64 = org.ALLF;
+    let mut payload = false;
     if e.kind == ast.E_IDENT {
         // a copy of one that came from a container comes from it too
         let src = ast.local_of(e);
@@ -214,7 +224,60 @@ fn derive(l: *mut ast.Local, init: *mut ast.Expr) void {
             if d.l == src {
                 root = d.root;
                 path = d.path;
+                fields = d.fields;
+                payload = d.payload;
                 break;
+            }
+        }
+    } else if (e.kind == ast.E_UNARY) and (ast.op_of(e) == lx.TK_AMP) {
+        // (the address of a part of a union's payload)
+        let mut inner: []u8 = "";
+        let src = place_of(e.a, &mut inner);
+        for i in 0..g_derived.len {
+            let d = g_derived.get(i);
+            if (d.l == src) and d.payload {
+                root = d.root;
+                path = d.path;
+                payload = true;
+                break;
+            }
+        }
+    } else if (e.kind == ast.E_CALL) and g_origins {
+        let mut i: usize = 0;
+        if org.has_receiver(e) {
+            fields = org.arg_use(e, 0).from;
+            if fields != 0 {
+                root = path_of(receiver(e), &mut path);
+            }
+            i = 1;
+        }
+        for a0 in ast.args_of(e).items() {
+            if u.notnil(root) {
+                break;
+            }
+            let a = strip(a0);
+            fields = org.arg_use(e, i).from;
+            i += 1;
+            if fields == 0 {
+                continue;
+            }
+            if (a.kind == ast.E_UNARY) and (ast.op_of(a) == lx.TK_AMP) {
+                root = path_of(a.a, &mut path);
+            } else if a.kind == ast.E_IDENT {
+                let src = ast.local_of(a);
+                for j in 0..g_derived.len {
+                    let d = g_derived.get(j);
+                    if (d.l == src) and (not d.payload or (fields == org.ALLF)) {
+                        root = d.root;
+                        path = d.path;
+                        fields = d.fields;
+                        payload = d.payload;
+                        break;
+                    }
+                }
+                if u.isnil(root) and u.notnil(src) and (src.ty.kind == ast.TY_PTR) {
+                    root = src;  // (what a pointer that is a parameter, say, points at)
+                }
             }
         }
     } else if e.kind == ast.E_CALL {
@@ -233,21 +296,138 @@ fn derive(l: *mut ast.Local, init: *mut ast.Expr) void {
             }
         }
     }
-    if u.notnil(root) and (root != l) {
-        g_derived.push(Derived.{ l: l, root: root, path: path });
+    // (one taken in unsafe is the program's to answer for)
+    if u.notnil(root) and (root != l) and not sema.in_unsafe(e.span) {
+        g_derived.push(Derived.{ l: l, root: root, path: path, fields: fields, payload: payload });
     }
 }
 
-// The container root.path changed at call e: what came from it may point
-// into memory that moved.
-fn changed(root: *mut ast.Local, path: []u8, e: *mut ast.Expr, what: []u8) void {
+// The fields of the place root.path that the place root.longer is in, if it is
+// in it.
+fn fields_of(root: *mut ast.Local, path: []u8, longer: []u8) u64 {
+    if u.str_eq(path, longer) {
+        return org.ALLF;
+    }
+    if not u.starts(longer, path) or (longer[path.len] != '.') {
+        return 0;
+    }
+    // the type of root.path
+    let mut t = root.ty;
+    let mut i: usize = 0;
+    loop {
+        while u.notnil(t) and (t.kind == ast.TY_PTR) {
+            t = t.elem;
+        }
+        if u.isnil(t) or (t.kind != ast.TY_STRUCT) {
+            return org.ALLF;
+        }
+        let mut j = i + 1;
+        while (j < longer.len) and (longer[j] != '.') {
+            j += 1;
+        }
+        let mut k: usize = 0;
+        while (k < t.decl.fields.len) and not u.str_eq(t.decl.fields.at(k).name, longer[i + 1..j]) {
+            k += 1;
+        }
+        if k >= t.decl.fields.len {
+            return org.ALLF;
+        }
+        if i == path.len {
+            if k >= 60 {
+                return org.ALLF;
+            }
+            return @as(u64, 1) << @int_cast(u32, k);
+        }
+        t = ty.type_field(t, k);
+        i = j;
+    }
+}
+
+// The memory of these fields of the container root.path changed at call e:
+// what came from it may point into memory that moved.
+fn changed(root: *mut ast.Local, path: []u8, fields: u64, e: *mut ast.Expr, what: []u8) void {
     if u.isnil(root) {
         return;
     }
     for i in 0..g_derived.len {
         let d = g_derived.get(i);
-        if (d.root == root) and u.str_eq(d.path, path) {
-            make_stale(Stale.{ l: d.l, at: e.span, freed: false, what: what, whose: u.cat2(root.name, path) });
+        if (d.root != root) or d.payload {
+            continue;
+        }
+        let mut both = d.fields & fields;
+        if d.path.len > path.len {
+            both = fields & fields_of(root, path, d.path);
+        } else if d.path.len < path.len {
+            both = d.fields & fields_of(root, d.path, path);
+        } else if not u.str_eq(d.path, path) {
+            both = 0;
+        }
+        if both != 0 {
+            make_stale(Stale.{ l: d.l, at: e.span, freed: false, what: what, whose: u.cat2(root.name, path),
+                               payload: false });
+        }
+    }
+}
+
+// The place e names, as path_of, but through elements of arrays and slices
+// too ("xs[]": any of them).
+fn place_of(e: *mut ast.Expr, path: *mut []u8) *mut ast.Local {
+    if u.isnil(e) {
+        return u.nil.[ast.Local]();
+    }
+    if e.kind == ast.E_IDENT {
+        path.* = "";
+        return ast.local_of(e);
+    }
+    if e.kind == ast.E_DEREF {
+        return place_of(e.a, path);
+    }
+    let root = place_of(e.a, path);
+    if e.kind == ast.E_INDEX {
+        path.* = u.cat2(path.*, "[]");
+        return root;
+    }
+    if (e.kind == ast.E_FIELD) and (ast.field_kind_of(e) == ast.FK_STRUCT) {
+        path.* = u.f2("%s.%s", path.*, e.name);
+        return root;
+    }
+    return u.nil.[ast.Local]();
+}
+
+// l is what an arm binds of e: if e is a pointer to a union, a pointer to its
+// payload, good until the union is overwritten.
+fn bind(l: *mut ast.Local, e0: *mut ast.Expr) void {
+    let e = strip(e0);
+    if u.isnil(l) or u.isnil(e) or not is_ref(l.ty) or u.isnil(e.ty) or (e.ty.kind != ast.TY_PTR) or
+       (e.ty.elem.kind != ast.TY_UNION) or sema.in_unsafe(e.span) {
+        return;
+    }
+    let mut path: []u8 = "";
+    let mut root = u.nil.[ast.Local]();
+    if (e.kind == ast.E_UNARY) and (ast.op_of(e) == lx.TK_AMP) {
+        root = place_of(e.a, &mut path);
+    } else {
+        root = place_of(e, &mut path);
+    }
+    if u.notnil(root) {
+        g_derived.push(Derived.{ l: l, root: root, path: path, fields: 0, payload: true });
+    }
+}
+
+// The place `to` may have been written at sp: pointers to the payloads of the
+// unions in it may point at something else now.
+fn overwritten(to: *mut ast.Expr, sp: u.Span, what: []u8) void {
+    let mut path: []u8 = "";
+    let root = place_of(to, &mut path);
+    if u.isnil(root) {
+        return;
+    }
+    for i in 0..g_derived.len {
+        let d = g_derived.get(i);
+        if d.payload and (d.root == root) and u.starts(d.path, path) and
+           ((d.path.len == path.len) or (d.path[path.len] == '.') or (d.path[path.len] == '[')) {
+            make_stale(Stale.{ l: d.l, at: sp, freed: false, what: what, whose: u.cat2(root.name, d.path),
+                               payload: true });
         }
     }
 }
@@ -263,7 +443,56 @@ fn call_done(e: *mut ast.Expr) void {
         if args.len > 0 {
             let l = ref_local(args.get(0));
             if u.notnil(l) {
-                make_stale(Stale.{ l: l, at: e.span, freed: true, what: u.cat2("mem.", f.name), whose: "" });
+                make_stale(Stale.{ l: l, at: e.span, freed: true, what: u.cat2("mem.", f.name), whose: "",
+                                   payload: false });
+            }
+        }
+        return;
+    }
+    if g_origins {
+        let mut i: usize = 0;
+        if org.has_receiver(e) {
+            let x = org.arg_use(e, 0);
+            if x.freed != 0 {
+                let mut path: []u8 = "";
+                let root = path_of(receiver(e), &mut path);
+                changed(root, path, x.freed, e, u.f3("%s%s.%s may free or move its memory", root_name(root), path,
+                                                     f.name));
+            }
+            i = 1;
+        }
+        if (i == 1) and (f.param_types[0].kind == ast.TY_PTR) and f.param_types[0].is_mut {
+            overwritten(receiver(e), e.span, u.f1("%s takes *mut Self", f.name));
+        }
+        for a in args.items() {
+            let x = org.arg_use(e, i);
+            i += 1;
+            if u.notnil(a.ty) and (a.ty.kind == ast.TY_PTR) and a.ty.is_mut {
+                if (a.kind == ast.E_UNARY) and (ast.op_of(a) == lx.TK_AMP) {
+                    overwritten(a.a, e.span, u.f1("given to %s", f.name));
+                } else {
+                    overwritten(a, e.span, u.f1("given to %s", f.name));
+                }
+            }
+            if (a.kind == ast.E_UNARY) and (ast.op_of(a) == lx.TK_AMP) {
+                if x.freed != 0 {
+                    let mut path: []u8 = "";
+                    let root = path_of(a.a, &mut path);
+                    changed(root, path, x.freed, e, u.f3("given to %s as &%s%s, which may free or move its memory",
+                                                         f.name, root_name(root), path));
+                }
+            } else {
+                let l = ref_local(a);
+                if u.isnil(l) {
+                    continue;
+                }
+                if x.is_free {
+                    make_stale(Stale.{ l: l, at: e.span, freed: true, what: f.name, whose: "", payload: false });
+                } else if x.freed != 0 {
+                    changed(l, "", x.freed, e,
+                            u.f2("given to %s, which may free or move the memory of what '%s' points at", f.name,
+                                 l.name));
+                }
             }
         }
         return;
@@ -272,13 +501,13 @@ fn call_done(e: *mut ast.Expr) void {
     if (f.self_kind == ast.SELF_PASS) and not returns_ref(f) {
         let mut path: []u8 = "";
         let root = path_of(receiver(e), &mut path);
-        changed(root, path, e, u.f3("%s%s.%s takes *mut Self", root_name(root), path, f.name));
+        changed(root, path, org.ALLF, e, u.f3("%s%s.%s takes *mut Self", root_name(root), path, f.name));
     }
     for a in args.items() {
         if (a.kind == ast.E_UNARY) and (ast.op_of(a) == lx.TK_AMP) and a.bval {
             let mut path: []u8 = "";
             let root = path_of(a.a, &mut path);
-            changed(root, path, e, u.f3("given to %s as &mut %s%s", f.name, root_name(root), path));
+            changed(root, path, org.ALLF, e, u.f3("given to %s as &mut %s%s", f.name, root_name(root), path));
         }
     }
 }
@@ -301,7 +530,17 @@ fn reported(s: *Stale) bool {
 }
 
 fn use_of(e: *mut ast.Expr) void {
-    let l = ast.local_of(e);
+    use_at(ast.local_of(e), e.span);
+}
+
+fn report(sp: u.Span, msg: []u8) *mut dg.Diag {
+    if g_errors {
+        return dg.err(sp, "E0711", msg);
+    }
+    return dg.warning(sp, "W0711", msg);
+}
+
+fn use_at(l: *mut ast.Local, sp: u.Span) void {
     if u.isnil(l) {
         return;
     }
@@ -310,16 +549,19 @@ fn use_of(e: *mut ast.Expr) void {
         return;
     }
     let s = g_stale.get(@int_cast(usize, k));
-    if reported(&s) {
+    if sema.in_unsafe(sp) or reported(&s) {
         return;
     }
     g_reported.push(s);
     if s.freed {
-        let d = dg.warning(e.span, "W0711", u.f1("'%s' is used after the memory it points into was freed", l.name));
+        let d = report(sp, u.f1("'%s' is used after the memory it points into was freed", l.name));
         dg.note(d, s.at, u.f1("freed here (%s)", s.what));
+    } else if s.payload {
+        let d = report(sp, u.f2("'%s' points into the payload of the union '%s', which was overwritten since", l.name,
+                                s.whose));
+        dg.note(d, s.at, u.f1("overwritten here (%s)", s.what));
     } else {
-        let d = dg.warning(e.span, "W0711",
-                           u.f2("'%s' came from '%s', which changed since, and may point into memory that moved",
+        let d = report(sp, u.f2("'%s' came from '%s', which changed since, and may point into memory that moved",
                                 l.name, s.whose));
         dg.note(d, s.at, u.f2("'%s' changed here (%s)", s.whose, s.what));
     }
@@ -415,10 +657,14 @@ fn ex(e: *mut ast.Expr) void {
 
 // A branch from the state `before`: the state after it, or none (.none)
 // when it does not fall through.
-fn branch(s: *mut ast.Stmt, before: *u.List.[Stale]) ?u.List.[Stale] {
+fn branch(s: *mut ast.Stmt, bound: *mut ast.Local, of: *mut ast.Expr, before: *u.List.[Stale]) ?u.List.[Stale] {
     g_stale = before.copy();
     if u.isnil(s) {
         return .some(g_stale);
+    }
+    if u.notnil(bound) {
+        renew(bound);  // (what the statement binds for s: a new value each time)
+        bind(bound, of);
     }
     stmt(s);
     if s.diverges {
@@ -472,15 +718,22 @@ fn stmt(s: *mut ast.Stmt) void {
     if (k == ast.S_ASSIGN) and (s.op == lx.TK_EQ) and u.notnil(s.e) and (s.e.kind == ast.E_IDENT) and
        u.notnil(ast.local_of(s.e)) {
         ex(s.e2);
+        overwritten(s.e, s.span, "assigned to");
         derive(ast.local_of(s.e), s.e2);
+        return;
+    }
+    if (k == ast.S_ASSIGN) and (s.op == lx.TK_EQ) {
+        ex(s.e);
+        ex(s.e2);
+        overwritten(s.e, s.span, "assigned to");
         return;
     }
     if k == ast.S_IF {
         ex(s.e);
         let before = g_stale.copy();
         let mut acc: ?u.List.[Stale] = .none;
-        join(&mut acc, branch(s.body, &before));
-        join(&mut acc, branch(s.els, &before));
+        join(&mut acc, branch(s.body, s.local, s.e, &before));
+        join(&mut acc, branch(s.els, u.nil.[ast.Local](), s.e, &before));
         settle(acc);
         return;
     }
@@ -492,7 +745,7 @@ fn stmt(s: *mut ast.Stmt) void {
             for i in 0..s.more.arms.len {
                 let a = s.more.arms.at_mut(i);
                 if not a.alt {
-                    join(&mut acc, branch(a.body, &before));
+                    join(&mut acc, branch(a.body, a.bind_local, s.e, &before));
                 }
             }
         }
@@ -508,9 +761,32 @@ fn stmt(s: *mut ast.Stmt) void {
         // (after it: what was stale before, and what the body leaves stale;
         // a break's state is taken to be the body's end's)
         let before = g_stale.copy();
+        let mut over = u.nil.[ast.Local]();
+        if (k == ast.S_FOR) and u.notnil(s.e) and is_ref(s.e.ty) {
+            over = u.new.[ast.Local]();
+            over.name = "the slice this loop goes over";
+            over.ty = s.e.ty;
+            over.span = s.e.span;
+            derive(over, s.e);
+        }
         let mut acc: ?u.List.[Stale] = .some(before.copy());
-        join(&mut acc, branch(s.body, &before));
+        let once = branch(s.body, s.local, s.e, &before);
+        join(&mut acc, once);
         settle(acc);
+        if not g_origins {
+            return;  // (too much would seem to change)
+        }
+        if let .some(o) = once {
+            if u.notnil(over) {
+                use_at(over, s.e.span);
+            }
+            let again = g_stale.copy();
+            if (o.len > 0) and (again.len > before.len) {
+                acc = .some(again.copy());
+                join(&mut acc, branch(s.body, s.local, s.e, &again));
+                settle(acc);
+            }
+        }
         return;
     }
     ex(s.e);
@@ -531,10 +807,12 @@ fn check_fn(d: *mut ast.Decl) void {
     stmt(d.body);
 }
 
-/// W0711 for the program's own modules (those whose tests run, as W0320's).
-pub fn warn_lifetimes() void {
+/// E0711 or W0711 for the program's own modules (those whose tests run, as
+/// W0320's), W0711 if warn.
+pub fn check_lifetimes(warn: bool) void {
     for m in modl.g_prog.modules.items() {
-        if not modl.own_module(m) {
+        g_errors = not sema.g_allow_unmarked and not modl.is_library_module(m);
+        if not modl.own_module(m) or (not g_errors and not warn) {
             continue;
         }
         for d in m.decls.items() {

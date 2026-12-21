@@ -2170,18 +2170,23 @@ await section('axiom test', {
     const w64 = spawnSync(compiler, ['test', src, '--target=wasm64'], { encoding: 'utf8' });
     return w64.status === 0 ? null : `wasm64:\n${w64.stdout}${w64.stderr}`;
   },
-  // (testing/lifetime.ax, which fails with T0012 under axiom test: W0711 is
-  // on by default, at both of its uses after free, and --no-warn=W0711 turns it off)
-  'W0711 is on by default, and --no-warn=W0711 turns it off': () => {
-    const f = path.join(root, 'cmd/axiom/internal/tests/testing/lifetime.ax');
-    const warnings = (flags) => {
+  // (testing/lifetime.ax, which fails with T0012 under axiom test, without its
+  // `unsafe`: an error at both of its uses after free, and with
+  // --allow-unmarked a warning, which --no-warn=W0711 turns off)
+  'E0711 without unsafe, or W0711': () => {
+    const f = path.join(tmp, 'lifetime.ax');
+    const src = fs.readFileSync(path.join(root, 'cmd/axiom/internal/tests/testing/lifetime.ax'), 'utf8');
+    fs.writeFileSync(f, src.replace('unsafe(s[0] + buf[0])', 's[0] + buf[0]'));
+    const line = src.split('\n').findIndex((l) => l.includes('s[0] + buf[0]')) + 1;
+    const diags = (flags) => {
       const r = spawnSync(compiler, ['check', f, '--format=agent-json', ...flags], { encoding: 'utf8' });
       return JSON.parse(r.stdout).diagnostics.map((x) => `${x.code}:${x.span.start_line}:${x.span.start_col}`).join(' ');
     };
-    const on = warnings([]);
-    if (on !== 'W0711:25:13 W0711:25:20') return `by default: ${on}`;
-    const off = warnings(['--no-warn=W0711']);
-    return off ? `with --no-warn=W0711: ${off}` : null;
+    for (const [flags, code] of [[[], 'E0711'], [['--allow-unmarked'], 'W0711'], [['--allow-unmarked', '--no-warn=W0711'], null]]) {
+      const got = diags(flags), want = code ? `${code}:${line}:13 ${code}:${line}:20` : '';
+      if (got !== want) return `with ${flags.join(' ') || 'no flags'}: ${got || 'nothing'}`;
+    }
+    return null;
   },
   // (testing/audit/unsafe_marks.ax: what needs `unsafe` (spec §12.9), in it and
   // outside it; its comments say which lines are which)

@@ -11,30 +11,42 @@
 // =============================================================================
 
 import "../mem.ax" as mem;
-import "vec.ax" as vec;
 
 /// The errors of this module.
 pub error ArenaError { OutOfMemory, Empty, NotFound }
 
 /// Bump allocation from chunks that are all freed together by deinit; see the top of this file.
 pub nocopy struct Arena {
-    chunks: vec.Vec.[[]mut u8],
-    cur: []mut u8,
-    used: usize,
+    // The chunk allocated last. Each starts with the slice of the one before
+    // it, so that adding one moves nothing.
+    last: []mut u8,
+    cur: []mut u8,  // the chunk being filled
+    used: usize,    // of cur
 
     /// An empty arena, which allocates its first chunk when first used.
     pub fn init() Arena {
-        return Arena.{ chunks: vec.Vec.[[]mut u8].init(), cur: [], used: 0 };
+        return Arena.{ last: [], cur: [], used: 0 };
     }
 
     /// Frees everything allocated from the arena.
     pub fn deinit(self: *mut Arena) void {
-        for c in self.chunks.items() {
+        let mut c = self.last;
+        while c.len > 0 {
+            let before = link(c).*;
             mem.free(c);
+            c = before;
         }
-        self.chunks.deinit();
+        self.last = [];
         self.cur = [];
         self.used = 0;
+    }
+
+    // A new chunk with room for n bytes after its link.
+    fn chunk(self: *mut Arena, n: usize) { OutOfMemory }![]mut u8 {
+        let c = mem.alloc.[u8](@add_checked(n, LINK) catch return error.OutOfMemory)!;
+        link(c).* = self.last;
+        self.last = c;
+        return c;
     }
 
     /// n bytes, 8-byte aligned (contents undefined).
@@ -46,22 +58,12 @@ pub nocopy struct Arena {
         }
         if n >= 16384 {
             // a big block gets a chunk of its own
-            let big = mem.alloc.[u8](n)!;
-            self.chunks.push(big) catch |e| {
-                mem.free(big);
-                return e;
-            };
-            return big;
+            return self.chunk(n)![LINK..];
         }
-        let size = @max(@min(@max(self.cur.len * 2, 4096), 1048576), n);
-        let c = mem.alloc.[u8](size)!;
-        self.chunks.push(c) catch |e| {
-            mem.free(c);
-            return e;
-        };
+        let c = self.chunk(@max(@min(@max(self.cur.len * 2, 4096), 1048576), n + LINK) - LINK)!;
         self.cur = c;
-        self.used = n;
-        return c[..n];
+        self.used = LINK + n;
+        return c[LINK..LINK + n];
     }
 
     /// A copy of s in the arena.
@@ -85,6 +87,13 @@ pub nocopy struct Arena {
         @mem_copy(out, xs);
         return out;
     }
+}
+
+const LINK: usize = @size_of([]mut u8);
+
+// Where chunk c says which chunk was allocated before it.
+fn link(c: []mut u8) *mut []mut u8 {
+    return &mut unsafe(@cast_slice([]mut u8, c[0..LINK]))[0];
 }
 
 test "arenas" {

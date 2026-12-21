@@ -5,7 +5,7 @@
   - the raw-pointer builtins: `@ptr_add`, `@ptr_sub`, `@ptr_from_int`, `@ptr_cast`,
     `@slice_from_ptr`, `@memory_discard`, and `@bit_cast` and `@cast_slice` when they can
     make pointers;
-  - C functions;
+  - the functions and variables of `extern "C"` blocks;
   - functions declared `unsafe fn`, which is new too;
   - `mem.alloc`, `mem.alloc_aligned`, `mem.new` and `mem.realloc` for types that can hold
     pointers. `mem.alloc_zeroed` and its like need no mark.
@@ -14,6 +14,25 @@
   the one operation, or names the zeroed function. `--allow-unmarked` turns the error off
   meanwhile, and `--warn=W0712` then lists what it allows. An `unsafe` that nothing needs
   is a warning (`W0713`).
+- Returning or storing a pointer to a local is now an error (`E0710`) through calls too,
+  such as `return first_word(buf[..])` with a local `buf` (spec §12.2). The compiler
+  follows pointers through the whole program without annotations. Where it can't tell that
+  the pointer isn't used afterwards, `unsafe(...)` around the call allows it.
+- Using a local slice or pointer after the memory it points into was freed, or may have
+  moved, is now an error (`E0711`), where the last release warned (`W0711`). It is seen
+  through functions that free or move memory for the caller, and across the iterations of a
+  loop, so `for x in v.items() { v.push(x)!; }` is an error. To update, take the slice again
+  after the change, or, where nothing moves, write `unsafe(...)` around the use or the
+  value it is taken from (spec §12.1).
+- The same error is reported for a pointer to a union's payload (`match &mut v`) used after
+  the union was overwritten, which could read a payload of another type.
+- Arguments for `noalias` parameters that overlap now trap (`T0012`) in every build, not
+  only under the address sanitizer. An `unsafe fn` is not checked.
+
+## Library
+
+- `collections.arena`: adding a chunk to an `Arena` no longer moves its list of chunks. Its
+  `chunks` field is gone.
 
 ## Tools
 

@@ -68,7 +68,7 @@ Each principle below is paired with the concrete rules that enforce it.
 |---|---|
 | **Zero hidden control flow** | No exceptions, destructors, operator overloading, implicit calls, getters, or implicit allocation. The only non-local exits are `return`, `break`, `continue`, postfix `!`, `catch … return`, and traps. `defer` is written out at the point where it is registered. |
 | **Context-compact grammar** | The grammar is LL(1) and context-free. Parsing never needs a symbol table. There are no macros, no preprocessor, and no user-defined operators. Each construct has exactly one canonical surface form, enforced by `axiom fmt`. |
-| **Every operation checked or defined, but for two rules** | Arithmetic, shifts, casts, slices, arrays and every other operation have defined results or trap, except where a program breaks one of two rules it must keep itself (§12.1): an access through a raw pointer stays inside the object the pointer came from, and memory is not used after it is freed, through a pointer or a slice. On WebAssembly the damage of breaking them stays inside the module's memory, and on native targets it is undefined behavior. The address sanitizer (§16.8) catches breaks of the second. Compilers MUST NOT optimize on any other assumption. |
+| **Every operation checked or defined, but for two rules** | Arithmetic, shifts, casts, slices, arrays and every other operation have defined results or trap, except where a program breaks one of two rules it must keep itself (§12.1): an access through a raw pointer stays inside the object the pointer came from, and memory is not used after it is freed, through a pointer or a slice. On WebAssembly the damage of breaking them stays inside the module's memory, and on native targets it is undefined behavior. Breaking the first takes `unsafe` (§12.9), and the compiler rejects the breaks of the second that it can see (§12.1); the address sanitizer (§16.8) catches the rest at run time. Compilers MUST NOT optimize on any other assumption. |
 | **First-class SIMD** | Vector types of 128, 256 and 512 bits are primitives. WebAssembly's semantics are the reference semantics, on every target. |
 | **Explicit allocation** | No language construct allocates. Heap memory comes from one global allocator, `std/mem` (§15.1), through calls you can see (`mem.alloc`, `mem.free`); `defer` releases it. |
 
@@ -1945,11 +1945,28 @@ checks that the object still exists. So a program must keep two rules itself:
    `Vec` that grew), or a pointer to a local kept after its function returned.
 
 The address sanitizer (`--sanitize=address`, §16.8), on by default in `axiom test`,
-catches most breaks of the second rule, and of the first within the heap. The warning
-`W0711` (§16.3) reports the plainest breaks of the second within one
-function: a slice used after `mem.free`, or after a `*mut Self` method of the container
-it came from. Code in C (§14.5.5) can break either. What
-happens when a rule is broken depends on the target:
+catches most breaks of the second rule, and of the first within the heap.
+
+The compiler holds a program to both as far as it can tell:
+
+- What can break the first needs `unsafe` (§12.9), so a program without it keeps that rule.
+- A pointer to a local that outlives its function is an error (`E0710`, §12.2).
+- A local slice or pointer used after the memory it points into was freed, or may have
+  moved, is an error (`E0711`). It was given to a function that frees it (`mem.free`, or
+  one that calls it), or it came from a container that has since been given to a function
+  that frees or moves the memory of the same field (`let xs = v.items(); v.push(x)!;
+  xs[0]`), in a loop's earlier iteration too. What the functions called do is worked out
+  as for `E0710`. A function that only may do it counts, so there are errors where nothing
+  moved: `unsafe` around the use, or around the value where the pointer is taken, allows
+  them.
+- A pointer to a union's payload, from `match &mut v` or `if let`, used after `v` was
+  assigned to, or given to a function as `*mut`, is that error too: the payload could now be
+  another type's.
+
+The second rule isn't fully checked. The compiler follows local variables, not a pointer
+kept in a field, a global, a container or another thread, and doesn't follow a `defer`.
+Those breaks are the program's to avoid, and the sanitizer's to find. Code in C (§14.5.5)
+can break either. What happens when a rule is broken depends on the target:
 
 - **WebAssembly.** All memory is the module's one linear memory, `M[0 .. size)`. An
   access that reaches past `size` traps (`T0005`). Any other access reads or writes
@@ -1966,13 +1983,13 @@ happens when a rule is broken depends on the target:
   in a test binary it is reported as `T0005`.
 
 A parameter declared `noalias` (§3.2; `noalias` is a reserved keyword, §2.4, parsed
-strictly LL(1)) is an additional promise about pointers and slices (`*T`, `*mut T`,
-`[]T`, `[]mut T`): while the function runs, memory reached through that parameter must
-not overlap any memory reached through any other pointer or slice parameter of the same
-call. Breaking this promise is undefined behavior just like any other breach of the
-access rule. Under `--sanitize=address`, the compiler checks at function entry that slice
-and typed pointer arguments in a `noalias` call do not overlap, trapping with `T0012` if
-they do.
+strictly LL(1)) says of pointers and slices (`*T`, `*mut T`, `[]T`, `[]mut T`) that, while
+the function runs, the memory the parameter points at doesn't overlap what any other
+pointer or slice parameter of the same call points at, and compilers rely on it. The
+function checks it as it starts: a call whose arguments overlap traps with `T0012`. An
+`unsafe fn` (§12.9) has no such check: there it is a promise its caller makes, and breaking
+it is undefined behavior as any other breach of the access rule is. Nor do the private
+functions of `std` and `lib`, except under `--sanitize=address`.
 
 There is no null: address 0 is not an object on any target. A pointer from C that may be
 NULL is checked with `std/c.is_null` (§14.5.4). `--sanitize=address` (§16.8) finds the
@@ -1995,8 +2012,33 @@ pointer or slice derived from a local variable (including parameters) is a compi
 error (`E0710`). Within each function body, the compiler tracks local-origin pointers
 and slices across `&`/`&mut` places (`&x`, `&mut x.f`, `&a[i]`), array slicing
 (`a[..]`, `a[lo..hi]`), slice sub-slicing (`s[lo..hi]`), `let` bindings, assignments,
-field projections, and struct, array, optional (`?T`), and error-union (`!T`) literals;
-indirect escapes through calls are caught at runtime under `--sanitize=address` (§16.8).
+field projections, and struct, array, optional (`?T`), and error-union (`!T`) literals.
+
+The same is an error where the pointer gets out through calls: a function that returns
+one of its arguments or part of it, stores one through another, or keeps one in a global,
+called with a pointer to a local. No annotation says so; the compiler works out what each
+function of the program does with its parameters from its body, and for a call through a
+function value, from the functions of that type that the program uses as values. The rule
+is about where a pointer may go, on any path and in any order: a pointer that is stored
+where the caller could reach it and taken out again before the function returns is an
+error too. Where the program knows that the pointer isn't used afterwards, `unsafe`
+(§12.9) around the call, the `return` value or the assignment allows it:
+
+```axiom
+fn first(s: []u8) []u8 {
+    return s[0..1];
+}
+
+fn bad() []u8 {
+    let buf: [4]u8 = [1, 2, 3, 4];
+    return first(buf[..]);  // error E0710: this may point into local 'buf'
+}
+```
+
+This is worked out once the program has no other error. What a C or host function keeps
+isn't known, nor a pointer that is made from an integer: calling the one and making the
+other are themselves `unsafe`. Storage that a program allocates and frees isn't followed
+this way (§12.1). `--sanitize=address` (§16.8) finds at run time what `unsafe` hides here.
 
 A function's frame, its locals and the temporaries the compiler makes for it, may
 take at most 1 GiB (2³⁰ bytes) on every target; a function that needs more is a
@@ -2287,6 +2329,7 @@ These operations need `unsafe`:
   `mem.create` don't;
 - calling a function of an `extern "C"` block, or taking it as a value: its code is not
   checked;
+- any use of a variable of an `extern "C"` block: C code decides what it holds;
 - calling an `unsafe fn`, or taking it as a value or a generic argument.
 
 They have it in either form:
@@ -2309,11 +2352,14 @@ need `unsafe` are marked there too. An `unsafe fn` may be `pub` and `inline`, a 
 generic, and may not be `export`ed. A function pointer's type does not say that the
 function is unsafe, so taking the value is what needs `unsafe`, and calling it does not.
 
-`unsafe` changes nothing else: everything that is checked elsewhere (types, bounds,
-overflow, `nocopy`, escaping pointers) is checked in it.
+`unsafe` also allows what the compiler can't tell is safe about how long a pointer is
+used: a pointer to a local that gets out through a call (§12.2), and one used after memory
+may have moved (§12.1). It changes nothing else: everything that is checked elsewhere
+(types, bounds, overflow, `nocopy`) is checked in it.
 
 - One of these operations outside `unsafe` is an error (`E0712`).
-- `--allow-unmarked` makes it one only for an `unsafe fn`, for a program written before
+- `--allow-unmarked` makes it one only for an `unsafe fn`, and turns off `E0710` through
+  calls and `E0711`, for a program written before
   `unsafe` that is being changed over, and `--warn=W0712` then warns of the others. The
   modules of `std` and `lib` are always read so: a few of them, which the compiler itself
   is built from, are not marked yet. `axiom audit --all` shows which.
@@ -3191,6 +3237,7 @@ it does (and that each is asserted by a test):
 | E0708 | Cannot copy or repeat a `nocopy` value from a place (§5.9) |
 | E0709 | Use of a moved `nocopy` local variable (§5.9) |
 | E0710 | Returning or storing into a global or caller-reachable place a pointer or slice derived from a local variable (§12.2) |
+| E0711 | A local slice or pointer used after the memory it points into was freed, or may have moved (§12.1) |
 | E0712 | An operation that needs `unsafe` outside it: a raw-pointer builtin, a C function, an `unsafe fn`, or uninitialized memory for a type that may hold pointers (§12.9) |
 | E0801 | Type not allowed at the export or import boundary |
 | E0802 | Export name used more than once |
@@ -3220,7 +3267,7 @@ it does (and that each is asserted by a test):
 | W0601 | Unreachable statement |
 | W0631 | Unreachable `match` arm after `else` |
 | W0655 | An inline error set contains errors the function can never return (§11.3) |
-| W0711 | A local slice or pointer used after the memory it points into was freed or may have moved (§12.1): after it was passed to `mem.free` or `mem.destroy`, or, when it came from a container through a `*Self` method (or from a function given `&container`) that returns a slice or pointer, after a `*mut Self` method that returns none was called on the same container (or it was given as `&mut`). A heuristic, within one function: it has false positives (a `*mut Self` method that does not move the memory) and misses uses through other variables. On by default, for the modules whose tests would run (§17.2); `--no-warn=W0711` turns it off |
+| W0711 | `E0711` in a module of `std` or `lib`, or with `--allow-unmarked`, where it is a warning. `--no-warn=W0711` turns it off |
 | W0712 | `E0712` where `--allow-unmarked` allows it (§12.9). Off by default: `--warn=W0712` turns it on, for the modules whose tests would run (§17.2) |
 | W0713 | An `unsafe` that holds nothing that needs one (§12.9), in the modules whose tests would run (§17.2) |
 
@@ -3950,7 +3997,7 @@ This is the complete list of runtime traps. Each has a stable code.
 | `T0009` | Invalid function pointer or signature mismatch (`call_indirect`) |
 | `T0010` | Misaligned atomic access (§12.8.3) |
 | `T0011` | Expectation failed: `@expect` / `@expect_eq` (§17.1) |
-| `T0012` | Memory error found by the address sanitizer (§16.8) |
+| `T0012` | Memory error found by the address sanitizer (§16.8); arguments for `noalias` parameters that overlap (§12.1) |
 | `T0013` | A function compiled for processor extensions the running processor lacks (`@features`, §13.4) |
 
 Nothing else traps. The only undefined behavior is an access that breaks the rule of §12.1
