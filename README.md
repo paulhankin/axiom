@@ -57,6 +57,7 @@ axiom new geometry                                # a package: axiom.toml + src/
 axiom test geometry                               # build, check and test also take a package directory
 axiom fmt src/                                    # canonical layout, imports tidied (spec §16.5)
 axiom doc std/str.split                           # a signature and its documentation (std, a module, --search=)
+axiom audit prog.ax                               # what the checks cannot vouch for, by package (spec §12.9)
 axiom profile prog.ax                             # sampling profiler: hot functions, call sites, flame graphs
 axiom build prog.ax --sanitize=address            # trap on use after free, double free, overflows; report leaks
 axiom build app --verbose                         # modules compile separately and are cached (spec §16.7)

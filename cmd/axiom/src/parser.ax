@@ -117,7 +117,17 @@ fn at_decl_start(P: *Parser, all: bool) bool {
     if (k == lx.KW_LET) or (k == lx.KW_ERROR) {
         return all;
     }
-    return decl_keyword(k);
+    return decl_keyword(k) or ((k == lx.KW_UNSAFE) and fn_start(P));
+}
+
+// A function starts here: `unsafe`? `inline`? `fn`.
+fn fn_start(P: *Parser) bool {
+    let k = pk(P);
+    if k == lx.KW_UNSAFE {
+        let k1 = pk_at(P, 1);
+        return (k1 == lx.KW_FN) or (k1 == lx.KW_INLINE);
+    }
+    return (k == lx.KW_FN) or (k == lx.KW_INLINE);
 }
 
 // k starts a declaration, and never a statement.
@@ -898,6 +908,17 @@ fn parse_builtin(P: *mut Parser) *mut ast.Expr {
     return e;
 }
 
+// An `unsafe` block or expression starts at start: its index in the file's
+// list, for close_unsafe at its end.
+fn open_unsafe(P: *mut Parser, start: u.Span) usize {
+    P.f.unsafes.push(u.Unsafe.{ span: start, used: false });
+    return P.f.unsafes.len - 1;
+}
+
+fn close_unsafe(P: *mut Parser, at: usize, start: u.Span) void {
+    P.f.unsafes.at_mut(at).span = sp_from(P, start);
+}
+
 fn parse_primary(P: *mut Parser) *mut ast.Expr {
     let t = peek(P);
     let start = t.span;
@@ -957,6 +978,18 @@ fn parse_primary(P: *mut Parser) *mut ast.Expr {
         _ = expect(P, lx.TK_RPAREN);
         e.parens = true;
         e.span = sp_from(P, start);
+        return e;
+    }
+    if k == lx.KW_UNSAFE {
+        // `unsafe(e)` is e, in parentheses; the file notes where it may do what needs it
+        _ = advance(P);
+        let at = open_unsafe(P, start);
+        _ = expect(P, lx.TK_LPAREN);
+        let e = parse_expr(P);
+        _ = expect(P, lx.TK_RPAREN);
+        e.parens = true;
+        e.span = sp_from(P, start);
+        close_unsafe(P, at, start);
         return e;
     }
     if k == lx.TK_DOT {
@@ -1997,6 +2030,14 @@ fn parse_stmt(P: *mut Parser) ?*mut ast.Stmt {
         s.span = sp_from(P, start);
         return s;
     }
+    if (k == lx.KW_UNSAFE) and (pk_at(P, 1) == lx.TK_LBRACE) {
+        _ = advance(P);
+        let at = open_unsafe(P, start);
+        let s = parse_block(P);
+        s.span = sp_from(P, start);
+        close_unsafe(P, at, start);
+        return s;
+    }
     if (k == lx.KW_BREAK) or (k == lx.KW_CONTINUE) {
         _ = advance(P);
         let mut sk = ast.S_CONTINUE;
@@ -2283,6 +2324,7 @@ fn parse_fn_inline(P: *mut Parser, start: u.Span, is_pub: bool, is_export: bool)
 }
 
 fn parse_fn_inline_in(P: *mut Parser, start: u.Span, is_pub: bool, is_export: bool) *mut ast.Decl {
+    let us = accept(P, lx.KW_UNSAFE);
     let is = peek(P).span;
     let inl = accept(P, lx.KW_INLINE);
     if inl and (pk(P) != lx.KW_FN) {
@@ -2301,6 +2343,7 @@ fn parse_fn_inline_in(P: *mut Parser, start: u.Span, is_pub: bool, is_export: bo
     }
     let d = parse_fn(P, start, is_pub, is_export);
     d.is_inline = inl;
+    d.is_unsafe = us;
     d.inline_span = is;
     return d;
 }
@@ -2351,7 +2394,7 @@ fn new_variant(name: []u8, span: u.Span) ast.Variant {
 }
 
 fn parse_methods(P: *mut Parser, owner: *mut ast.Decl) void {
-    while ((pk(P) == lx.KW_PUB) or (pk(P) == lx.KW_FN) or (pk(P) == lx.KW_INLINE)) and not at_decl_start(P, false) {
+    while ((pk(P) == lx.KW_PUB) or fn_start(P)) and not at_decl_start(P, false) {
         let ms = peek(P).span;
         let mp = accept(P, lx.KW_PUB);
         let m = parse_fn_inline(P, ms, mp, false);
@@ -2549,7 +2592,7 @@ fn parse_struct(P: *mut Parser, start: u.Span, is_pub: bool, is_nocopy: bool) *m
     while (pk(P) == lx.KW_PUB) or (pk(P) == lx.TK_IDENT) {
         let ms = peek(P).span;
         let mp = accept(P, lx.KW_PUB);
-        if (pk(P) == lx.KW_FN) or (pk(P) == lx.KW_INLINE) {
+        if fn_start(P) {
             let m = parse_fn_inline(P, ms, mp, false);
             m.owner = d;
             d.methods.push(m);
@@ -2735,7 +2778,7 @@ fn parse_top_in(P: *mut Parser) void {
         mdecls.push(parse_error_decl(P, start, is_pub));
     } else if k == lx.KW_EXTERN {
         parse_extern(P, is_pub);
-    } else if (k == lx.KW_FN) or (k == lx.KW_INLINE) {
+    } else if fn_start(P) {
         mdecls.push(parse_fn_inline(P, start, is_pub, false));
     } else if k == lx.KW_STRUCT {
         mdecls.push(parse_struct(P, start, is_pub, false));

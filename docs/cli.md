@@ -16,6 +16,7 @@ axiom profile <file.ax | package dir> [options] [--rate=<hz>] [--folded=<path>] 
 axiom fmt     <file.ax | dir>... [--check] [--stdout]
 axiom new     <name> [--format=agent-json]
 axiom doc     <std | lib | module[.item] | pkg:<name>[/<module>][.item] | file.ax[.item] | dir> [--search=<text>]
+axiom audit   [<file.ax> | <package dir>] [--all] [--target=<t>] [--format=human|agent-json]
 axiom lsp     [--target=<t>] [--std=<dir>]
 axiom cache   [path | size | clean]
 axiom version
@@ -84,6 +85,25 @@ files and directories (searched for `.ax` files).
 
 Creates a package: a directory `name/` with an `axiom.toml` and a `src/lib.ax` that has
 a test (spec §4.6). `--format=agent-json` reports the files created as JSON.
+
+### `axiom audit`
+
+Checks a program and lists what the checks can't vouch for: each operation that needs
+`unsafe` (spec §12.9), in every module the program imports, directly or not. It takes the
+input `axiom check` does (a `.ax` file, a package directory, or nothing for the package in
+the current directory), and builds nothing.
+
+- Operations are grouped by package. `std` and `lib` are counted, and listed only with
+  `--all`; the modules of a program outside packages are `(program)`.
+- An operation outside `unsafe` is marked `(unmarked)`.
+- C sources of the program are counted, not read.
+- What a module declares for one target only is seen when `--target` names that target.
+- `--format=agent-json` prints one object (schema `axiom-audit/1`): `packages`, each with
+  `name`, `marked`, `unmarked`, `unsafe_functions` (those it declares) and `sites` (`null`
+  when not listed), and `c_sources`. A site has `file`, `line`, `col`, `kind` (`builtin`,
+  `extern` or `unsafe-fn`), `name`, `function` (the one it is in) and `unsafe`.
+
+The exit status is 0 when the program checks, whatever the report says.
 
 ### `axiom doc`
 
@@ -182,6 +202,7 @@ that lacks the extensions it was built with.
 | `--emit-header=<file.h>` | Also write a C header for the program's `export`ed functions (spec §14.5). |
 | `--format=human\|agent-json` | Diagnostics as text on stderr, or as one JSON object on stdout (spec §16.2). |
 | `--warn=W0320` | Also warn of each public item, and public method of a public type, that has no `///` comment, in the modules whose tests would run: the input module and its package's modules, or outside a package those not in the standard library (spec §16.3). Off by default. |
+| `--warn=W0712` | Also warn of each builtin that needs `unsafe` and each use of a C function outside `unsafe` (spec §12.9), in the modules `--warn=W0320` looks at. Off by default. |
 | `--no-warn=W0711` | Turn off `W0711`, which is on by default: a warning of a local slice or pointer used after the memory it points into was freed or may have moved, within one function: after `mem.free` or `mem.destroy` of it, or after a `*mut Self` method was called on the container it came from through a `*Self` method (`let xs = v.items(); v.push(x)!; xs[0]`), in the modules whose tests would run (spec §16.3). A heuristic, with false positives (a `*mut Self` method that does not move the memory). The address sanitizer, on in `axiom test`, catches these at run time. |
 
 ### C sources

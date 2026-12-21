@@ -1,0 +1,229 @@
+// =============================================================================
+// audit.ax - what a program does that the checks cannot vouch for (axiom audit).
+//
+//   axiom audit [<file.ax> | <package dir>] [--all] [--target=<t>]
+//               [--format=human|agent-json (schema axiom-audit/1)]
+//
+// It checks the program, and lists each operation that needs `unsafe` (spec
+// §12.9) in the modules the program imports, directly or not, by package: the
+// raw-pointer builtins and the uses of C functions and `unsafe fn`s, whether
+// they are in an `unsafe` block or expression or not ("unmarked"). std's and
+// lib's are counted, and listed only with --all. C sources are counted.
+// =============================================================================
+import "ast.ax" as ast;
+import "diag.ax" as dg;
+import "modload.ax" as modl;
+import "sema.ax" as sema;
+import "util.ax" as u;
+
+// A package's part of the program.
+struct Pack {
+    name: []u8,
+    marked: usize,
+    unmarked: usize,
+    fns: usize,  // `unsafe fn`s it declares
+    sites: u.List.[sema.UnsafeSite],
+}
+
+threadlocal let mut g_packs: u.List.[Pack] = u.List.[Pack].{ data: @ptr_from_int(*mut Pack, 0), len: 0, cap: 0 };
+
+fn is_library(name: []u8) bool {
+    return u.str_eq(name, "std") or u.str_eq(name, "lib");
+}
+
+// The index of m's package in g_packs, which it is added to.
+fn pack_of(m: *mut ast.Module) usize {
+    let name = modl.package_name(m);
+    for i in 0..g_packs.len {
+        if u.str_eq(g_packs.at(i).name, name) {
+            return i;
+        }
+    }
+    g_packs.push(Pack.{ name: name, marked: 0, unmarked: 0, fns: 0, sites: u.List.[sema.UnsafeSite].empty() });
+    return g_packs.len - 1;
+}
+
+fn count_unsafe_fns(m: *mut ast.Module) usize {
+    let mut n: usize = 0;
+    for d in m.decls.items() {
+        if d.is_unsafe {
+            n += 1;
+        }
+        for md in d.methods.items() {
+            if md.is_unsafe {
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+
+fn compare(a: i64, b: i64) i32 {
+    if a < b {
+        return -1;
+    }
+    if a > b {
+        return 1;
+    }
+    return 0;
+}
+
+// By file, in the order the program comes to them, then by position.
+fn by_place(a: sema.UnsafeSite, b: sema.UnsafeSite) i32 {
+    let f = compare(u.file_rank(a.span.file), u.file_rank(b.span.file));
+    if f != 0 {
+        return f;
+    }
+    let s = compare(@as(i64, a.span.start), @as(i64, b.span.start));
+    if s != 0 {
+        return s;
+    }
+    return compare(@as(i64, a.span.end), @as(i64, b.span.end));
+}
+
+fn kind_name(k: sema.UnsafeKind) []u8 {
+    match k {
+        .BUILTIN => { return "builtin"; }
+        .C_CALL  => { return "extern"; }
+        .FN_USE  => { return "unsafe-fn"; }
+    }
+}
+
+fn fn_name(s: *sema.UnsafeSite) []u8 {
+    if u.isnil(s.fnd) {
+        return "";
+    }
+    if s.fnd.is_test {
+        return u.f1("test \"%s\"", s.fnd.test_name);
+    }
+    if u.notnil(s.fnd.owner) {
+        return u.f2("%s.%s", s.fnd.owner.name, s.fnd.name);
+    }
+    return s.fnd.name;
+}
+
+fn collect() void {
+    g_packs = u.List.[Pack].empty();
+    for m in modl.g_prog.modules.items() {
+        let p = pack_of(m);
+        g_packs.at_mut(p).fns += count_unsafe_fns(m);
+    }
+    for i in 0..sema.g_unsafe_sites.len {
+        let s = sema.g_unsafe_sites.get(i);
+        if u.notnil(s.module) {
+            g_packs.at_mut(pack_of(s.module)).sites.push(s);
+        }
+    }
+    for i in 0..g_packs.len {
+        let p = g_packs.at_mut(i);
+        u.sort.[sema.UnsafeSite](p.sites.items_mut(), by_place);
+        // (an expression that was checked twice is one site)
+        let mut n: usize = 0;
+        for j in 0..p.sites.len {
+            if (n > 0) and (by_place(p.sites.get(n - 1), p.sites.get(j)) == 0) {
+                continue;
+            }
+            let s = p.sites.get(j);
+            p.sites.at_mut(n).* = s;
+            n += 1;
+            if s.marked {
+                p.marked += 1;
+            } else {
+                p.unmarked += 1;
+            }
+        }
+        p.sites.len = n;
+    }
+}
+
+fn site_h(b: *mut u.Buf, s: *sema.UnsafeSite) void {
+    let lc = u.span_linecol(s.span);
+    b.s(u.f3("  %s:%s:%s: ", u.file_of(s.span.file).display, u.idec(lc.sl), u.idec(lc.sc)));
+    match s.kind {
+        .BUILTIN => { b.s(u.f1("@%s", s.name)); }
+        .C_CALL  => { b.s(u.f1("C function %s", s.name)); }
+        .FN_USE  => { b.s(u.f1("unsafe fn %s", s.name)); }
+    }
+    let f = fn_name(s);
+    if f.len > 0 {
+        b.s(u.f1(" in %s", f));
+    }
+    if not s.marked {
+        b.s(" (unmarked)");
+    }
+    b.s("\n");
+}
+
+fn report_h(b: *mut u.Buf, all: bool, ncsrc: usize) void {
+    let mut hidden = false;
+    for i in 0..g_packs.len {
+        let p = g_packs.at(i);
+        b.s(u.f5("%s: %s operation%s in 'unsafe', %s outside it, %s unsafe functions\n", p.name, u.zdec(p.marked),
+                 u.pick(p.marked == 1, "", "s"), u.zdec(p.unmarked), u.zdec(p.fns)));
+        if is_library(p.name) and not all {
+            hidden = hidden or (p.sites.len > 0);
+            continue;
+        }
+        for j in 0..p.sites.len {
+            site_h(b, p.sites.at(j));
+        }
+    }
+    if ncsrc > 0 {
+        b.s(u.f2("C: %s source file%s, which nothing here checks\n", u.zdec(ncsrc), u.pick(ncsrc == 1, "", "s")));
+    }
+    if hidden {
+        b.s("(--all lists the operations of std and lib too)\n");
+    }
+}
+
+fn site_j(b: *mut u.Buf, s: *sema.UnsafeSite) void {
+    let lc = u.span_linecol(s.span);
+    b.s("{\"file\":");
+    dg.json_str(b, u.file_of(s.span.file).display);
+    b.s(u.f3(",\"line\":%s,\"col\":%s,\"kind\":\"%s\",\"name\":", u.idec(lc.sl), u.idec(lc.sc), kind_name(s.kind)));
+    dg.json_str(b, s.name);
+    b.s(",\"function\":");
+    dg.json_str(b, fn_name(s));
+    b.s(u.f1(",\"unsafe\":%s}", u.pick(s.marked, "true", "false")));
+}
+
+fn report_j(b: *mut u.Buf, all: bool, ncsrc: usize) void {
+    b.s("{\"schema\":\"axiom-audit/1\",\"status\":\"ok\",\"packages\":[");
+    for i in 0..g_packs.len {
+        let p = g_packs.at(i);
+        if i > 0 {
+            b.s(",");
+        }
+        b.s("{\"name\":");
+        dg.json_str(b, p.name);
+        b.s(u.f3(",\"marked\":%s,\"unmarked\":%s,\"unsafe_functions\":%s,\"sites\":", u.zdec(p.marked),
+                 u.zdec(p.unmarked), u.zdec(p.fns)));
+        if is_library(p.name) and not all {
+            b.s("null}");
+            continue;
+        }
+        b.s("[");
+        for j in 0..p.sites.len {
+            if j > 0 {
+                b.s(",");
+            }
+            site_j(b, p.sites.at(j));
+        }
+        b.s("]}");
+    }
+    b.s(u.f1("],\"c_sources\":%s}\n", u.zdec(ncsrc)));
+}
+
+/// Prints the report of the program sema.run checked without an error;
+/// the command's exit status.
+pub fn report(json: bool, all: bool, c_sources: [][]u8) i32 {
+    collect();
+    let mut b = u.Buf.init();
+    if json {
+        report_j(&mut b, all, c_sources.len);
+    } else {
+        report_h(&mut b, all, c_sources.len);
+    }
+    u.print(b.done());
+    return 0;
+}

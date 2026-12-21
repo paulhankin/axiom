@@ -114,7 +114,7 @@ extern       false        fn           for          host         if
 import       in           infer        inline       let          loop
 match        mut          noalias      nocopy       not          or
 part         pub          return       Self         struct       test
-threadlocal  true         undefined    union        while
+threadlocal  true         undefined    union        unsafe       while
 ```
 
 **Reserved type names.** These lex as keywords:
@@ -131,7 +131,7 @@ i8x64  u8x64  i16x32  u16x32  i32x16  u32x16  i64x8  u64x8  f32x16  f64x8  v512
 identifiers.
 
 **Reserved for future use:** `async`, `await`, `comptime`, `impl`, `interface`,
-`null`, `trait`, `type`, `unsafe`, `yield`.
+`null`, `trait`, `type`, `yield`.
 
 ### 2.5 Literals
 
@@ -247,7 +247,7 @@ Member        ::= IDENT ( "=" "-"? ( INT_LIT | CHAR_LIT ) )?
 
 MethodDecl    ::= "pub"? FnDecl
 
-FnDecl        ::= "inline"? "fn" IDENT GenericParams? "(" ParamList? ")" Type FnAttr? Block   (* §9.5 *)
+FnDecl        ::= "unsafe"? "inline"? "fn" IDENT GenericParams? "(" ParamList? ")" Type FnAttr? Block   (* §9.5 *)
 FnAttr        ::= ( "@features" | "@multiversion" ) "(" STRING_LIT ( "," STRING_LIT )* ","? ")"   (* §13.4 *)
 ParamList     ::= Param ( "," Param )* ","?
 Param         ::= "noalias"? IDENT ":" Type
@@ -260,12 +260,12 @@ Constraint    ::= "Eq" | "Ord" | "Num" | "Int" | "SignedInt" | "UnsignedInt" | "
 
 The trailing-comma forms and aggregate bodies are strictly LL(1). Because `inline` is a
 reserved keyword (§2.4) and never an `IDENT`, variants and enum members (`IDENT`) are
-disjoint from `MethodDecl` (`pub`, `inline`, `fn`): after a `,`, `IDENT` begins another
-variant or member, while `pub`, `inline`, `fn`, or `}` ends the list. In a struct body,
-`Field` (`pub`, `IDENT`) and `MethodDecl` (`pub`, `inline`, `fn`) share only `pub`,
+disjoint from `MethodDecl` (`pub`, `unsafe`, `inline`, `fn`): after a `,`, `IDENT` begins another
+variant or member, while `pub`, `unsafe`, `inline`, `fn`, or `}` ends the list. In a struct body,
+`Field` (`pub`, `IDENT`) and `MethodDecl` (`pub`, `unsafe`, `inline`, `fn`) share only `pub`,
 which is resolved by left-factoring: at `{` or after a `,`, `IDENT` begins a `Field`,
-`fn` or `inline` begins `MethodDecl*`, `}` ends the body, and after consuming `pub`, the
-next token alone selects a field (`IDENT`) or a method (`fn` or `inline`). Likewise
+`fn`, `inline` or `unsafe` begins `MethodDecl*`, `}` ends the body, and after consuming `pub`, the
+next token alone selects a field (`IDENT`) or a method (`fn`, `inline` or `unsafe`). Likewise
 `nocopy` and `noalias` are reserved keywords: `Param` chooses on `noalias` vs `IDENT`,
 and left-factoring `nocopy` lets the single token after it (`struct` vs `union`) select
 `StructDecl` or `UnionDecl`.
@@ -315,7 +315,7 @@ Stmt          ::= LetStmt
                 | IfStmt | WhileStmt | LoopStmt | ForStmt | MatchStmt
                 | ReturnStmt | BreakStmt | ContinueStmt
                 | DeferStmt | DiscardStmt
-                | Block
+                | Block | "unsafe" Block             (* §12.9 *)
                 | ExprStmt
 
 LetStmt       ::= "let" "mut"? IDENT ( ":" Type )? "=" ( "undefined" | Expr ) ";"
@@ -344,7 +344,8 @@ DeferStmt     ::= ( "defer" | "errdefer" ) ( Block | ExprStmt )
 
 Assignment and expression statements share one production because both begin with an
 expression. Whether the left-hand side is assignable is checked afterwards (§7.2). This
-is the standard LL(1) factoring. In `LetStmt`, `undefined` is a reserved keyword (§2.4)
+is the standard LL(1) factoring. So is `unsafe` at the start of a statement: the token
+after it, `{` or `(`, selects a block or an expression. In `LetStmt`, `undefined` is a reserved keyword (§2.4)
 recognized only immediately after `=`, keeping the choice between `undefined` and `Expr`
 strictly LL(1).
 
@@ -377,6 +378,7 @@ IndexOrSlice  ::= Expr ( ".." Expr? )?
 PrimaryExpr   ::= IDENT | "Self"
                 | INT_LIT | FLOAT_LIT | STRING_LIT | CHAR_LIT | "true" | "false"
                 | "(" Expr ")"
+                | "unsafe" "(" Expr ")"             (* §12.9 *)
                 | "." "{" FieldInits "}"           (* struct literal, type from context *)
                 | "." "none"                        (* empty optional, type from context *)
                 | "." "some" "(" Expr ")"           (* populated optional *)
@@ -2264,6 +2266,55 @@ thread's stack and records the copy's address in a WebAssembly global, which eve
 access consults. With separate compilation (§16.7), this block's layout is part of
 every module's cache key.
 
+### 12.9 `unsafe`
+
+Some operations are safe only if the program keeps a promise that nothing checks.
+`unsafe` marks where a program makes one, so that a reader, and `axiom audit`
+([`docs/cli.md`](cli.md)), can find every such place.
+
+These operations need `unsafe`:
+
+- the raw-pointer builtins `@ptr_add`, `@ptr_sub`, `@ptr_from_int`, `@ptr_cast` and
+  `@slice_from_ptr`, which can make a pointer or slice that breaks the access rule (§12.1);
+- `@bit_cast` to a pointer or function pointer from another type;
+- `@cast_slice` to elements that are not plain numbers, or, for a mutable slice, from
+  such elements. Plain numbers are integers, floats and vectors, and arrays and structs of
+  them; a type parameter is not known to be one;
+- `@memory_discard`, which drops the contents of memory that may be in use;
+- calling a function of an `extern "C"` block, or taking it as a value: its code is not
+  checked;
+- calling an `unsafe fn`, or taking it as a value or a generic argument.
+
+They have it in either form:
+
+- **`unsafe { ... }`** is a block: a statement, and a scope as any block is.
+- **`unsafe(e)`** is `e` in parentheses: the same value, and the same place if `e` is one.
+
+```axiom
+let row = unsafe(@ptr_add(base, r * 8));      // r is below the row count
+unsafe(@ptr_add(p, 1)).* = 0;
+unsafe {
+    let s = @slice_from_ptr(p, n);
+    clear(s);
+}
+```
+
+**`unsafe fn`** declares a function whose caller has a promise to keep, which its
+documentation should state. Its body is checked as any other's: the operations in it that
+need `unsafe` are marked there too. An `unsafe fn` may be `pub` and `inline`, a method or
+generic, and may not be `export`ed. A function pointer's type does not say that the
+function is unsafe, so taking the value is what needs `unsafe`, and calling it does not.
+
+`unsafe` changes nothing else: everything that is checked elsewhere (types, bounds,
+overflow, `nocopy`, escaping pointers) is checked in it.
+
+- An `unsafe fn` used outside `unsafe` is an error (`E0712`).
+- The other operations outside `unsafe` are allowed for now, as code written before
+  `unsafe` has them. `--warn=W0712` warns of them. They are to become errors once the
+  standard library is marked.
+- An `unsafe` that holds nothing that needs one is a warning (`W0713`), as is an outer one
+  when all that needs it is in an inner one.
+
 ## 13. SIMD
 
 ### 13.1 Operators on vectors
@@ -2848,6 +2899,7 @@ axiom fmt   <file.ax|dir>... [--check] [--stdout]   # canonical layout (§16.5)
 axiom profile <file.ax | package dir> [-- args]  # sampling profiler (§16.6)
 axiom new   <name>                               # create a package skeleton (§4.6)
 axiom doc   <std | module[.item] | dir> [--search=text]   # signatures and documentation (§16.10)
+axiom audit [<file.ax | package dir>] [--all]    # the operations that need `unsafe`, by package (§12.9)
 axiom cache [path|size|clean]                    # the compiled-module cache (§16.7)
 axiom lsp                                        # the language server, over standard input and output
 axiom version                                    # the compiler's version
@@ -3134,6 +3186,7 @@ it does (and that each is asserted by a test):
 | E0708 | Cannot copy or repeat a `nocopy` value from a place (§5.9) |
 | E0709 | Use of a moved `nocopy` local variable (§5.9) |
 | E0710 | Returning or storing into a global or caller-reachable place a pointer or slice derived from a local variable (§12.2) |
+| E0712 | An `unsafe fn` used outside `unsafe` (§12.9) |
 | E0801 | Type not allowed at the export or import boundary |
 | E0802 | Export name used more than once |
 | E0810 | Comparing vectors with `==` or `<` (use `@lanes_eq`, …) |
@@ -3163,6 +3216,8 @@ it does (and that each is asserted by a test):
 | W0631 | Unreachable `match` arm after `else` |
 | W0655 | An inline error set contains errors the function can never return (§11.3) |
 | W0711 | A local slice or pointer used after the memory it points into was freed or may have moved (§12.1): after it was passed to `mem.free` or `mem.destroy`, or, when it came from a container through a `*Self` method (or from a function given `&container`) that returns a slice or pointer, after a `*mut Self` method that returns none was called on the same container (or it was given as `&mut`). A heuristic, within one function: it has false positives (a `*mut Self` method that does not move the memory) and misses uses through other variables. On by default, for the modules whose tests would run (§17.2); `--no-warn=W0711` turns it off |
+| W0712 | A builtin that needs `unsafe` or a C function used outside `unsafe` (§12.9). Off by default: `--warn=W0712` turns it on, for the modules whose tests would run (§17.2) |
+| W0713 | An `unsafe` that holds nothing that needs one (§12.9), in the modules whose tests would run (§17.2) |
 
 ### 16.4 Runtime trap reporting and stack traces
 

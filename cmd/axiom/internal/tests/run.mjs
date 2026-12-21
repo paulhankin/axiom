@@ -2183,6 +2183,64 @@ await section('axiom test', {
     const off = warnings(['--no-warn=W0711']);
     return off ? `with --no-warn=W0711: ${off}` : null;
   },
+  // (testing/unsafe_marks.ax: what needs `unsafe` (spec §12.9), in it and
+  // outside it; its comments say which lines are which)
+  '--warn=W0712 reports what needs unsafe, and its fixes satisfy it': () => {
+    const src = fs.readFileSync(path.join(root, 'cmd/axiom/internal/tests/testing/unsafe_marks.ax'), 'utf8');
+    const f = path.join(tmp, 'unsafe_marks.ax');
+    fs.writeFileSync(f, src);
+    const check = (flags) => {
+      const r = spawnSync(compiler, ['check', f, '--format=agent-json', ...flags], { encoding: 'utf8' });
+      return JSON.parse(r.stdout).diagnostics;
+    };
+    const byDefault = check([]);
+    if (byDefault.length) return `by default: ${byDefault.map((d) => d.code).join(' ')}`;
+    const want = src.split('\n').flatMap((l, i) => (l.includes('// W0712') ? [`W0712:${i + 1}`] : [])).join(' ');
+    const diags = check(['--warn=W0712']);
+    const got = diags.map((d) => `${d.code}:${d.span.start_line}`).join(' ');
+    if (got !== want) return `expected ${want}\ngot      ${got}`;
+    const edits = diags.flatMap((d) => d.fixes[0].edits).sort((a, b) => b.start_byte - a.start_byte);
+    let b = Buffer.from(src);
+    for (const e of edits) b = Buffer.concat([b.subarray(0, e.start_byte), Buffer.from(e.replacement), b.subarray(e.end_byte)]);
+    fs.writeFileSync(f, b);
+    const after = check(['--warn=W0712']);
+    return after.length ? `after the fixes: ${after.map((d) => `${d.code}:${d.span.start_line}`).join(' ')}` : null;
+  },
+  'axiom audit': () => {
+    const f = 'cmd/axiom/internal/tests/testing/unsafe_marks.ax';
+    const audit = (flags, file = f) => spawnSync(compiler, ['audit', file, ...flags, `--std=${path.join(root, 'std')}`], { encoding: 'utf8', cwd: root });
+    const lines = fs.readFileSync(path.join(root, f), 'utf8').split('\n');
+    const at = (mark) => lines.flatMap((l, i) => (l.includes(mark) ? [i + 1] : [])).join(' ');
+    const r = audit(['--format=agent-json']);
+    if (r.status !== 0) return `status ${r.status}: ${r.stdout}${r.stderr}`;
+    const j = JSON.parse(r.stdout);
+    if (j.schema !== 'axiom-audit/1' || j.c_sources !== 0) return r.stdout;
+    const mine = j.packages.find((p) => p.name === '(program)');
+    const std = j.packages.find((p) => p.name === 'std');
+    if (!mine || !std || std.sites !== null || std.marked + std.unmarked === 0) return `packages: ${r.stdout}`;
+    const where = (u) => mine.sites.filter((s) => s.unsafe === u).map((s) => s.line).join(' ');
+    if (where(false) !== at('// W0712')) return `unmarked: ${where(false)}, expected ${at('// W0712')}`;
+    if (where(true) !== at('// marked')) return `marked: ${where(true)}, expected ${at('// marked')}`;
+    if (mine.unsafe_functions !== 1) return `${mine.unsafe_functions} unsafe functions`;
+    const kinds = [...new Set(mine.sites.map((s) => s.kind))].sort().join(' ');
+    if (kinds !== 'builtin extern unsafe-fn') return `kinds: ${kinds}`;
+    const all = JSON.parse(audit(['--format=agent-json', '--all']).stdout).packages.find((p) => p.name === 'std');
+    if (all.sites.length !== all.marked + all.unmarked) return `--all lists ${all.sites.length} of std's`;
+    const h = audit([]);
+    if (!h.stdout.includes(`${f}:${at('// marked').split(' ')[0]}:`) || !/\(unmarked\)/.test(h.stdout)) return `human:\n${h.stdout}`;
+    // (a package, from the directory it is in: its default output's name is its own)
+    const pkgs = path.join(tmp, 'audit-pkg');
+    fs.mkdirSync(path.join(pkgs, 'pk/src'), { recursive: true });
+    fs.writeFileSync(path.join(pkgs, 'pk/axiom.toml'), '[package]\nname = "pk"\nversion = "0.1.0"\n');
+    fs.writeFileSync(path.join(pkgs, 'pk/src/main.ax'), 'export fn main() i32 {\n    let p = unsafe(@ptr_from_int(*i32, 8));\n    return @int_cast(i32, @int_from_ptr(p)) - 8;\n}\n');
+    for (const cmd of ['check', 'audit']) {
+      const p = spawnSync(compiler, [cmd, 'pk'], { encoding: 'utf8', cwd: pkgs });
+      if (p.status !== 0) return `axiom ${cmd} of a package: ${p.stdout}${p.stderr}`;
+      if (cmd === 'audit' && !/^pk: 1 operation in 'unsafe', 0 outside it/m.test(p.stdout)) return p.stdout;
+    }
+    const bad = audit([], 'cmd/axiom/internal/tests/errors/unsafe_fn_unmarked.ax');
+    return bad.status === 1 && /E0712/.test(bad.stderr + bad.stdout) ? null : `of a wrong program: ${bad.status}`;
+  },
 }, { timed: false });
 
 // The tour (docs/tour.md): each program in docs/tour/ appears verbatim in

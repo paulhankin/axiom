@@ -1,0 +1,181 @@
+// =============================================================================
+// sema_unsafe.ax - what needs `unsafe` (spec §12.9), part of sema.ax.
+//
+// The parser lists a file's `unsafe` blocks and expressions (u.SourceFile's
+// unsafes); an operation that needs one looks itself up there by its span, so
+// the tree holds nothing for it. E0712 is reported here, as the use is
+// checked; W0712, W0713 and `axiom audit` (audit.ax) read the lists after.
+// =============================================================================
+import "ast.ax" as ast;
+import "diag.ax" as dg;
+import "modload.ax" as modl;
+import "types.ax" as ty;
+import "util.ax" as u;
+
+/// What an operation that needs `unsafe` is.
+pub enum UnsafeKind: u8 {
+    BUILTIN,  // a raw-pointer builtin
+    C_CALL,   // a use of an extern "C" function
+    FN_USE,   // a use of an `unsafe fn`
+}
+
+/// One of them, for W0712 and `axiom audit`.
+pub struct UnsafeSite {
+    pub kind: UnsafeKind,
+    pub span: u.Span,
+    pub name: []u8,    // the builtin's or function's name
+    pub marked: bool,  // it is in an `unsafe` block or expression
+    pub module: *mut ast.Module,
+    pub fnd: *mut ast.Decl,  // the function it is in, or nil
+}
+
+/// Whether to keep the sites (only W0712 and `axiom audit` need them).
+pub threadlocal let mut g_unsafe_sites_wanted: bool = false;
+pub threadlocal let mut g_unsafe_sites: u.List.[UnsafeSite] = u.List.[UnsafeSite].{
+    data: @ptr_from_int(*mut UnsafeSite, 0), len: 0, cap: 0 };
+
+// Whether sp is in an `unsafe` block or expression of its file; the
+// innermost is marked as used.
+fn in_unsafe(sp: u.Span) bool {
+    if sp.file < 0 {
+        return false;
+    }
+    let l = &mut u.file_of(sp.file).unsafes;
+    // the last one that starts at or before sp, then outwards: they nest
+    let mut lo: usize = 0;
+    let mut hi = l.len;
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2);
+        if l.at(mid).span.start <= sp.start {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    while lo > 0 {
+        lo -= 1;
+        if sp.end <= l.at(lo).span.end {
+            l.at_mut(lo).used = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+// The operation at sp needs `unsafe`. wrap: it is an expression, which
+// `unsafe(...)` can hold (a generic argument is not).
+fn needs_unsafe(kind: UnsafeKind, sp: u.Span, name: []u8, wrap: bool) void {
+    let marked = in_unsafe(sp);
+    if g_unsafe_sites_wanted {
+        let mut m = u.nil.[ast.Module]();
+        let mut fnd = dnil();
+        if u.notnil(C) {
+            fnd = C.fnd;
+            m = C.tc.mod;
+            if u.isnil(m) and u.notnil(fnd) {
+                m = fnd.module;
+            }
+        }
+        g_unsafe_sites.push(UnsafeSite.{ kind: kind, span: sp, name: name, marked: marked, module: m, fnd: fnd });
+    }
+    if marked or (kind != UnsafeKind.FN_USE) {
+        return;
+    }
+    let d = dg.err(sp, "E0712", u.f1("'%s' is an unsafe function: only 'unsafe' code may use it", name));
+    if wrap {
+        wrap_fix(d, sp);
+    }
+}
+
+// The function f is used at sp (called, or taken as a value).
+fn use_fn(f: *mut ast.Decl, sp: u.Span, wrap: bool) void {
+    if f.is_unsafe {
+        needs_unsafe(UnsafeKind.FN_USE, sp, f.name, wrap);
+    } else if f.extern_c and u.isnil(f.body) {
+        needs_unsafe(UnsafeKind.C_CALL, sp, f.name, wrap);
+    }
+}
+
+fn wrap_fix(d: *mut dg.Diag, sp: u.Span) void {
+    let fx = dg.fix(d, "write 'unsafe(...)'", "suggestion");
+    dg.edit(fx, u.mkspan(sp.file, sp.start, sp.start), "unsafe(");
+    dg.edit(fx, u.mkspan(sp.file, sp.end, sp.end), ")");
+}
+
+fn site_what(s: *UnsafeSite) []u8 {
+    match s.kind {
+        .BUILTIN => { return u.f1("@%s", s.name); }
+        .C_CALL  => { return u.f1("the C function '%s'", s.name); }
+        .FN_USE  => { return u.f1("the unsafe function '%s'", s.name); }
+    }
+}
+
+/// W0712 (--warn=W0712) for the program's own modules: a raw-pointer builtin
+/// or a C function used outside `unsafe`.
+pub fn warn_unmarked() void {
+    let mut last = u.mkspan(-1, 0, 0);
+    for i in 0..g_unsafe_sites.len {
+        let s = g_unsafe_sites.get(i);
+        let again = (s.span.file == last.file) and (s.span.start == last.start) and (s.span.end == last.end);
+        last = s.span;
+        if again or s.marked or (s.kind == UnsafeKind.FN_USE) or u.isnil(s.module) or not modl.own_module(s.module) {
+            continue;
+        }
+        let d = dg.warning(s.span, "W0712", u.f1("%s is used outside 'unsafe'", site_what(&s)));
+        wrap_fix(d, s.span);
+    }
+}
+
+// W0713: the `unsafe` blocks and expressions of the file that hold nothing
+// that needs one.
+fn warn_unneeded_in(f: *u.SourceFile) void {
+    for i in 0..f.unsafes.len {
+        if not f.unsafes.at(i).used {
+            _ = dg.warning(f.unsafes.at(i).span, "W0713", "nothing in this 'unsafe' needs it");
+        }
+    }
+}
+
+/// W0713 for the program's own modules, once they check without an error.
+pub fn warn_unneeded_unsafe() void {
+    for m in modl.g_prog.modules.items() {
+        if not modl.own_module(m) {
+            continue;
+        }
+        warn_unneeded_in(m.file);
+        for i in 0..m.parts.len {
+            if m.parts.at(i).file != m.file {
+                warn_unneeded_in(m.parts.at(i).file);
+            }
+        }
+    }
+}
+
+// Whether every pattern of t's bytes is one of its values, and none reaches
+// memory: numbers and vectors, and arrays and structs of them. What a type
+// parameter stands for is not known.
+fn any_bits(t: *mut ast.Type) bool {
+    if u.isnil(t) {
+        return false;
+    }
+    let k = t.kind;
+    if (k == ast.TY_INT) or (k == ast.TY_FLOAT) or (k == ast.TY_VEC) or (k == ast.TY_V128) or (k == ast.TY_INVALID) {
+        return true;
+    }
+    if k == ast.TY_ARRAY {
+        return any_bits(t.elem);
+    }
+    if (k != ast.TY_STRUCT) or u.isnil(t.decl) {
+        return false;
+    }
+    if t.decl.state == ast.DeclState.UNRESOLVED {
+        resolve_decl(t.decl);
+    }
+    // (a struct is inside itself only through a pointer, where this stops)
+    for i in 0..t.decl.fields.len {
+        if not any_bits(ty.type_field(t, i)) {
+            return false;
+        }
+    }
+    return true;
+}
