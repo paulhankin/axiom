@@ -109,10 +109,116 @@ fn move_or_check_nocopy(e0: *mut ast.Expr) void {
         if not C.flow_dead and not l.moved {
             l.moved = true;
             l.moved_span = e.span;
+            e.moves = true;
+            C.fresh.push(l);
         }
         return;
     }
     check_no_copy(e);
+}
+
+// Whether a value of type t may hold a pointer.
+fn may_point(t: *mut ast.Type) bool {
+    if u.isnil(t) {
+        return true;
+    }
+    let k = t.kind;
+    return not ((k == ast.TY_INT) or (k == ast.TY_FLOAT) or (k == ast.TY_BOOL) or (k == ast.TY_ENUM) or
+                (k == ast.TY_ERROR) or (k == ast.TY_VOID));
+}
+
+fn named_in(from: usize, to: usize, l: *mut ast.Local) bool {
+    for i in from..to {
+        if C.uses.get(i) == l {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Moves the arguments of the call e. starts: where the names of the call, of
+// each argument, and what follows begin in C.uses. An argument after a moved
+// one cannot name it, and one before it (or the receiver) cannot point to it.
+fn move_args(e: *mut ast.Expr, starts: *u.List.[usize]) void {
+    let n = ast.args_of(e).len;
+    for j in 0..n {
+        let a = ast.args_of(e).get(j);
+        let x = unwrap_conv(a);
+        let mut l = u.nil.[ast.Local]();
+        if u.notnil(x) and (x.kind == ast.E_IDENT) and u.notnil(x.ty) and type_is_nocopy(x.ty) {
+            l = ast.local_of(x);
+        }
+        if u.isnil(l) or C.flow_dead or l.moved or (starts.len != (n + 2)) {
+            move_or_check_nocopy(a);
+            continue;
+        }
+        move_or_check_nocopy(a);
+        if named_in(starts.get(0), starts.get(1), l) {
+            shared_move(l, e.a.span);
+        }
+        for k in 0..n {
+            if (k != j) and named_in(starts.get(k + 1), starts.get(k + 2), l) and
+               ((k > j) or may_point(ast.args_of(e).get(k).ty)) {
+                shared_move(l, ast.args_of(e).get(k).span);
+            }
+        }
+    }
+}
+
+fn shared_move(l: *mut ast.Local, sp: u.Span) void {
+    let d = dg.err(sp, "E0709", u.f1("'%s' is used in the call it is moved into", l.name));
+    dg.note(d, l.moved_span, "value moved here");
+}
+
+// The scopes with the defers from `first` on are left here; by an error, if
+// may_fail. A defer cannot use a local that was moved: its new owner has it.
+// (One moved into a value that was still being made is not: the value is
+// dropped, and nothing has it.) They run last to first, and what one moves is
+// moved after it: undo_defers takes that back, for code that goes on.
+fn leave_defers(first: usize, may_fail: bool) void {
+    let fc = C;
+    fc.gone.len = 0;
+    if fc.flow_dead {
+        return;
+    }
+    let mut i = fc.deferred.len;
+    while i > first {
+        i -= 1;
+        let d = fc.deferred.at_mut(i);
+        if d.on_error and not may_fail {
+            continue;
+        }
+        if not d.l.moved {
+            if d.moves {
+                d.l.moved = true;
+                d.l.moved_span = d.moved_span;
+                fc.gone.push(d.l);
+            }
+            continue;
+        }
+        if d.told {
+            continue;
+        }
+        let mut fresh = false;
+        for j in 0..fc.fresh.len {
+            fresh = fresh or (fc.fresh.get(j) == d.l);
+        }
+        if fresh {
+            continue;
+        }
+        d.told = true;
+        let what = u.pick(d.on_error, "an errdefer", "a defer");
+        let g = dg.err(d.l.moved_span, "E0709", u.f2("'%s' is moved here, but %s uses it when the scope is left",
+                                                     d.l.name, what));
+        dg.note(g, d.span, "used here");
+    }
+}
+
+fn undo_defers() void {
+    for i in 0..C.gone.len {
+        C.gone.get(i).moved = false;
+    }
+    C.gone.len = 0;
 }
 
 fn save_moves(n: usize) MoveSnap {

@@ -777,14 +777,23 @@ pointers (`*T`, `*mut T`) and slices (`[]T`, `[]mut T`) are always copyable.
 
 - Rvalues (calls, struct/union/array literals, `@swap(&mut a, &mut b)`, `.some(x)`, `catch`,
   `??`, and `e!` on an rvalue) may produce `nocopy` values freely.
-- Moving a bare local variable `v` is allowed in `return v;`, struct literal fields
-  `S.{ f: v }`, union variant constructors `U.V(v)`, array literals `[v]`, and `.some(v)`,
-  and in the operators that unwrap it: `v catch …`, `v ?? …` and `v!`.
+- A bare local variable `v` (a parameter too) is *moved* where its value is used: `return v;`,
+  `let b = v;`, `dst = v;`, a by-value argument `f(v)` or `self`, struct literal fields
+  `S.{ f: v }`, union variant constructors `U.V(v)`, array literals `[v]`, `.some(v)`, the
+  fallback of `catch` and `??`, and the operators that unwrap it: `v catch …`, `v ?? …` and `v!`.
   Any later read, address-take (`&v`, `&mut v`), method call, or second move of `v` before
-  direct reassignment (`v = …;`) is `E0709`.
-- Copying a `nocopy` value from any other place (including `let b = a;`, `dst = a;`,
-  by-value call arguments `f(a)`, `for x in s`, `match u`, `[e; N]` with `N > 1`, or
-  `return s.f` / `return p.*`) is `E0708` (use pointers `*T`/`*mut T`, `for &x`/`for &mut x`,
+  direct reassignment (`v = …;`) is `E0709`. So is a use of `v` in another argument of the call
+  it is moved into, such as `f(&mut v, v)`.
+- A `defer` that uses `v` must not run once `v` was moved: leaving its scope while `v` is moved,
+  and not assigned since, is `E0709` at the move. An `errdefer` runs only where the scope is
+  left by an error, so `errdefer v.deinit(); … return v;` is right, and
+  `errdefer v.deinit(); let s = S.{ b: v }; g()!;` is not. An error in the expression that `v`
+  is moved into, before it has its value (`return S.{ b: v, n: g()! };`), leaves `v` where it
+  was. A deferred statement may itself move `v`; it is moved then for the defers that run after
+  it, and after the scope.
+- What points into a local that is moved, or came from it, cannot be used after (`E0711`, §12.1).
+- Copying a `nocopy` value from any other place (including `for x in s`, `match u`, `[e; N]`
+  with `N > 1`, or `return s.f` / `return p.*`) is `E0708` (use pointers `*T`/`*mut T`, `for &x`/`for &mut x`,
   `match &u`, `.clone()`, or `@swap(&mut a, &mut b)`). So is `@mem_copy` between slices of a
   `nocopy` type, and `@mem_set` with a value of one.
 - A generic body is checked once, for every type its parameters may stand for (§10.5), so a copy in
@@ -3280,7 +3289,7 @@ it does (and that each is asserted by a test):
 | E0706 | A pointer operation that needs `*mut`, or assignment to a non-place |
 | E0707 | Cannot obtain `*mut` or `[]mut` through an immutable place |
 | E0708 | Cannot copy or repeat a `nocopy` value from a place (§5.9) |
-| E0709 | Use of a moved `nocopy` local variable (§5.9) |
+| E0709 | Use of a moved `nocopy` local variable, by a later `defer` too (§5.9) |
 | E0710 | Returning or storing into a global or caller-reachable place a pointer or slice derived from a local variable (§12.2) |
 | E0711 | A slice or pointer used after the memory it points into was freed, or may have moved (§12.1) |
 | E0712 | An operation that needs `unsafe` outside it: a raw-pointer builtin, a C function or variable, an `unsafe fn`, uninitialized memory for a type that may hold pointers, or a thread given pointers (§12.9) |

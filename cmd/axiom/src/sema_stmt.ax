@@ -14,6 +14,8 @@ import "util.ax" as u;
 fn check_block(b: *mut ast.Stmt) bool {
     let fc = C;
     let entry_dead = fc.flow_dead;
+    let ndeferred = fc.deferred.len;
+    let nfresh = fc.fresh.len;
     scope_push();
     let mut div = false;
     let mut warned = false;
@@ -27,7 +29,10 @@ fn check_block(b: *mut ast.Stmt) bool {
             div = true;
             C.flow_dead = true;
         }
+        fc.fresh.len = nfresh;
     }
+    leave_defers(ndeferred, false);
+    fc.deferred.len = ndeferred;
     scope_pop();
     C.flow_dead = entry_dead or div;
     b.diverges = div;
@@ -92,7 +97,7 @@ fn check_assign(s: *mut ast.Stmt) void {
     }
     if s.op == lx.TK_EQ {
         _ = check_expr_to(&mut s.e2, lt);
-        check_no_copy(s.e2);
+        move_or_check_nocopy(s.e2);
         if direct_ident and (lhs.kind == ast.E_IDENT) and u.notnil(ast.local_of(lhs)) and not C.flow_dead {
             ast.local_of(lhs).moved = false;
         }
@@ -346,7 +351,7 @@ fn check_let(s: *mut ast.Stmt) bool {
             t = ty.t_invalid;
         }
     }
-    check_no_copy(s.e);
+    move_or_check_nocopy(s.e);
     s.local = declare_local(s.name, s.name_span, t, s.is_mut, false);
     s.local.weakened = s.e.weakened;
     s.local.origin_local = expr_local_origin_mask(s.e, &mut s.local.origin_fields);
@@ -609,6 +614,11 @@ fn check_jump_target(label: []u8, sp: u.Span, is_break: bool) i32 {
         return -1;
     }
     let idx = C.loop_moves.len - 1 - @int_cast(usize, d);
+    let mut first = C.deferred.len;
+    while (first > 0) and (C.deferred.at(first - 1).loop_depth >= (C.loop_depth - d)) {
+        first -= 1;
+    }
+    leave_defers(first, false);
     if is_break {
         C.loop_breaks.set(idx, true);
         if not C.flow_dead {
@@ -621,6 +631,7 @@ fn check_jump_target(label: []u8, sp: u.Span, is_break: bool) i32 {
         check_loop_backedge(lm, sp, true);
         loop_cont_record(d, lm.base);
     }
+    undo_defers();
     return d;
 }
 
@@ -638,6 +649,7 @@ fn check_defer(s: *mut ast.Stmt) void {
         _ = dg.err(s.span, "E0641", "errdefer needs a function that returns an error union (!T)");
     }
     let nloc = C.locals.len;
+    let nuses = C.uses.len;
     let pre = save_moves(nloc);
     let saved_base = C.defer_loop_base;
     let saved_dead = C.flow_dead;
@@ -651,10 +663,27 @@ fn check_defer(s: *mut ast.Stmt) void {
             _ = dg.err(s.body.span, "E0640", "control flow cannot leave a deferred statement");
         }
     }
-    restore_moves(pre);
     C.flow_dead = saved_dead;
     C.defer_depth -= 1;
     C.defer_loop_base = saved_base;
+    let first = C.deferred.len;
+    for i in nuses..C.uses.len {
+        let l = C.uses.get(i);
+        let at = @int_cast(usize, l.index);
+        if not type_is_nocopy(l.ty) or (at >= nloc) {
+            continue;
+        }
+        let mut have = false;
+        for j in first..C.deferred.len {
+            have = have or (C.deferred.at(j).l == l);
+        }
+        if not have {
+            C.deferred.push(Deferred.{ l: l, on_error: ast.stmt_more(s).on_error, loop_depth: C.loop_depth,
+                                       span: s.span, told: false, moves: l.moved and
+                                       not pre.moved[at], moved_span: l.moved_span });
+        }
+    }
+    restore_moves(pre);
 }
 
 fn check_leave_ok(sp: u.Span, is_loop_exit: bool) bool {
@@ -672,11 +701,14 @@ fn check_return_value(pe: *mut *mut ast.Expr, sp: u.Span) void {
     }
     _ = check_leave_ok(sp, false);
     let r = C.ret;
+    let nfresh = C.fresh.len;
     if u.isnil(pe) or u.isnil(pe.*) {
         if (r.kind != ast.TY_VOID) and not ((r.kind == ast.TY_ERRUNION) and (r.elem.kind == ast.TY_VOID)) and
            (r.kind != ast.TY_INVALID) {
             _ = dg.err(sp, "E0602", u.f1("this function must return a value of type %s", tstr(r)));
         }
+        leave_defers(0, false);
+        undo_defers();
         return;
     }
     if r.kind == ast.TY_VOID {
@@ -685,6 +717,9 @@ fn check_return_value(pe: *mut *mut ast.Expr, sp: u.Span) void {
         return;
     }
     _ = check_expr(pe.*, r);
+    let vk = pe.*.ty.kind;
+    let may_fail = (r.kind == ast.TY_ERRUNION) and
+                   ((vk == ast.TY_ERROR) or (vk == ast.TY_ERRUNION) or (vk == ast.TY_PARAM));
     if (r.kind == ast.TY_ERRUNION) and not C.ret_err_open {
         let e = pe.*;
         let s = e.ty;
@@ -716,5 +751,8 @@ fn check_return_value(pe: *mut *mut ast.Expr, sp: u.Span) void {
     coerce(pe, r);
     C.in_return = prev_ret;
     move_or_check_nocopy(pe.*);
+    C.fresh.len = nfresh;
+    leave_defers(0, may_fail);
+    undo_defers();
     check_escape(pe.*);
 }
