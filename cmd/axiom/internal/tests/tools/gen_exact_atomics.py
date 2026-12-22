@@ -861,7 +861,7 @@ class Threads:
         inits += ['m_sum: 0', 'm_b: 0', 'm_cnt: 0', 'm_h: 0', f'slots: [{slot0}; {nt}]', f'bytes: [0; {m * nt}]',
                   f'halves: [0; {m * nt}]']
         d.append('    let mut sh = Shared.{ ' + ', '.join(inits) + ' };')
-        spawns = ', '.join(f'thread.spawn(worker, Arg.{{ sh: &mut sh, id: {i} }})!' for i in range(nt))
+        spawns = ', '.join(f'unsafe(thread.spawn(worker, Arg.{{ sh: &mut sh, id: {i} }}))!' for i in range(nt))
         d.append(f'    let mut ts: [{nt}]thread.Thread.[Arg] = [{spawns}];')
         d += ['    for &mut t in ts {', '        t.join();', '    }']
         exp = []
@@ -973,7 +973,7 @@ class Threads:
         # parallel_for
         n = self.pf_n
         d += [f'    let mut pf_out: [{n}]u32 = [0; {n}];', '    let mut pf = Pf.{ out: pf_out[..], sum: 0 };',
-              f'    thread.parallel_for({n}, {nt}, pf_body, &mut pf)!;', '    h = h_u64(0, pf.sum);', '    for x in pf_out {',
+              f'    unsafe(thread.parallel_for({n}, {nt}, pf_body, &mut pf))!;', '    h = h_u64(0, pf.sum);', '    for x in pf_out {',
               '        h = h_u32(h, x);', '    }']
         xs = [(i * 2654435761) & 0xffffffff for i in range(n)]
         h = mix(0, sum(xs) & M64)

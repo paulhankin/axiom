@@ -23,6 +23,7 @@ pub enum UnsafeKind: u8 {
     C_CALL,   // a use of an extern "C" function
     C_VAR,    // a use of an extern "C" variable
     FN_USE,   // a use of an `unsafe fn`
+    SHARE,    // a thread given a value that holds pointers: std/thread and std/thread/pool
     UNINIT,   // std/mem's memory of unspecified contents for a type that could hold a forged pointer
 }
 
@@ -115,6 +116,10 @@ fn unmarked(kind: UnsafeKind, sp: u.Span, name: []u8) *mut dg.Diag {
         msg = u.f1("the C function '%s' needs 'unsafe': its code is not checked", name);
     } else if kind == UnsafeKind.C_VAR {
         msg = u.f1("the C variable '%s' needs 'unsafe': C code may give it any contents, at any time", name);
+    } else if kind == UnsafeKind.SHARE {
+        msg =
+            u.f1("%s gives another thread a value that holds pointers, which needs 'unsafe': nothing checks that the memory outlives the thread, or that they don't race",
+                 name);
     } else if kind == UnsafeKind.UNINIT {
         msg = u.f1("mem.%s leaves the contents unspecified, which could be forged pointers: it needs 'unsafe'", name);
     }
@@ -125,6 +130,88 @@ fn unmarked(kind: UnsafeKind, sp: u.Span, name: []u8) *mut dg.Diag {
 fn use_global(d: *mut ast.Decl, sp: u.Span) void {
     if d.extern_c {
         needs_unsafe(UnsafeKind.C_VAR, sp, d.name, true);
+    }
+}
+
+// Whether a value of type t can hold a pointer.
+fn holds_pointer(t: *mut ast.Type, depth: i32) bool {
+    if u.isnil(t) or (depth >= 8) {
+        return false;
+    }
+    let k = t.kind;
+    if (k == ast.TY_PTR) or (k == ast.TY_SLICE) or (k == ast.TY_PARAM) {
+        return true;
+    }
+    if (k == ast.TY_OPT) or (k == ast.TY_ERRUNION) or (k == ast.TY_ARRAY) {
+        return holds_pointer(t.elem, depth + 1);
+    }
+    if k == ast.TY_STRUCT {
+        let d = t.decl;
+        if u.isnil(d) {
+            return false;
+        }
+        if d.state == ast.DeclState.UNRESOLVED {
+            resolve_decl(d);
+        }
+        for i in 0..d.fields.len {
+            if u.notnil(d.fields.at(i).ty) and holds_pointer(ty.type_field(t, i), depth + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if k == ast.TY_UNION {
+        let d = t.decl;
+        if u.isnil(d) {
+            return false;
+        }
+        if d.state == ast.DeclState.UNRESOLVED {
+            resolve_decl(d);
+        }
+        for i in 0..d.variants.len {
+            if u.isnil(d.variants.at(i).ty) {
+                continue;
+            }
+            let vt = ty.type_variant(t, i);
+            if u.notnil(vt) and holds_pointer(vt, depth + 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+// f, a function given the generic arguments gargs, is used at sp: whether it
+// starts or feeds a thread, with a value that can hold pointers.
+fn use_thread(f: *mut ast.Decl, gargs: []*mut ast.Type, sp: u.Span) void {
+    if u.isnil(f.module) or (gargs.len == 0) or not modl.is_library_module(f.module) {
+        return;
+    }
+    let mut name: []u8 = "";
+    if u.isnil(f.owner) and u.ends(f.module.path, "/thread.ax") {
+        if u.str_eq(f.name, "parallel_for") {
+            needs_unsafe(UnsafeKind.SHARE, sp, "thread.parallel_for", true);  // (its context is a pointer)
+            return;
+        }
+        if u.str_eq(f.name, "spawn") {
+            name = "thread.spawn";
+        }
+    } else if u.notnil(f.owner) and u.ends(f.module.path, "/thread/pool.ax") {
+        if u.str_eq(f.name, "submit") {
+            name = "Pool.submit";
+        } else if u.str_eq(f.name, "run") {
+            name = "Pool.run";
+        }
+    }
+    if name.len == 0 {
+        return;
+    }
+    for t in gargs {
+        if holds_pointer(t, 0) {
+            needs_unsafe(UnsafeKind.SHARE, sp, name, true);
+            return;
+        }
     }
 }
 
@@ -188,6 +275,7 @@ fn site_what(s: *UnsafeSite) []u8 {
         .C_CALL  => { return u.f1("the C function '%s'", s.name); }
         .C_VAR   => { return u.f1("the C variable '%s'", s.name); }
         .FN_USE  => { return u.f1("the unsafe function '%s'", s.name); }
+        .SHARE   => { return u.f1("%s with a value that holds pointers", s.name); }
         .UNINIT  => { return u.f1("mem.%s of a type that is not plain data", s.name); }
     }
 }

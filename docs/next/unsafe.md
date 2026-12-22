@@ -8,7 +8,9 @@
   - the functions and variables of `extern "C"` blocks;
   - functions declared `unsafe fn`, which is new too;
   - `mem.alloc`, `mem.alloc_aligned`, `mem.new` and `mem.realloc` for types that can hold
-    pointers. `mem.alloc_zeroed` and its like need no mark.
+    pointers. `mem.alloc_zeroed` and its like need no mark;
+  - `thread.spawn`, `Pool.submit` and `Pool.run` given a value that can hold pointers, and
+    `thread.parallel_for`: nothing checks that the memory outlives the thread, or races.
 
   To update a program, apply each error's fix, or look at the place first: the fix wraps
   the one operation, or names the zeroed function. `--allow-unmarked` turns the error off

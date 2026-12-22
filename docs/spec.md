@@ -2201,7 +2201,7 @@ shared, `@atomic_wait` also traps. Programs that never block don't notice either
 `std/thread`:
 
 - `spawn(alloc, f, arg) !Thread[T]` runs `f(arg)` on a new thread. `arg: T` is copied.
-  To share data, pass a pointer, and synchronize access to it.
+  To share data, pass a pointer, and synchronize access to it: that takes `unsafe` (§12.9).
 - `Thread.join()` waits for `f` to return and releases the thread's resources;
   `Thread.is_finished()` says whether it has (then `join` does not wait).
 - `exit()` ends the calling thread at once, if `spawn` started it, as the return of
@@ -2330,6 +2330,10 @@ These operations need `unsafe`:
 - calling a function of an `extern "C"` block, or taking it as a value: its code is not
   checked;
 - any use of a variable of an `extern "C"` block: C code decides what it holds;
+- `thread.spawn`, `Pool.submit` and `Pool.run` with a value whose type can hold a pointer or
+  a slice, and `thread.parallel_for`, as nothing checks that what is shared outlives the
+  thread, or that the threads don't race for a pointer or a slice (§12.8.2). Plain values,
+  copied to the thread, need no mark;
 - calling an `unsafe fn`, or taking it as a value or a generic argument.
 
 They have it in either form:
@@ -3238,7 +3242,7 @@ it does (and that each is asserted by a test):
 | E0709 | Use of a moved `nocopy` local variable (§5.9) |
 | E0710 | Returning or storing into a global or caller-reachable place a pointer or slice derived from a local variable (§12.2) |
 | E0711 | A local slice or pointer used after the memory it points into was freed, or may have moved (§12.1) |
-| E0712 | An operation that needs `unsafe` outside it: a raw-pointer builtin, a C function, an `unsafe fn`, or uninitialized memory for a type that may hold pointers (§12.9) |
+| E0712 | An operation that needs `unsafe` outside it: a raw-pointer builtin, a C function or variable, an `unsafe fn`, uninitialized memory for a type that may hold pointers, or a thread given pointers (§12.9) |
 | E0801 | Type not allowed at the export or import boundary |
 | E0802 | Export name used more than once |
 | E0810 | Comparing vectors with `==` or `<` (use `@lanes_eq`, …) |

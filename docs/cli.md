@@ -101,7 +101,7 @@ the current directory), and builds nothing.
 - `--format=agent-json` prints one object (schema `axiom-audit/1`): `packages`, each with
   `name`, `marked`, `unmarked`, `unsafe_functions` (those it declares) and `sites` (`null`
   when not listed), and `c_sources`. A site has `file`, `line`, `col`, `kind` (`builtin`,
-  `extern` or `unsafe-fn`), `name`, `function` (the one it is in) and `unsafe`.
+  `extern`, `thread`, `uninit` or `unsafe-fn`), `name`, `function` (the one it is in) and `unsafe`.
 
 The exit status is 0 when the program checks, whatever the report says.
 
