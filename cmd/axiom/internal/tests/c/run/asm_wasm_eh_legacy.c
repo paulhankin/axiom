@@ -2,14 +2,12 @@
 /* wasm-only */
 /* The exception handling's legacy form in file-scope asm and asm
    statements (docs/c.md "Inline assembly"): try with catch_all, rethrow
-   of the catch_all, delegate to an enclosing try (flat and folded), beside
-   try_table; ref.null exn and ref.is_null. A longjmp is the exception. */
-#include <setjmp.h>
+   of the catch_all, delegate to an enclosing try (flat and folded), catch
+   of a tag. Nothing of the newer form is in the module (no setjmp, no
+   exnref): engines refuse one with both. */
 #include <stdint.h>
 #include "host.h"
 
-static jmp_buf env;
-static void jump(void) { longjmp(env, 1); }
 static void stay(void) {}
 
 /* a function pointer is an i64 on wasm64; call_indirect's index an i32 */
@@ -21,7 +19,8 @@ static void stay(void) {}
 #define IDX "(local.get $f)"
 #endif
 
-__asm__("(func $legacy (export \"legacy\") (param $f " FP ") (result i32)\n"
+__asm__("(tag $jumped (param i32))\n"
+        "(func $legacy (export \"legacy\") (param $f " FP ") (result i32)\n"
         "  try (result i32)\n"
         "    (call_indirect (param) (result) " IDX ")\n"
         "    i32.const 0\n"
@@ -48,6 +47,8 @@ __asm__("(func $legacy (export \"legacy\") (param $f " FP ") (result i32)\n"
         "    i32.const 3\n"
         "  end)\n");
 
+static void jump(void) { __asm__ volatile("i32.const 41 throw $jumped"); }
+
 int legacy(void (*f)(void));
 int again(void (*f)(void));
 int delegated(void (*f)(void));
@@ -56,16 +57,13 @@ static int (*volatile fns[3])(void (*)(void)) = {legacy, again, delegated};
 
 int main(void) {
     for (int k = 0; k < 3; k++) {
-        if (setjmp(env) == 0) {
-            print_i64(fns[k](stay));
-            print_i64(fns[k](jump));
-        } else {
-            print_i64(-1);
-        }
+        print_i64(fns[k](stay));
+        print_i64(fns[k](jump));
     }
-    int null;
-    __asm__("ref.null exn ref.is_null local.set %0" : "=r"(null));
-    print_i64(null);
+    int tagged;
+    __asm__("try (result i32) i32.const 6 throw $jumped catch $jumped i32.const 1 i32.add end local.set %0"
+            : "=r"(tagged));
+    print_i64(tagged);
     int folded;
     __asm__("(local.set %0 (try (result i32) (do (i32.const 5)) (catch_all (i32.const 6))))" : "=r"(folded));
     print_i64(folded);
@@ -77,5 +75,5 @@ int main(void) {
 /* expect: 2 */
 /* expect: 0 */
 /* expect: 3 */
-/* expect: 1 */
+/* expect: 7 */
 /* expect: 5 */

@@ -2585,7 +2585,9 @@ no other tool is needed:
   `exnref`), `throw_ref`, the `exnref` type, `ref.null exn` and `ref.is_null`; and the
   extension's legacy form, which engines still take: `try bt ... catch $tag ... catch_all
   ... end`, `try bt ... delegate l`, `rethrow l` of a catch, flat and folded as `(try bt
-  (do ...) (catch $tag ...) (catch_all ...))` and `(try bt (do ...) (delegate l))`). So
+  (do ...) (catch $tag ...) (catch_all ...))` and `(try bt (do ...) (delegate l))`). Newer
+  engines (Node 25 on) refuse a module that has both forms, and `setjmp` is compiled to the
+  newer one, so a program with it can't use the legacy form there. So
   every instruction that the ten extensions of `--features` can enable assembles and is
   validated. A table of them is generated from the specification's opcode tables by
   `cmd/internal/tools/gen_wasm_table.py`. Not, by rule: the reference types' instructions

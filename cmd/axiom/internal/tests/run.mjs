@@ -1872,6 +1872,9 @@ await section('', {
       const t = json.tests.find((x) => x.name === tname);
       const frames = t && t.failure && (kind === 'stack' ? t.failure.stack : t.failure.error_trace);
       const got = frames ? render(frames) : '(none)';
+      // (there the engine's own limit may be reached first, depending on the
+      // size of its frames: the trace is then the one of the other levels)
+      if (want !== want0 && got === want0.trim()) continue;
       if (got !== want.trim()) return `"${tname}" ${kind}:\n  expected ${want.trim()}\n  got      ${got}`;
     }
     return null;
@@ -2130,6 +2133,15 @@ await section('std/internal/runtime/host.mjs', {
       const r = spawnSync(process.execPath, [path.join(root, 'std/internal/runtime/host.mjs'), out, '--', z],
         { encoding: 'utf8', env: { ...process.env, TZ: z } });
       if (r.status === 3) return { skip: true, reason: 'no time zone database' };
+      if (r.status === 0 && r.stdout.trim() !== '0') {
+        // (the engine has a database of its own, whose past can be another
+        // version's: +VERSION is macOS's)
+        const read = (n) => { try { return fs.readFileSync(`/usr/share/zoneinfo/${n}`, 'latin1').slice(0, 100); } catch { return ''; } };
+        const sys = (/^\s*(\d{4}[a-z]+)\s*$/.exec(read('+VERSION')) || /^# version (\d{4}[a-z]+)/.exec(read('tzdata.zi')) || [])[1];
+        if (sys && process.versions.tz && sys !== process.versions.tz) {
+          return { skip: true, reason: `${z}: node's time zones are ${process.versions.tz}'s, the system's ${sys}'s` };
+        }
+      }
       if (r.status !== 0 || r.stdout.trim() !== '0') return `${z}: status ${r.status}, mismatches: ${r.stdout}${r.stderr}`;
     }
     return null;
