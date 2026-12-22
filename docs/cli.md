@@ -205,6 +205,7 @@ that lacks the extensions it was built with.
 | `--allow-unmarked` | Allow raw-pointer builtins, C functions and uninitialized memory for pointers outside `unsafe`, which is otherwise an error (`E0712`, spec §12.9): for a program written before `unsafe`, while it is changed over. An `unsafe fn` still needs it. It also turns off the checks that follow pointers through calls (`E0710`, §12.2) and makes `E0711` (§12.1) a warning, `W0711`. |
 | `--warn=W0712` | With `--allow-unmarked`, warn of what it allows. Off by default. |
 | `--no-warn=W0711` | Turn off `W0711`, which is on by default: `E0711` (a local slice or pointer used after the memory it points into was freed or may have moved, spec §12.1) where it is a warning, in the modules of `std` and `lib` and with `--allow-unmarked`. |
+| `--no-warn=W0714` | Turn off `W0714`, which is on by default: a value that owns memory or a handle and that some path of the function does not release (spec §5.9). |
 
 ### C sources
 

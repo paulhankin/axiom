@@ -2207,7 +2207,7 @@ await section('axiom test', {
     const f = path.join(tmp, 'unsafe_marks.ax');
     fs.writeFileSync(f, src);
     const check = (flags) => {
-      const r = spawnSync(compiler, ['check', f, '--format=agent-json', ...flags], { encoding: 'utf8' });
+      const r = spawnSync(compiler, ['check', f, '--format=agent-json', '--no-warn=W0714', ...flags], { encoding: 'utf8' });
       return JSON.parse(r.stdout).diagnostics;
     };
     const allowed = check(['--allow-unmarked']);

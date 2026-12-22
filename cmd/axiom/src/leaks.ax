@@ -1,0 +1,1150 @@
+// =============================================================================
+// leaks.ax - W0714: a local that owns something, and a path of the function that
+// neither releases it nor moves it on (spec §5.9).
+//
+// An owner is a value of a `nocopy` type with a method that releases it: deinit,
+// or, if it has none, close, join, free, destroy or detach. sema_moves.ax says
+// where a local is moved. One made empty (Vec.init()) has nothing to release
+// until something is given a *mut to it. A value in an optional or an error union
+// is not followed until it is unwrapped, nor one in a field. In a test and in
+// main, only what a path that ends without an error leaves is reported.
+// =============================================================================
+import "ast.ax" as ast;
+import "diag.ax" as dg;
+import "lexer.ax" as lx;
+import "modload.ax" as modl;
+import "origins.ax" as org;
+import "util.ax" as u;
+
+// What a local has to release on the path being walked.
+const EMPTY: u8 = 1;
+const LIVE: u8 = 2;
+const GONE: u8 = 3;  // released, moved, or a defer releases it
+const SOME: u8 = 4;  // GONE on one path to here and LIVE on another
+const STATE: u8 = 7;
+const ONERR: u8 = 8;   // an errdefer releases it
+const COVER: u8 = 16;  // with GONE: a defer releases what the local holds then
+
+const BUSY: u8 = 9;  // Decl.own_ret: being found
+
+struct Slot {
+    l: *mut ast.Local,
+    at: u.Span,
+    depth: usize,  // of its scope
+    said: bool,
+}
+
+struct Target {
+    depth: usize,  // the scopes outside the loop
+    out: ?u.List.[u8],
+}
+
+let mut g_slots: u.List.[Slot] = u.List.[Slot].{ data: unsafe(@ptr_from_int(*mut Slot, 0)), len: 0, cap: 0 };
+let mut g_st: u.List.[u8] = u.List.[u8].{ data: unsafe(@ptr_from_int(*mut u8, 0)), len: 0, cap: 0 };
+let mut g_loops: u.List.[Target] = u.List.[Target].{ data: unsafe(@ptr_from_int(*mut Target, 0)), len: 0, cap: 0 };
+// Moved into a value that is still being made: theirs until it is.
+let mut g_fresh: u.List.[usize] = u.List.[usize].{ data: unsafe(@ptr_from_int(*mut usize, 0)), len: 0, cap: 0 };
+let mut g_depth: usize = 0;
+let mut g_dead: bool = false;  // the path has ended
+let mut g_lax: bool = false;   // in a test or main
+let mut g_defer: u8 = 0;       // walking a defer's body: 1, an errdefer's: 2
+
+fn converted(e0: *mut ast.Expr) *mut ast.Expr {
+    let mut e = e0;
+    while u.notnil(e) and ((e.kind == ast.E_CONV) or (e.kind == ast.E_OPT_SOME)) {
+        e = e.a;
+    }
+    return e;
+}
+
+fn has_release(d: *mut ast.Decl, name: []u8) bool {
+    for m in d.methods.items() {
+        if (m.self_kind != ast.SELF_NONE) and (m.param_types.len == 1) and u.str_eq(m.name, name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn other_release(n: []u8) bool {
+    return u.str_eq(n, "close") or u.str_eq(n, "join") or u.str_eq(n, "free") or u.str_eq(n, "destroy") or
+           u.str_eq(n, "detach");
+}
+
+fn owner(t: *mut ast.Type) bool {
+    if u.isnil(t) or ((t.kind != ast.TY_STRUCT) and (t.kind != ast.TY_UNION)) or u.isnil(t.decl) or
+       not t.decl.is_nocopy {
+        return false;
+    }
+    let d = t.decl;
+    return has_release(d, "deinit") or has_release(d, "close") or has_release(d, "join") or has_release(d, "free") or
+           has_release(d, "destroy") or has_release(d, "detach");
+}
+
+// Whether the method f leaves its receiver with nothing to release.
+fn is_release(f: *mut ast.Decl) bool {
+    if u.isnil(f) or u.isnil(f.owner) or (f.self_kind == ast.SELF_NONE) {
+        return false;
+    }
+    let n = f.name;
+    if u.str_eq(n, "deinit") or u.starts(n, "release") or u.starts(n, "take") or u.starts(n, "into_") {
+        return true;
+    }
+    return other_release(n) and not has_release(f.owner, "deinit");
+}
+
+// ---- a call's arguments, a method's receiver first ---------------------------
+
+fn arg_count(e: *mut ast.Expr) usize {
+    let n = ast.args_of(e).len;
+    if org.has_receiver(e) {
+        return n + 1;
+    }
+    return n;
+}
+
+fn arg_at(e: *mut ast.Expr, i: usize) *mut ast.Expr {
+    if org.has_receiver(e) {
+        if i == 0 {
+            return org.receiver(e);
+        }
+        return ast.args_of(e).get(i - 1);
+    }
+    return ast.args_of(e).get(i);
+}
+
+fn arg_released(e: *mut ast.Expr, i: usize) bool {
+    let f = org.callee(e);
+    if u.isnil(f) or (i >= 64) {
+        return false;
+    }
+    if (i == 0) and org.has_receiver(e) and is_release(f) {
+        return true;
+    }
+    return ((releases(f) >> @int_cast(u32, i)) & 1) != 0;
+}
+
+// The local e is, or whose address it is; a part of it too, with parts.
+fn root_of(e0: *mut ast.Expr, parts: bool) *mut ast.Local {
+    let mut e = e0;
+    while u.notnil(e) {
+        let k = e.kind;
+        if k == ast.E_IDENT {
+            return ast.local_of(e);
+        }
+        if (k == ast.E_CONV) or ((k == ast.E_UNARY) and (ast.op_of(e) == lx.TK_AMP)) or (k == ast.E_DEREF) or
+           (parts and ((k == ast.E_FIELD) or (k == ast.E_INDEX) or (k == ast.E_SLICE))) {
+            e = e.a;
+        } else {
+            break;
+        }
+    }
+    return u.nil.[ast.Local]();
+}
+
+// The calls and returned values of a body.
+struct Facts {
+    rets: u.List.[*mut ast.Expr],
+    calls: u.List.[*mut ast.Expr],
+    swaps: u.List.[*mut ast.Expr],
+    fields: u.List.[*mut ast.Expr],  // of a parameter
+    lets: u.List.[*mut ast.Stmt],
+    sets: u.List.[*mut ast.Stmt],
+    whole: bool,  // a parameter is used as a whole
+}
+
+fn is_param(e: *mut ast.Expr) bool {
+    let l = root_of(e, false);
+    return u.notnil(l) and l.is_param;
+}
+
+fn scan_e(f: *mut Facts, e: *mut ast.Expr) void {
+    if u.isnil(e) {
+        return;
+    }
+    let k = e.kind;
+    if (k == ast.E_CALL) and (ast.call_kind_of(e) != ast.CALLK_VARIANT) {
+        f.calls.push(e);
+    }
+    if (k == ast.E_FIELD) and (ast.field_kind_of(e) == ast.FK_STRUCT) and is_param(e.a) {
+        f.fields.push(e);
+        return;
+    }
+    f.whole = f.whole or is_param(e);
+    scan_e(f, e.a);
+    if k == ast.E_FIELD {
+        return;  // (a method's receiver is its operand b too)
+    }
+    if k == ast.E_BUILTIN {
+        if ast.builtin_of(e) == ast.BI_SWAP {
+            f.swaps.push(e);
+        }
+        if u.notnil(e.more) {
+            for i in 0..e.more.bargs.len {
+                scan_e(f, e.more.bargs.at_mut(i).e);
+            }
+        }
+        return;
+    }
+    if k == ast.E_STRUCT_LIT {
+        if u.notnil(e.more) {
+            for i in 0..e.more.inits.len {
+                scan_e(f, e.more.inits.at_mut(i).value);
+            }
+        }
+        return;
+    }
+    if (k == ast.E_CATCH) or (k == ast.E_ORELSE) {
+        scan_e(f, ast.handler_expr(e));
+        scan_s(f, ast.handler_block(e));
+        return;
+    }
+    let b = ast.b_of(e);
+    if (b != e.a) and (u.isnil(e.a) or (b != e.a.a)) {
+        scan_e(f, b);
+    }
+    if k != ast.E_CALL {
+        scan_e(f, ast.c_of(e));
+    }
+    for a in ast.args_of(e).items() {
+        scan_e(f, a);
+    }
+}
+
+fn scan_s(f: *mut Facts, s: *mut ast.Stmt) void {
+    if u.isnil(s) {
+        return;
+    }
+    if (s.kind == ast.S_RETURN) and u.notnil(s.e) {
+        f.rets.push(s.e);
+    }
+    if s.kind == ast.S_LET {
+        f.lets.push(s);
+    }
+    if s.kind == ast.S_ASSIGN {
+        f.sets.push(s);
+    }
+    if (s.kind != ast.S_ASSIGN) or (s.op != lx.TK_EQ) or u.isnil(s.e) or
+       ((s.e.kind != ast.E_FIELD) and (s.e.kind != ast.E_DEREF)) or not is_param(s.e.a) {  // (set, and not used)
+        scan_e(f, s.e);
+    }
+    scan_e(f, s.e2);
+    scan_s(f, s.body);
+    scan_s(f, s.els);
+    for x in s.stmts.items() {
+        scan_s(f, x);
+    }
+    if (s.kind == ast.S_MATCH) and u.notnil(s.more) {
+        for i in 0..s.more.arms.len {
+            if not s.more.arms.at(i).alt {
+                scan_s(f, s.more.arms.at_mut(i).body);
+            }
+        }
+    }
+}
+
+fn facts_of(d: *mut ast.Decl) Facts {
+    let mut f = Facts.{ rets: u.List.[*mut ast.Expr].empty(), calls: u.List.[*mut ast.Expr].empty(),
+                        swaps: u.List.[*mut ast.Expr].empty(), fields: u.List.[*mut ast.Expr].empty(),
+                        lets: u.List.[*mut ast.Stmt].empty(), sets: u.List.[*mut ast.Stmt].empty(), whole: false };
+    scan_s(&mut f, d.body);
+    return f;
+}
+
+fn param_bit(d: *mut ast.Decl, l: *mut ast.Local) u64 {
+    for p in 0..d.params.len {
+        if (d.params.at(p).local == l) and (p < 64) {
+            return @as(u64, 1) << @int_cast(u32, p);
+        }
+    }
+    return 0;
+}
+
+// The pointer parameters (a bit each) whose owner d releases, or swaps away.
+fn releases(d: *mut ast.Decl) u64 {
+    if u.isnil(d.body) or d.poisoned or d.own_rel_done {
+        return d.own_rel;
+    }
+    d.own_rel_done = true;  // (a recursive call: what is known so far)
+    let mut any = false;
+    for p in 0..d.param_types.len {
+        let t = d.param_types[p];
+        any = any or (u.notnil(t) and (t.kind == ast.TY_PTR) and t.is_mut and owner(t.elem));
+    }
+    if not any {
+        return 0;
+    }
+    let f = facts_of(d);
+    for c in f.calls.items() {
+        for i in 0..arg_count(c) {
+            let l = root_of(arg_at(c, i), false);
+            if u.notnil(l) and l.is_param and arg_released(c, i) {
+                d.own_rel = d.own_rel | param_bit(d, l);
+            }
+        }
+    }
+    for x in f.swaps.items() {
+        for i in 0..x.more.bargs.len {
+            let l = root_of(x.more.bargs.at_mut(i).e, false);  // (it gets what was in the other)
+            if u.notnil(l) and l.is_param {
+                d.own_rel = d.own_rel | param_bit(d, l);
+            }
+        }
+    }
+    return d.own_rel;
+}
+
+// ---- what a value has to release ----------------------------------------------
+
+// Whether what an owner of type t has to release is in its field: whether its
+// release method uses the field.
+fn released_by(t: *mut ast.Type, field: []u8) bool {
+    for m in t.decl.methods.items() {
+        if (m.param_types.len != 1) or not is_release(m) or u.isnil(m.body) {
+            continue;
+        }
+        let f = facts_of(m);
+        if f.whole or (f.fields.len == 0) {
+            return true;
+        }
+        for x in f.fields.items() {
+            if u.str_eq(x.name, field) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+// Whether e, by its type, is nothing that has to be released: a number of no
+// handle, a view, or a variable of a type that can be copied. A []mut T may be
+// memory, and an integer a handle.
+fn borrowed(e: *mut ast.Expr) bool {
+    let t = e.ty;
+    if u.isnil(t) {
+        return false;
+    }
+    let k = t.kind;
+    if (k == ast.TY_FLOAT) or (k == ast.TY_BOOL) or (k == ast.TY_ENUM) or (k == ast.TY_FN) {
+        return true;
+    }
+    if (e.kind != ast.E_IDENT) and (e.kind != ast.E_FIELD) {
+        return (k == ast.TY_SLICE) and not t.is_mut;
+    }
+    return ((k == ast.TY_SLICE) and not t.is_mut) or (k == ast.TY_PTR) or
+           (((k == ast.TY_STRUCT) or (k == ast.TY_UNION)) and not t.decl.is_nocopy);
+}
+
+// Whether e is made of constants, views and empty owners.
+fn empty_value(e0: *mut ast.Expr) bool {
+    let e = converted(e0);
+    if u.isnil(e) or is_error(e) {
+        return true;
+    }
+    if e.kind == ast.E_TRY {
+        return empty_value(e.a);
+    }
+    if owner(e.ty) and (e.kind != ast.E_STRUCT_LIT) {
+        return given(e) == EMPTY;
+    }
+    let k = e.kind;
+    if (k == ast.E_INT) or (k == ast.E_FLOAT) or (k == ast.E_STRING) or (k == ast.E_BOOL) or (k == ast.E_OPT_NONE) or
+       (k == ast.E_EMPTY_SLICE) or e.is_const {
+        return true;
+    }
+    if (k == ast.E_IDENT) and u.isnil(ast.local_of(e)) {
+        return true;  // (undefined, a constant)
+    }
+    if borrowed(e) {
+        return true;
+    }
+    if (k == ast.E_SLICE) and (ast.index_kind_of(e) == ast.IDX_ARRAY) {
+        return true;  // (of an array: nobody's to free)
+    }
+    if k == ast.E_FIELD {
+        let fk = ast.field_kind_of(e);
+        return (fk == ast.FK_VARIANT_UNIT) or (fk == ast.FK_CONST) or (fk == ast.FK_DECL);
+    }
+    if k == ast.E_BUILTIN {
+        if u.notnil(e.more) {
+            for i in 0..e.more.bargs.len {
+                if not empty_value(e.more.bargs.at_mut(i).e) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if k == ast.E_STRUCT_LIT {
+        if u.notnil(e.more) {
+            for i in 0..e.more.inits.len {
+                if not empty_value(e.more.inits.at_mut(i).value) and
+                   (not owner(e.ty) or released_by(e.ty, e.more.inits.at(i).name)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    if (k == ast.E_ARRAY_LIT) or (k == ast.E_ARRAY_REPEAT) {
+        if (k == ast.E_ARRAY_REPEAT) and not empty_value(e.a) {
+            return false;
+        }
+        for a in ast.args_of(e).items() {
+            if not empty_value(a) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (k == ast.E_CALL) and (ast.call_kind_of(e) != ast.CALLK_VARIANT) {
+        return returned(org.callee(e)) == EMPTY;
+    }
+    return false;
+}
+
+// Whether e, a part of l or a pointer into it, has something to release.
+fn part_matters(l: *mut ast.Local, e0: *mut ast.Expr) bool {
+    let mut e = e0;
+    while u.notnil(e) and (e.kind != ast.E_IDENT) {
+        if (e.kind == ast.E_FIELD) and u.notnil(e.a) and (e.a.kind == ast.E_IDENT) {
+            return not owner(l.ty) or released_by(l.ty, e.name);
+        }
+        e = e.a;
+    }
+    return true;
+}
+
+// Whether the local l is made empty and is given nothing to release after that.
+fn stays_empty(f: *Facts, l: *mut ast.Local) bool {
+    let mut made = false;
+    for s in f.lets.items() {
+        if s.local == l {
+            made = u.notnil(s.e) and empty_value(s.e);
+        }
+    }
+    if not made or (f.swaps.len > 0) {
+        return false;
+    }
+    for s in f.sets.items() {
+        if (root_of(s.e, true) == l) and not empty_value(s.e2) and part_matters(l, s.e) {
+            return false;
+        }
+    }
+    for c in f.calls.items() {
+        let g = org.callee(c);
+        for i in 0..arg_count(c) {
+            let a = arg_at(c, i);
+            if (root_of(a, true) == l) and part_matters(l, a) and
+               (u.isnil(g) or (i >= g.param_types.len) or u.isnil(g.param_types[i]) or g.param_types[i].is_mut) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// What the results of d have to release: EMPTY if none has anything.
+fn returned(d: *mut ast.Decl) u8 {
+    if u.isnil(d) or u.isnil(d.body) or d.poisoned or (d.own_ret == BUSY) {
+        return LIVE;
+    }
+    if d.own_ret != 0 {
+        return d.own_ret;
+    }
+    d.own_ret = BUSY;
+    let f = facts_of(d);
+    let mut r = EMPTY;
+    for e in f.rets.items() {
+        let x = converted(e);
+        if u.notnil(x) and (x.kind == ast.E_IDENT) and u.notnil(ast.local_of(x)) {
+            if not stays_empty(&f, ast.local_of(x)) {
+                r = LIVE;
+            }
+        } else if not empty_value(x) {
+            r = LIVE;
+        }
+    }
+    if f.rets.len == 0 {
+        r = LIVE;
+    }
+    d.own_ret = r;
+    return r;
+}
+
+// What the owner e gives has to release.
+fn given(e0: *mut ast.Expr) u8 {
+    let e = converted(e0);
+    if u.isnil(e) {
+        return EMPTY;
+    }
+    let k = e.kind;
+    if k == ast.E_IDENT {
+        let i = slot_of(ast.local_of(e));
+        if i >= 0 {
+            let s = g_st.get(@int_cast(usize, i)) & STATE;
+            if s == EMPTY {
+                return EMPTY;
+            }
+        } else if u.isnil(ast.local_of(e)) {
+            return EMPTY;  // (undefined)
+        }
+        return LIVE;
+    }
+    if k == ast.E_TRY {
+        return given(e.a);
+    }
+    if (k == ast.E_CATCH) or (k == ast.E_ORELSE) {
+        let h = ast.handler_expr(e);
+        if (given(e.a) == EMPTY) and (u.isnil(h) or (given(h) == EMPTY)) {
+            return EMPTY;
+        }
+        return LIVE;
+    }
+    if (k == ast.E_CALL) and (ast.call_kind_of(e) != ast.CALLK_VARIANT) {
+        return returned(org.callee(e));
+    }
+    if (k == ast.E_STRUCT_LIT) and empty_value(e) {
+        return EMPTY;
+    }
+    return LIVE;
+}
+
+// ---- the walk ------------------------------------------------------------------
+
+fn slot_of(l: *mut ast.Local) i64 {
+    if u.notnil(l) {
+        for i in 0..g_slots.len {
+            if g_slots.at(i).l == l {
+                return @int_cast(i64, i);
+            }
+        }
+    }
+    return -1;
+}
+
+fn say(i: usize, sp: u.Span, msg: []u8) void {
+    let s = g_slots.at_mut(i);
+    if s.said or (g_defer != 0) {
+        return;
+    }
+    s.said = true;
+    let d = dg.warning(sp, "W0714", u.f2("'%s' %s", s.l.name, msg));
+    dg.note(d, s.at, "it has something to release from here");
+}
+
+fn state(i: usize) u8 {
+    return g_st.get(i) & STATE;
+}
+
+fn set_state(i: usize, s: u8) void {
+    if g_dead {
+        return;
+    }
+    let x = g_st.get(i);
+    if (g_defer == 1) and (s == GONE) {
+        g_st.set(i, (x & ONERR) | GONE | COVER);
+        return;
+    }
+    if (x & COVER) != 0 {
+        return;  // (its defer still comes)
+    }
+    if (g_defer == 2) and (s == GONE) {
+        g_st.set(i, x | ONERR);
+        return;
+    }
+    g_st.set(i, (x & ONERR) | s);
+}
+
+// What was moved since g_fresh had n is its new owner's.
+fn hand_over(n: usize) void {
+    for i in n..g_fresh.len {
+        set_state(g_fresh.get(i), GONE);
+    }
+    g_fresh.len = @min(n, g_fresh.len);
+}
+
+fn track(l: *mut ast.Local, s: u8, sp: u.Span) void {
+    if u.isnil(l) or not owner(l.ty) or g_dead or (g_defer != 0) {
+        return;
+    }
+    let i = slot_of(l);
+    if i >= 0 {
+        g_st.set(@int_cast(usize, i), s);  // (a loop's second walk)
+        return;
+    }
+    g_slots.push(Slot.{ l: l, at: sp, depth: g_depth, said: false });
+    g_st.push(s);
+}
+
+// A path leaves the scopes deeper than depth at sp; by an error, if is_err.
+// A test that fails, and main, end what would leak.
+fn leave(sp: u.Span, depth: usize, is_err: bool) void {
+    if g_dead or (g_defer != 0) or (g_lax and (is_err or (depth == 0))) {
+        return;
+    }
+    for i in 0..g_slots.len {
+        if (g_slots.at(i).depth <= depth) or (is_err and ((g_st.get(i) & ONERR) != 0)) {
+            continue;
+        }
+        if (state(i) != LIVE) and (state(i) != SOME) {
+            continue;
+        }
+        if is_err {
+            say(i, sp, "is not released if this fails");
+        } else if state(i) == LIVE {
+            say(i, sp, "is not released on the path that ends here");
+        } else {
+            say(i, sp, "is released on only some of the paths to here");
+        }
+    }
+}
+
+fn join1(a0: u8, b0: u8) u8 {
+    let bits = a0 & b0 & (ONERR | COVER);
+    let a = a0 & STATE;
+    let b = b0 & STATE;
+    if a == b {
+        return a | bits;
+    }
+    let lo = @min(a, b);
+    let hi = @max(a, b);
+    if (lo <= EMPTY) and (hi != GONE) {
+        return hi | bits;
+    }
+    if lo <= EMPTY {
+        return GONE | bits;
+    }
+    return SOME | bits;
+}
+
+fn join(acc: *mut ?u.List.[u8], b: *u.List.[u8]) void {
+    if let .some(a0) = acc.* {
+        let mut a = a0;
+        for i in 0..b.len {
+            if i < a.len {
+                a.set(i, join1(a.get(i), b.get(i)));
+            } else {
+                a.push(b.get(i));
+            }
+        }
+        acc.* = .some(a);
+    } else {
+        acc.* = .some(b.copy());
+    }
+}
+
+fn settle(acc: ?u.List.[u8]) void {
+    if let .some(a) = acc {
+        restart(&a, false);
+    } else {
+        g_dead = true;
+    }
+}
+
+fn restart(before: *u.List.[u8], dead: bool) void {
+    let n = g_slots.len;
+    g_st = before.copy();
+    while g_st.len < n {
+        g_st.push(GONE);
+    }
+    g_dead = dead;
+}
+
+// e is an owner that nothing has a name for, and it ends here.
+fn dropped(e0: *mut ast.Expr, what: []u8) void {
+    if g_dead or g_lax or (g_defer != 0) {
+        return;
+    }
+    let mut e = converted(e0);
+    if u.notnil(e) and (e.kind == ast.E_UNARY) and (ast.op_of(e) == lx.TK_AMP) {
+        e = converted(e.a);
+    }
+    if u.isnil(e) or not owner(e.ty) or
+       not ((e.kind == ast.E_CALL) or (e.kind == ast.E_TRY) or (e.kind == ast.E_CATCH) or (e.kind == ast.E_ORELSE)) or
+       (given(e) == EMPTY) {
+        return;
+    }
+    _ = dg.warning(e.span, "W0714", u.cat2("this value has something to release, and ", what));
+}
+
+fn call_done(e: *mut ast.Expr) void {
+    if ast.call_kind_of(e) == ast.CALLK_VARIANT {
+        return;
+    }
+    let f = org.callee(e);
+    for i in 0..arg_count(e) {
+        let a = arg_at(e, i);
+        if arg_released(e, i) {
+            let k = slot_of(root_of(a, true));
+            if k >= 0 {
+                set_state(@int_cast(usize, k), GONE);
+            }
+            continue;
+        }
+        let on_self = (i == 0) and org.has_receiver(e) and u.notnil(f);
+        if (on_self and (f.self_kind != ast.SELF_VALUE)) or
+           (u.notnil(a) and (a.kind == ast.E_UNARY) and (ast.op_of(a) == lx.TK_AMP)) {
+            dropped(a, "the call it is given to does not take it");
+        }
+        // (what is changed may have something now)
+        let mut to_mut = false;  // (of a call through a pointer: not known)
+        if u.notnil(f) and u.notnil(f.body) and (i < f.param_types.len) and u.notnil(f.param_types[i]) {
+            to_mut = (f.param_types[i].kind == ast.TY_PTR) and f.param_types[i].is_mut;
+        }
+        if to_mut {
+            let k = slot_of(root_of(a, true));
+            if (k >= 0) and (state(@int_cast(usize, k)) == EMPTY) {
+                set_state(@int_cast(usize, k), LIVE);
+            }
+        }
+    }
+}
+
+fn swapped(e: *mut ast.Expr) void {
+    if (ast.builtin_of(e) != ast.BI_SWAP) or (e.more.bargs.len != 2) {
+        return;
+    }
+    let a = slot_of(root_of(e.more.bargs.at_mut(0).e, false));
+    let b = slot_of(root_of(e.more.bargs.at_mut(1).e, false));
+    if (a >= 0) and (b >= 0) {
+        let x = state(@int_cast(usize, a));
+        set_state(@int_cast(usize, a), state(@int_cast(usize, b)));
+        set_state(@int_cast(usize, b), x);
+    } else if a >= 0 {
+        set_state(@int_cast(usize, a), GONE);  // (most often for an empty one)
+    } else if b >= 0 {
+        set_state(@int_cast(usize, b), GONE);
+    }
+}
+
+// The first call that was to give an empty owner something failed: it has nothing.
+fn not_made(start: *u.List.[u8]) void {
+    for i in 0..start.len {
+        if ((start.get(i) & STATE) == EMPTY) and (state(i) == LIVE) {
+            g_st.set(i, (g_st.get(i) & ~STATE) | EMPTY);
+        }
+    }
+}
+
+// The fields of an owner that are given to one being made are that one's.
+fn fields_given(e: *mut ast.Expr) void {
+    for i in 0..e.more.inits.len {
+        let v = converted(e.more.inits.at_mut(i).value);
+        if u.isnil(v) or (v.kind != ast.E_FIELD) or (ast.field_kind_of(v) != ast.FK_STRUCT) {
+            continue;
+        }
+        let k = slot_of(root_of(v, true));
+        if (k >= 0) and u.notnil(v.ty) and
+           ((v.ty.kind == ast.TY_SLICE) or (v.ty.kind == ast.TY_PTR) or (v.ty.kind == ast.TY_INT)) {
+            g_fresh.push(@int_cast(usize, k));
+        }
+    }
+}
+
+fn ex(e: *mut ast.Expr) void {
+    if u.isnil(e) {
+        return;
+    }
+    let k = e.kind;
+    if k == ast.E_IDENT {
+        if e.moves {
+            let i = slot_of(ast.local_of(e));
+            if i >= 0 {
+                g_fresh.push(@int_cast(usize, i));
+            }
+        }
+        return;
+    }
+    if k == ast.E_FIELD {
+        ex(e.a);  // (a method's receiver is its operand b too)
+        return;
+    }
+    if k == ast.E_BUILTIN {
+        if u.notnil(e.more) {
+            for i in 0..e.more.bargs.len {
+                ex(e.more.bargs.at_mut(i).e);
+            }
+            swapped(e);
+        }
+        return;
+    }
+    if k == ast.E_STRUCT_LIT {
+        ex(e.a);
+        if u.notnil(e.more) {
+            for i in 0..e.more.inits.len {
+                ex(e.more.inits.at_mut(i).value);
+            }
+            if owner(e.ty) {
+                fields_given(e);
+            }
+        }
+        return;
+    }
+    if k == ast.E_TRY {
+        let start = g_st.copy();
+        ex(e.a);
+        let after = g_st.copy();
+        not_made(&start);
+        leave(e.span, 0, true);
+        g_st = after;
+        return;
+    }
+    if (k == ast.E_CATCH) or (k == ast.E_ORELSE) {
+        let start = g_st.copy();
+        ex(e.a);
+        let before = g_st.copy();
+        let dead = g_dead;
+        let n = g_fresh.len;
+        if k == ast.E_CATCH {
+            not_made(&start);
+        }
+        let mut leaves = false;
+        ex(ast.handler_expr(e));
+        let hb = ast.handler_block(e);
+        if u.notnil(hb) {
+            stmt(hb);
+            leaves = hb.diverges or g_dead;
+        }
+        match ast.more(e).handler {
+            .Return(h) => {
+                hand_over(n);
+                leave(e.span, 0, is_error(h));
+                leaves = true;
+            }
+            .Break => {
+                jump(e.span, ast.index_of(e), true);
+                leaves = true;
+            }
+            .Continue => {
+                jump(e.span, ast.index_of(e), false);
+                leaves = true;
+            }
+            else => {}
+        }
+        hand_over(n);
+        let h = ast.handler_expr(e);
+        if leaves or (u.notnil(h) and u.notnil(h.ty) and (h.ty.kind == ast.TY_NEVER)) {
+            restart(&before, dead);
+        } else {
+            let mut acc: ?u.List.[u8] = .some(before);
+            join(&mut acc, &g_st);
+            settle(acc);
+            g_dead = dead;
+        }
+        return;
+    }
+    if k == ast.E_CALL {
+        let n = g_fresh.len;
+        ex(e.a);
+        let r = ast.b_of(e);
+        if (r != e.a) and (u.isnil(e.a) or (r != e.a.a)) {
+            ex(r);
+        }
+        for a in ast.args_of(e).items() {
+            ex(a);
+        }
+        if ast.call_kind_of(e) != ast.CALLK_VARIANT {
+            hand_over(n);
+        }
+        call_done(e);
+        return;
+    }
+    ex(e.a);
+    ex(ast.b_of(e));
+    ex(ast.c_of(e));
+    for a in ast.args_of(e).items() {
+        ex(a);
+    }
+}
+
+fn is_error(e0: *mut ast.Expr) bool {
+    let e = converted(e0);
+    return u.notnil(e) and ((e.kind == ast.E_ERROR_VAL) or (u.notnil(e.ty) and (e.ty.kind == ast.TY_ERROR)));
+}
+
+// A break out of, or a continue of, the loop that is `out` loops up.
+fn jump(sp: u.Span, out: i32, is_break: bool) void {
+    let k = @int_cast(usize, @max(out, 0));
+    if not g_dead and (g_loops.len > k) {
+        let t = g_loops.at_mut(g_loops.len - 1 - k);
+        leave(sp, t.depth, false);
+        if is_break {
+            join(&mut t.out, &g_st);
+        }
+    }
+    g_dead = true;
+}
+
+// Whether e names the local of slot i.
+fn mentions(e: *mut ast.Expr, i: usize) bool {
+    if u.isnil(e) {
+        return false;
+    }
+    if e.kind == ast.E_IDENT {
+        return ast.local_of(e) == g_slots.at(i).l;
+    }
+    if e.kind == ast.E_FIELD {
+        return mentions(e.a, i);
+    }
+    let b = ast.b_of(e);
+    if mentions(e.a, i) or ((b != e.a) and (u.isnil(e.a) or (b != e.a.a)) and mentions(b, i)) {
+        return true;  // (a method call's receiver is often e.a.a too)
+    }
+    for a in ast.args_of(e).items() {
+        if mentions(a, i) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn arm(s: *mut ast.Stmt, bound: *mut ast.Local, before: *u.List.[u8], dead: bool, acc: *mut ?u.List.[u8]) void {
+    restart(before, dead);
+    g_depth += 1;
+    if u.notnil(bound) {
+        track(bound, LIVE, bound.span);
+    }
+    stmt(s);
+    if u.notnil(s) and s.diverges {
+        g_dead = true;
+    }
+    g_depth -= 1;
+    if u.notnil(s) {
+        close(u.Span.{ file: s.span.file, start: s.span.end - 1, end: s.span.end });
+    }
+    if not g_dead {
+        join(acc, &g_st);
+    }
+}
+
+// The scope at g_depth + 1 ends.
+fn close(sp: u.Span) void {
+    leave(sp, g_depth, false);
+    for i in 0..g_slots.len {
+        if g_slots.at(i).depth > g_depth {
+            g_st.set(i, GONE);
+        }
+    }
+}
+
+fn block(s: *mut ast.Stmt) void {
+    g_depth += 1;
+    let first = g_slots.len;
+    let start = g_st.copy();
+    for st in s.stmts.items() {
+        stmt(st);
+        if st.diverges {
+            g_dead = true;
+            break;
+        }
+    }
+    g_depth -= 1;
+    close(u.Span.{ file: s.span.file, start: s.span.end - 1, end: s.span.end });
+    for i in 0..first {
+        g_st.set(i, (g_st.get(i) & ~(ONERR | COVER)) | (start.get(i) & (ONERR | COVER)));
+    }
+}
+
+fn deferred(s: *mut ast.Stmt) void {
+    let was = g_defer;
+    let dead = g_dead;
+    g_defer = 1;
+    if u.notnil(s.more) and s.more.on_error {
+        g_defer = 2;
+    }
+    let before = g_st.copy();
+    stmt(s.body);
+    hand_over(0);
+    // (released on one of the defer's paths: taken to be right)
+    for i in 0..before.len {
+        if state(i) == SOME {
+            g_st.set(i, (g_st.get(i) & ONERR) | GONE | COVER);
+        }
+    }
+    g_dead = dead;
+    g_defer = was;
+}
+
+// A number that no call gave: no handle.
+fn number(e0: *mut ast.Expr) bool {
+    let e = converted(e0);
+    return u.notnil(e) and u.notnil(e.ty) and (e.ty.kind == ast.TY_INT) and (e.kind != ast.E_CALL) and
+           (e.kind != ast.E_TRY) and (e.kind != ast.E_CATCH);
+}
+
+fn assign(s: *mut ast.Stmt) void {
+    let l = ast.local_of(s.e);
+    if (s.e.kind == ast.E_IDENT) and u.notnil(l) {
+        ex(s.e2);
+        let i = slot_of(l);
+        if i < 0 {
+            hand_over(0);
+            return;
+        }
+        let g = given(s.e2);
+        hand_over(0);
+        let k = @int_cast(usize, i);
+        if (state(k) == LIVE) and not g_dead {
+            say(k, s.span, "is overwritten here and was not released");
+        }
+        if not g_dead and ((g_st.get(k) & COVER) == 0) {
+            g_st.set(k, (g_st.get(k) & ONERR) | g);
+            g_slots.at_mut(k).at = s.span;
+        }
+        return;
+    }
+    ex(s.e);
+    ex(s.e2);
+    hand_over(0);
+    let i = slot_of(root_of(s.e, true));
+    if (i >= 0) and (state(@int_cast(usize, i)) == EMPTY) and not empty_value(s.e2) and not number(s.e2) and
+       ((s.e.kind != ast.E_FIELD) or not owner(s.e.a.ty) or released_by(s.e.a.ty, s.e.name)) {
+        set_state(@int_cast(usize, i), LIVE);
+    }
+}
+
+fn branches(s: *mut ast.Stmt) void {
+    ex(s.e);
+    hand_over(0);
+    let before = g_st.copy();
+    let dead = g_dead;
+    let mut acc: ?u.List.[u8] = .none;
+    if s.kind == ast.S_IF {
+        arm(s.body, s.local, &before, dead, &mut acc);
+        if u.isnil(s.els) {
+            restart(&before, dead);
+            if not dead {
+                join(&mut acc, &before);
+            }
+        } else {
+            arm(s.els, u.nil.[ast.Local](), &before, dead, &mut acc);
+        }
+    } else if u.notnil(s.more) {
+        for i in 0..s.more.arms.len {
+            let a = s.more.arms.at_mut(i);
+            if not a.alt {
+                arm(a.body, a.bind_local, &before, dead, &mut acc);
+            }
+        }
+    }
+    settle(acc);
+    // (if x.open { x.close(); })
+    for i in 0..before.len {
+        if not g_dead and (state(i) == SOME) and ((before.get(i) & STATE) == LIVE) and mentions(s.e, i) {
+            g_st.set(i, (g_st.get(i) & ONERR) | GONE);
+        }
+    }
+}
+
+fn looped(s: *mut ast.Stmt) void {
+    ex(s.e);
+    ex(s.e2);
+    hand_over(0);
+    let before = g_st.copy();
+    let dead = g_dead;
+    g_loops.push(Target.{ depth: g_depth, out: .none });
+    let mut end: ?u.List.[u8] = .none;
+    arm(s.body, s.local, &before, dead, &mut end);
+    let mut acc = g_loops.pop().out;
+    if s.kind != ast.S_LOOP {
+        join(&mut acc, &before);
+        if let .some(x) = end {
+            join(&mut acc, &x);
+        }
+    }
+    settle(acc);
+    g_dead = g_dead or dead;
+}
+
+fn stmt(s: *mut ast.Stmt) void {
+    if u.isnil(s) {
+        return;
+    }
+    let k = s.kind;
+    if k == ast.S_BLOCK {
+        block(s);
+    } else if k == ast.S_DEFER {
+        deferred(s);
+    } else if k == ast.S_RETURN {
+        ex(s.e);
+        hand_over(0);
+        leave(s.span, 0, is_error(s.e));
+        g_dead = true;
+    } else if (k == ast.S_BREAK) or (k == ast.S_CONTINUE) {
+        jump(s.span, s.jump_depth, k == ast.S_BREAK);
+    } else if k == ast.S_LET {
+        ex(s.e);
+        if u.notnil(s.local) and owner(s.local.ty) {
+            let mut g = EMPTY;
+            if not s.undef {
+                g = given(s.e);
+            }
+            hand_over(0);
+            track(s.local, g, s.name_span);
+        }
+        hand_over(0);
+    } else if (k == ast.S_DISCARD) or (k == ast.S_EXPR) {
+        ex(s.e);
+        hand_over(0);
+        dropped(s.e, "it is dropped");
+    } else if (k == ast.S_ASSIGN) and (s.op == lx.TK_EQ) {
+        assign(s);
+    } else if (k == ast.S_IF) or (k == ast.S_MATCH) {
+        branches(s);
+    } else if (k == ast.S_WHILE) or (k == ast.S_LOOP) or (k == ast.S_FOR) {
+        looped(s);
+    } else {
+        ex(s.e);
+        ex(s.e2);
+        hand_over(0);
+        stmt(s.body);
+        stmt(s.els);
+        for st in s.stmts.items() {
+            stmt(st);
+        }
+    }
+}
+
+fn check_fn(d: *mut ast.Decl) void {
+    if (d.kind != ast.D_FN) or u.isnil(d.body) or d.poisoned or (d.is_test and (d.test_trap != -1)) {
+        return;
+    }
+    g_lax = d.is_test or (u.isnil(d.owner) and u.str_eq(d.name, "main"));
+    g_slots.len = 0;
+    g_st = u.List.[u8].empty();
+    g_loops.len = 0;
+    g_fresh.len = 0;
+    g_depth = 1;
+    g_dead = false;
+    g_defer = 0;
+    if not is_release(d) {
+        for i in 0..d.params.len {
+            let l = d.params.at_mut(i).local;
+            if u.notnil(l) {
+                track(l, LIVE, l.span);
+            }
+        }
+    }
+    stmt(d.body);
+    g_depth = 0;
+    if not d.body.diverges {
+        close(u.Span.{ file: d.body.span.file, start: d.body.span.end - 1, end: d.body.span.end });
+    }
+}
+
+/// W0714 for the program's own modules.
+pub fn check_leaks() void {
+    for m in modl.g_prog.modules.items() {
+        if not modl.own_module(m) and not org.g_all {
+            continue;
+        }
+        for d in m.decls.items() {
+            check_fn(d);
+            for md in d.methods.items() {
+                check_fn(md);
+            }
+        }
+    }
+}

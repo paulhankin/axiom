@@ -792,6 +792,14 @@ pointers (`*T`, `*mut T`) and slices (`[]T`, `[]mut T`) are always copyable.
   was. A deferred statement may itself move `v`; it is moved then for the defers that run after
   it, and after the scope.
 - What points into a local that is moved, or came from it, cannot be used after (`E0711`, §12.1).
+- An *owner* is a value of a `nocopy` type with a method that releases it: `deinit`, or, in a
+  type without one, `close`, `join`, `free`, `destroy` or `detach`. Nothing releases an owner
+  implicitly. A path that leaves the scope of a local owner (by an error too) and has neither
+  released it, moved it nor left it to a `defer` or `errdefer` is a warning, `W0714`, as is
+  assigning to an owner that was not released, and dropping the owner a call returns
+  (`make()!.len()`, `_ = make()!;`). In a test and in `main`, a path that ends with an error is
+  not reported. The check follows locals, not fields, and does not see every leak. An owner whose
+  memory something else has by now is given to `mem.forget`, which releases nothing.
 - Copying a `nocopy` value from any other place (including `for x in s`, `match u`, `[e; N]`
   with `N > 1`, or `return s.f` / `return p.*`) is `E0708` (use pointers `*T`/`*mut T`, `for &x`/`for &mut x`,
   `match &u`, `.clone()`, or `@swap(&mut a, &mut b)`). So is `@mem_copy` between slices of a
@@ -3324,6 +3332,7 @@ it does (and that each is asserted by a test):
 | W0711 | `E0711` in a module of `std` or `lib`, or with `--allow-unmarked`, where it is a warning. `--no-warn=W0711` turns it off |
 | W0712 | `E0712` where `--allow-unmarked` allows it (§12.9). Off by default: `--warn=W0712` turns it on, for the modules whose tests would run (§17.2) |
 | W0713 | An `unsafe` that holds nothing that needs one (§12.9), in the modules whose tests would run (§17.2) |
+| W0714 | A local that owns something (§5.9) and that some path of its function neither releases nor moves on, or a call's owning result that is dropped, in the program's own modules. `--no-warn=W0714` turns it off |
 
 ### 16.4 Runtime trap reporting and stack traces
 
