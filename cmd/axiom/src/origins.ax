@@ -73,10 +73,12 @@ struct Sum {
     esc: [3]u64,  // those kept in a global
     frd: u64,     // the parameters whose own memory is freed, for sure if anything is
     fl: [3]u64,   // by level: the parameters whose memory may be freed or moved
+    rd: [3]u64,   // by level: the parameters whose memory is read or written
     // [parameter * 6 + (0: its own memory, 1: deeper) * 3 + level]: the
     // parameters stored through it
     // Then, by parameter, of what is DEEP the fields of what it points at that
-    // the result may come from (rf), and those whose memory may be freed (ff).
+    // the result may come from (rf), those whose memory may be freed (ff), and
+    // those whose memory is read or written (df).
     st: u.List.[u64],
 }
 
@@ -535,6 +537,10 @@ fn ff(s: *Sum, i: usize) u64 {
     return s.st.get((s.n * 7) + i);
 }
 
+fn df(s: *Sum, i: usize) u64 {
+    return s.st.get((s.n * 8) + i);
+}
+
 fn or_at(s: *mut Sum, i: usize, m: u64) void {
     s.st.set(i, s.st.get(i) | m);
 }
@@ -661,9 +667,9 @@ fn root_global(e0: *mut ast.Expr) bool {
 }
 
 fn sum_new(n: usize) Sum {
-    let mut s = Sum.{ n: n, own: true, ret: [0, 0, 0], esc: [0, 0, 0], frd: 0, fl: [0, 0, 0],
+    let mut s = Sum.{ n: n, own: true, ret: [0, 0, 0], esc: [0, 0, 0], frd: 0, fl: [0, 0, 0], rd: [0, 0, 0],
                       st: u.List.[u64].empty() };
-    for i in 0..n * 8 {
+    for i in 0..n * 9 {
         _ = i;
         s.st.push(0);
     }
@@ -674,6 +680,7 @@ fn sum_new(n: usize) Sum {
 // do, and it stores nothing (calling it is `unsafe`).
 fn outside(pt: []mut *mut ast.Type, ret: *mut ast.Type) Sum {
     let mut s = sum_new(pt.len);
+    s.rd[0] = ALLF;
     if can_hold(ret) {
         for i in 0..pt.len {
             if (i < 64) and can_hold(pt[i]) {
@@ -776,8 +783,9 @@ fn call_args(e: *mut ast.Expr, args: *mut u.List.[Set]) Sum {
         }
     } else if u.notnil(e.a) and u.notnil(e.a.ty) and (e.a.ty.kind == ast.TY_FN) {
         np = e.a.ty.params.len;
-        if e.a.ty.org_node > 0 {
-            s = g_sums.get(@int_cast(usize, e.a.ty.org_node));
+        let ft = called_type(e.a);
+        if ft.org_node > 0 {
+            s = g_sums.get(@int_cast(usize, ft.org_node));
             s.own = false;
         } else {
             s = outside(e.a.ty.params, e.a.ty.ret);
@@ -1169,6 +1177,47 @@ fn returned(e: *mut ast.Expr) void {
     }
 }
 
+// The memory the pointers in o point at is read or written.
+threadlocal let mut g_reads: bool = false;
+
+fn touched(o: *Set) void {
+    let me = g_sums.at_mut(g_cur);
+    for i in 0..o.v.len {
+        let x = o.v.get(i);
+        if (kind_of(x) == STOR) or (kind_of(x) == VIA) {
+            continue;
+        }
+        let p = pidx(local_of(x));
+        if p < 0 {
+            continue;
+        }
+        let lv = kidx(kind_of(x));
+        me.rd[lv] = me.rd[lv] | bit(p);
+        if lv == 1 {
+            or_at(me, (me.n * 8) + @int_cast(usize, p), field_mask(local_of(x)));
+        }
+    }
+}
+
+fn touch(e: *mut ast.Expr) void {
+    if not g_reads {
+        return;
+    }
+    let mut o = set();
+    defer o.v.deinit();
+    org(e, &mut o);
+    touched(&o);
+}
+
+fn level_once(args: *u.List.[Set], lv: *mut u.List.[Set], have: *mut [192]bool, i: usize, k: usize) *Set {
+    let at = (i * 3) + k;
+    if not have[at] {
+        have[at] = true;
+        level(args.at(i), k, lv.at_mut(at));
+    }
+    return lv.at(at);
+}
+
 // What a call stores and keeps.
 fn call_done(e: *mut ast.Expr) void {
     if ast.call_kind_of(e) == ast.CALLK_VARIANT {
@@ -1180,6 +1229,14 @@ fn call_done(e: *mut ast.Expr) void {
     let s = call_args(e, &mut args);
     g_tgt = false;
     defer sum_free(&s);
+    // what each argument gives at each level, once asked for
+    let mut levels = u.List.[Set].empty();
+    defer free_args(&mut levels);
+    let mut have: [192]bool = [false; 192];
+    for i in 0..args.len * 3 {
+        _ = i;
+        levels.push(set());
+    }
     let f = callee(e);
     let mut name: []u8 = "the function called";
     if u.notnil(f) {
@@ -1194,12 +1251,13 @@ fn call_done(e: *mut ast.Expr) void {
             if (s.fl[kk] & b) == 0 {
                 continue;
             }
-            let mut c = set();
-            defer c.v.deinit();
-            if kk == 1 {
-                level_fields(args.at(i), ff(&s, i), &mut c);
+            let mut some = set();
+            defer some.v.deinit();
+            let mut c = &some;
+            if (kk == 1) and (ff(&s, i) != ALLF) {
+                level_fields(args.at(i), ff(&s, i), &mut some);
             } else {
-                level(args.at(i), kk, &mut c);
+                c = level_once(&args, &mut levels, &mut have, i, kk);
             }
             for j in 0..c.v.len {
                 let x = c.v.get(j);
@@ -1223,11 +1281,21 @@ fn call_done(e: *mut ast.Expr) void {
             }
         }
         for kk in @as(usize, 0)..3 {
+            if not g_reads or ((s.rd[kk] & b) == 0) {
+                continue;
+            }
+            if (kk == 1) and (df(&s, i) != ALLF) {
+                let mut some = set();
+                defer some.v.deinit();
+                level_fields(args.at(i), df(&s, i), &mut some);
+                touched(&some);
+            } else {
+                touched(level_once(&args, &mut levels, &mut have, i, kk));
+            }
+        }
+        for kk in @as(usize, 0)..3 {
             if ((s.esc[kk] & b) != 0) and (args.at(i).v.len > 0) {
-                let mut c = set();
-                defer c.v.deinit();
-                level(args.at(i), kk, &mut c);
-                to_global(&c, e.span, name);
+                to_global(level_once(&args, &mut levels, &mut have, i, kk), e.span, name);
             }
         }
         if args.at(i).v.len == 0 {
@@ -1246,7 +1314,7 @@ fn call_done(e: *mut ast.Expr) void {
                         break;
                     }
                     if (mask & bit(@int_cast(i32, j))) != 0 {
-                        level(args.at(j), kk, &mut o);
+                        put_all(&mut o, level_once(&args, &mut levels, &mut have, j, kk));
                     }
                 }
             }
@@ -1297,11 +1365,20 @@ fn ex(e: *mut ast.Expr) void {
     }
     if k == ast.E_BUILTIN {
         if u.notnil(e.more) {
+            let bi = ast.builtin_of(e);
             for i in 0..e.more.bargs.len {
-                ex(e.more.bargs.at_mut(i).e);
+                let a = e.more.bargs.at_mut(i).e;
+                ex(a);
+                if (bi == ast.BI_MEM_COPY) or (bi == ast.BI_MEM_SET) or (bi == ast.BI_MEM_EQ) {
+                    touch(a);
+                }
             }
         }
         return;
+    }
+    if ((k == ast.E_INDEX) and (ast.index_kind_of(e) != ast.IDX_ARRAY)) or (k == ast.E_DEREF) or
+       ((k == ast.E_FIELD) and (ast.field_kind_of(e) == ast.FK_STRUCT) and (ast.self_mode_of(e) == ast.SELF_DEREF)) {
+        touch(e.a);
     }
     if k == ast.E_STRUCT_LIT {
         ex(e.a);
@@ -1387,6 +1464,9 @@ fn stmt(s: *mut ast.Stmt) void {
     if k == ast.S_FOR {
         ex(s.e);
         ex(s.e2);
+        if u.notnil(s.e) and u.notnil(s.e.ty) and (s.e.ty.kind == ast.TY_SLICE) {
+            touch(s.e);
+        }
         if u.notnil(s.local) and u.notnil(s.e) and u.notnil(s.e.ty) and can_hold(s.local.ty) {
             let mut o = set();
             defer o.v.deinit();
@@ -1460,6 +1540,9 @@ fn same_sum(a: *Sum, st: *u.List.[u64], b: *Sum) bool {
     if (a.frd != b.frd) or (a.fl[0] != b.fl[0]) or (a.fl[1] != b.fl[1]) or (a.fl[2] != b.fl[2]) {
         return false;
     }
+    if (a.rd[0] != b.rd[0]) or (a.rd[1] != b.rd[1]) or (a.rd[2] != b.rd[2]) {
+        return false;
+    }
     for i in 0..b.st.len {
         if st.get(i) != b.st.get(i) {
             return false;
@@ -1501,6 +1584,7 @@ fn check_fn(n: usize, last: bool) bool {
         s.esc = before.esc;
         s.fl = before.fl;
         s.frd = before.frd;
+        s.rd = before.rd;
         for i in 0..st.len {
             s.st.set(i, st.get(i));
         }
@@ -1541,12 +1625,15 @@ fn solve(n: usize) void {
         }
     }
     g_found = false;
+    // (what is read changes no set: the first pass leaves it out)
+    g_reads = false;
     loop {
         g_changed = false;
         pass(d);
-        if not g_changed {
+        if not g_changed and g_reads {
             break;
         }
+        g_reads = true;
     }
 }
 
@@ -1584,10 +1671,68 @@ fn may_be(a: *mut ast.Type, b: *mut ast.Type) bool {
     return true;
 }
 
+// What stands for the functions that the function value a may be: the generic
+// parameter it is, or its type.
+fn called_type(a: *mut ast.Expr) *mut ast.Type {
+    if a.kind == ast.E_IDENT {
+        let p = ast.tval_of(a);
+        if u.notnil(p) and (p.kind == ast.TY_PARAM) and p.is_const {
+            return p;
+        }
+    }
+    return a.ty;
+}
+
+// The node of the calls of a generic parameter: of the functions given for it.
+fn node_of_param(t: *mut ast.Type) u32 {
+    if t.org_node == 0 {
+        t.org_node = @int_cast(i32, g_nodes.len);
+        let np = t.const_type.params.len;
+        g_nodes.push(Node.{ d: u.nil.[ast.Decl](), ty: t, calls: u.List.[u32].empty(), low: 0, order: 0, on: false,
+                            next: 0 });
+        g_sums.push(sum_new(np));
+        let n = @int_cast(usize, t.org_node);
+        for g in sema.g_fn_given.items() {
+            if g.param != t {
+                continue;
+            }
+            let mut c: u32 = 0;
+            if g.f.kind == ast.TY_CONSTFN {
+                if g.f.decl.param_types.len != np {
+                    continue;  // (an error)
+                }
+                c = node(g.f.decl);
+            } else if (g.f.kind == ast.TY_PARAM) and g.f.is_const and (g.f.const_type.kind == ast.TY_FN) and
+                      (g.f.const_type.params.len == np) {
+                c = node_of_param(g.f);
+            } else {
+                continue;
+            }
+            if c == 0 {
+                let o = outside(t.const_type.params, t.const_type.ret);
+                join(g_sums.at_mut(n), &o);
+                sum_free(&o);
+                continue;
+            }
+            let mut have = false;
+            for x in g_nodes.at(n).calls.items() {
+                have = have or (x == c);
+            }
+            if not have {
+                g_nodes.at_mut(n).calls.push(c);
+            }
+        }
+    }
+    return @int_cast(u32, t.org_node);
+}
+
 // The node of the calls through values of type t: of the functions that are
 // used as values somewhere, those it may be. (A value made in another way is
 // made in `unsafe`.)
 fn node_of_type(t: *mut ast.Type) u32 {
+    if t.kind == ast.TY_PARAM {
+        return node_of_param(t);
+    }
     if t.org_node == 0 {
         t.org_node = @int_cast(i32, g_nodes.len);
         g_nodes.push(Node.{ d: u.nil.[ast.Decl](), ty: t, calls: u.List.[u32].empty(), low: 0, order: 0, on: false,
@@ -1619,6 +1764,7 @@ fn join(s: *mut Sum, o: *Sum) void {
     s.frd = s.frd | o.frd;
     for kk in @as(usize, 0)..3 {
         s.fl[kk] = s.fl[kk] | o.fl[kk];
+        s.rd[kk] = s.rd[kk] | o.rd[kk];
     }
     for i in 0..s.st.len {
         s.st.set(i, s.st.get(i) | o.st.get(i));
@@ -1638,7 +1784,7 @@ fn calls_e(n: usize, e: *mut ast.Expr) void {
         let f = callee(e);
         let mut c = node(f);
         if u.isnil(f) and u.notnil(e.a) and u.notnil(e.a.ty) and (e.a.ty.kind == ast.TY_FN) {
-            c = node_of_type(e.a.ty);
+            c = node_of_type(called_type(e.a));
         }
         if c > 0 {
             g_nodes.at_mut(n).calls.push(c);
@@ -1823,7 +1969,14 @@ pub fn check_program() void {
 pub struct ArgUse {
     pub from: u64,      // the fields of what it points at whose memory the result may point into
     pub freed: u64,     // those whose memory may be freed or moved
+    pub direct: u64,    // as freed, less what is only guessed from deeper memory it frees
     pub is_free: bool,  // it is freed itself
+    pub same: bool,     // the result may be the pointer itself, or hold it
+    pub elem: bool,     // the result may be a pointer kept in memory it owns
+    pub reads: [3]u64,  // whether what it points at is read or written; the fields whose memory is; whether what is
+                        // reached through that is (ALLF or 0)
+    pub into: u64,      // the arguments whose pointers may be stored in what it points at
+    pub into_own: u64,  // and in the memory that owns
 }
 
 pub fn has_receiver(e: *mut ast.Expr) bool {
@@ -1832,7 +1985,8 @@ pub fn has_receiver(e: *mut ast.Expr) bool {
 }
 
 pub fn arg_use(e: *mut ast.Expr, i: usize) ArgUse {
-    let mut r = ArgUse.{ from: 0, freed: 0, is_free: false };
+    let mut r = ArgUse.{ from: 0, freed: 0, direct: 0, is_free: false, same: false, elem: false, reads: [0, 0, 0],
+                         into: 0, into_own: 0 };
     if ast.call_kind_of(e) == ast.CALLK_VARIANT {
         return r;
     }
@@ -1841,7 +1995,7 @@ pub fn arg_use(e: *mut ast.Expr, i: usize) ArgUse {
     if u.notnil(f) {
         n = f.org_node;
     } else if u.notnil(e.a) and u.notnil(e.a.ty) and (e.a.ty.kind == ast.TY_FN) {
-        n = e.a.ty.org_node;
+        n = called_type(e.a).org_node;
     }
     if n <= 0 {
         return r;
@@ -1857,10 +2011,25 @@ pub fn arg_use(e: *mut ast.Expr, i: usize) ArgUse {
         r.from = rf(s, i);  // (not a pointer that is an element of what it owns)
     }
     r.is_free = (s.frd & b) != 0;
+    r.elem = (s.ret[2] & b) != 0;
+    r.same = (s.ret[0] & b) != 0;
+    if (s.rd[0] & b) != 0 {
+        r.reads[0] = ALLF;
+    }
+    if (s.rd[1] & b) != 0 {
+        r.reads[1] = df(s, i);
+    }
+    if (s.rd[2] & b) != 0 {
+        r.reads[2] = ALLF;
+    }
+    r.into = s.st.get(i * 6);
+    r.into_own = s.st.get((i * 6) + 3);
     if (s.fl[0] & b) != 0 {
         r.freed = ALLF;
+        r.direct = ALLF;
     } else if (s.fl[1] & b) != 0 {
         r.freed = ff(s, i);
+        r.direct = r.freed;
         if (s.fl[2] & b) != 0 {
             r.freed = ALLF;  // (all it owns: a slice kept beside a list of the same is freed too)
         }

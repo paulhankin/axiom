@@ -1963,12 +1963,21 @@ The compiler holds a program to both as far as it can tell:
   something may have written it (`mem.free(b.bytes); b.bytes[0]`). What a `defer`
   does counts at the end of its scope and at each `return`: `defer mem.free(a); return a;` is
   the error.
+- A pointer that was stored is followed to where it is: a field of a local, a container
+  that a function put it in (`v.push(b)!; mem.free(b); v.get(0)[0]`), or a global, within the
+  function that stored it. The error is where it is read again, or where the container is
+  given to a function that reads through what it holds. Freeing one element that was taken
+  out of a container says nothing about the others, and a function that may change a
+  container without adding to it ends what is known of its elements.
+- A pointer given to a function beside what it points into (`f(&mut v, v.get_ptr(0))`) is
+  the error if that function may use it after it frees or moves the memory.
 - A pointer to a union's payload, from `match &mut v` or `if let`, used after `v` was
   assigned to, or given to a function as `*mut`, is that error too: the payload could now be
   another type's.
 
-The second rule isn't fully checked. The compiler follows local variables and their fields,
-not a pointer kept in a global, a container or another thread, nor a second copy of a field.
+The second rule isn't fully checked. The compiler doesn't follow a pointer from one function
+to another through a global, nor one kept in a heap object the function made
+(`mem.create(p)`) or in another thread, nor which elements of a container were freed.
 Those breaks are the program's to avoid, and the sanitizer's to find. Code in C (§14.5.5)
 can break either. What happens when a rule is broken depends on the target:
 
@@ -2022,7 +2031,8 @@ The same is an error where the pointer gets out through calls: a function that r
 one of its arguments or part of it, stores one through another, or keeps one in a global,
 called with a pointer to a local. No annotation says so; the compiler works out what each
 function of the program does with its parameters from its body, and for a call through a
-function value, from the functions of that type that the program uses as values. The rule
+function value, from the functions of that type that the program uses as values (through a
+generic parameter, from those given for it). The rule
 is about where a pointer may go, on any path and in any order: a pointer that is stored
 where the caller could reach it and taken out again before the function returns is an
 error too. Where the program knows that the pointer isn't used afterwards, `unsafe`
@@ -3244,7 +3254,7 @@ it does (and that each is asserted by a test):
 | E0708 | Cannot copy or repeat a `nocopy` value from a place (§5.9) |
 | E0709 | Use of a moved `nocopy` local variable (§5.9) |
 | E0710 | Returning or storing into a global or caller-reachable place a pointer or slice derived from a local variable (§12.2) |
-| E0711 | A local slice or pointer used after the memory it points into was freed, or may have moved (§12.1) |
+| E0711 | A slice or pointer used after the memory it points into was freed, or may have moved (§12.1) |
 | E0712 | An operation that needs `unsafe` outside it: a raw-pointer builtin, a C function or variable, an `unsafe fn`, uninitialized memory for a type that may hold pointers, or a thread given pointers (§12.9) |
 | E0801 | Type not allowed at the export or import boundary |
 | E0802 | Export name used more than once |
