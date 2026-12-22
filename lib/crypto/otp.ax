@@ -10,7 +10,7 @@
 //
 //     let mut k = otp.parse_uri("otpauth://totp/Acme:ann@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Acme")!;
 //     defer k.deinit();                                 // k.secret, k.config, k.issuer, ...
-//     let uri = otp.uri(&k)!;                           // mem.free; or uri_to(w, &k)
+//     let uri = otp.uri(&k)!;                           // a mem.Buf; or uri_to(w, &k)
 //
 // HOTP is HMAC (SHA-1, SHA-256 or SHA-512) of an 8-byte big-endian counter,
 // dynamically truncated to 31 bits and reduced to 6 to 8 decimal digits;
@@ -269,9 +269,9 @@ pub fn uri_to(w: io.Writer, k: *Key) !void {
     }
     put_escaped(w, k.account)!;
     w.write_all("?secret=")!;
-    let enc = base32.encode_alloc(k.secret, base32.STANDARD_NO_PAD)!;
-    defer unsafe(mem.free(enc));
-    w.write_all(enc)!;
+    let mut enc = base32.encode_alloc(k.secret, base32.STANDARD_NO_PAD)!;
+    defer enc.deinit();
+    w.write_all(enc.items())!;
     if k.issuer.len > 0 {
         w.write_all("&issuer=")!;
         put_escaped(w, k.issuer)!;
@@ -294,8 +294,8 @@ pub fn uri_to(w: io.Writer, k: *Key) !void {
     }
 }
 
-/// The otpauth:// URI of k, in new memory (free it with mem.free).
-pub fn uri(k: *Key) ![]mut u8 {
+/// The otpauth:// URI of k, in new memory (free it with deinit).
+pub fn uri(k: *Key) !mem.Buf.[u8] {
     let mut s = strs.String.init();
     uri_to(s.writer(), k) catch |e| {
         s.deinit();
@@ -416,8 +416,8 @@ fn parse_into(text: []u8, k: *mut Key) OtpError!void {
         issuer_from_label = full[..colon];
         account = strs.trim_left(full[colon + 1..]);
     }
-    k.own_account = strs.dup(account)!;
-    k.own_issuer = strs.dup(issuer_from_label)!;
+    k.own_account = strs.dup(account)!.release();
+    k.own_issuer = strs.dup(issuer_from_label)!.release();
     let mut have_secret = false;
     let mut have_counter = false;
     let mut params = strs.split(query, "&");
@@ -442,7 +442,7 @@ fn parse_into(text: []u8, k: *mut Key) OtpError!void {
                     clean.push(strs.to_upper_byte(b))!;
                 }
             }
-            let sec = base32.decode_alloc(clean.bytes(), base32.STANDARD_NO_PAD) catch |e| {
+            let mut sec = base32.decode_alloc(clean.bytes(), base32.STANDARD_NO_PAD) catch |e| {
                 if e == error.OutOfMemory {
                     return e;
                 }
@@ -450,12 +450,12 @@ fn parse_into(text: []u8, k: *mut Key) OtpError!void {
             };
             subtle.zero(k.own_secret);
             unsafe(mem.free(k.own_secret));
-            k.own_secret = sec;
-            have_secret = sec.len > 0;
+            have_secret = sec.len() > 0;
+            k.own_secret = sec.take();
         } else if strs.eq(name, "issuer") {
             unsafe(mem.free(k.own_issuer));
             k.own_issuer = [];
-            k.own_issuer = strs.dup(value)!;
+            k.own_issuer = strs.dup(value)!.release();
         } else if strs.eq(name, "algorithm") {
             if strs.eq_ignore_case(value, "SHA1") {
                 k.config.alg = sha2.Algorithm.SHA1;
@@ -559,38 +559,38 @@ test "totp rfc 6238" {
     @expect_eq(totp(k1, 1111111109, Config.default())!, 81804);  // "081804", as pyotp
 }
 
-fn join(parts: [2][]u8) OtpError![]mut u8 {
+fn join(parts: [2][]u8) OtpError!mem.Buf.[u8] {
     return strs.concat(parts[0], parts[1]);
 }
 
 test "otpauth uris" {
     let secret = "12345678901234567890";
     let mut k = Key.init(Kind.TOTP, secret, "ACME Co", "john.doe@email.com", Config.default());
-    let u = uri(&k)!;
-    defer unsafe(mem.free(u));
-    let want = join(["otpauth://totp/ACME%20Co:john.doe%40email.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
-                     "&issuer=ACME%20Co"])!;
-    defer unsafe(mem.free(want));
-    @expect_eq(u, want);
+    let mut u = uri(&k)!;
+    defer u.deinit();
+    let mut want = join(["otpauth://totp/ACME%20Co:john.doe%40email.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                         "&issuer=ACME%20Co"])!;
+    defer want.deinit();
+    @expect_eq(u.items(), want.items());
     let c = Config.{ alg: sha2.Algorithm.SHA256, digits: 8, period: 60, t0: 0 };
     k = Key.init(Kind.TOTP, secret, "Ex/am ple", "ann+b \xc3\xbc", c);
-    let u2 = uri(&k)!;
-    defer unsafe(mem.free(u2));
-    let want2 = join(["otpauth://totp/Ex%2Fam%20ple:ann%2Bb%20%C3%BC?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
-                      "&issuer=Ex%2Fam%20ple&algorithm=SHA256&digits=8&period=60"])!;
-    defer unsafe(mem.free(want2));
-    @expect_eq(u2, want2);
+    let mut u2 = uri(&k)!;
+    defer u2.deinit();
+    let mut want2 = join(["otpauth://totp/Ex%2Fam%20ple:ann%2Bb%20%C3%BC?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                          "&issuer=Ex%2Fam%20ple&algorithm=SHA256&digits=8&period=60"])!;
+    defer want2.deinit();
+    @expect_eq(u2.items(), want2.items());
     k = Key.init(Kind.HOTP, secret, "", "bob", Config.default());
     k.counter = 5;
-    let u3 = uri(&k)!;
-    defer unsafe(mem.free(u3));
-    @expect_eq(u3, "otpauth://hotp/bob?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=5");
+    let mut u3 = uri(&k)!;
+    defer u3.deinit();
+    @expect_eq(u3.items(), "otpauth://hotp/bob?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=5");
 
     // parsing: pyotp's form of the second (a literal '/' in the label)
-    let py = join(["otpauth://totp/Ex/am%20ple:ann%2Bb%20%C3%BC?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
-                   "&issuer=Ex%2Fam%20ple&algorithm=SHA256&digits=8&period=60"])!;
-    defer unsafe(mem.free(py));
-    let mut p = parse_uri(py)!;
+    let mut py = join(["otpauth://totp/Ex/am%20ple:ann%2Bb%20%C3%BC?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+                       "&issuer=Ex%2Fam%20ple&algorithm=SHA256&digits=8&period=60"])!;
+    defer py.deinit();
+    let mut p = parse_uri(py.items())!;
     defer p.deinit();
     @expect(p.kind == Kind.TOTP);
     @expect_eq(p.secret, secret);
@@ -599,9 +599,9 @@ test "otpauth uris" {
     @expect(p.config.alg == sha2.Algorithm.SHA256);
     @expect_eq(p.config.digits, 8);
     @expect_eq(p.config.period, 60);
-    let back = uri(&p)!;
-    defer unsafe(mem.free(back));
-    @expect_eq(back, u2);
+    let mut back = uri(&p)!;
+    defer back.deinit();
+    @expect_eq(back.items(), u2.items());
     // the Key Uri Format's example, lower-case secret with padding, issuer only in the label
     let mut g = parse_uri("otpauth://totp/Example:alice@google.com?secret=JBSWY3DPEHPK3PXP&issuer=Example")!;
     defer g.deinit();

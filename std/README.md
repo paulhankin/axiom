@@ -19,7 +19,7 @@ allocator in `mem`; nothing allocates behind your back (a function that allocate
 
 | Module | Contents |
 |---|---|
-| [`mem`](mem.ax) | The global allocator: `alloc.[T](n)`, `free(s)`, `realloc(s, n)`, `alloc_zeroed`, `dup`, `alloc_aligned.[T](n, align)` (and `_zeroed`, `dup_aligned`), `new.[T]()`, `new_zeroed`, `create(v)` / `destroy(p)`, `in_use()`, `stats()`; under `--sanitize=address`, shadow memory, quarantine and leak reports (`leaks_ignored`) |
+| [`mem`](mem.ax) | The global allocator: `alloc.[T](n)`, `free(s)`, `realloc(s, n)`, `alloc_zeroed`, `dup`, `alloc_aligned.[T](n, align)` (and `_zeroed`, `dup_aligned`), `new.[T]()`, `new_zeroed`, `create(v)` / `destroy(p)`, the owners `Buf.[T]` (a slice) and `Box.[T]` (a value), `in_use()`, `stats()`; under `--sanitize=address`, shadow memory, quarantine and leak reports (`leaks_ignored`) |
 | [`str`](str.ax) | Strings as `[]u8`: comparison, search, `trim`, `cut`, `split` / `lines` / `fields` iterators, ASCII case, `join` / `replace`, UTF-8 (`decode_rune`, `encode_rune`, `valid_utf8`, `runes`); `String`, a growable string with a `Writer` |
 | [`fmt`](fmt.ax) | Templates: `fmt.print("{} is {:>5.2}\n", [fmt.str(s), fmt.float(x)])`, also `write`, `alloc`, `bufprint`; `parse_int[T]`, `parse_float` (correctly rounded), `format_float` (shortest round trip), `format_int` |
 | [`io`](io.ax) | `Writer` / `Reader` interfaces; `stdout`/`stderr`/`stdin`; files (`open`, `create`, `append`, `open_update`; `seek` from a `Whence`, `size`); `BufferWriter`, `SliceReader`, `BufWriter`, `CountingWriter`, `discard`; integer formatting and parsing (`fmt_u64`, `parse_i64`, ...) and `Writer.print_f64` (float parsing is in `fmt`) |
@@ -134,10 +134,11 @@ allocator in `mem`; nothing allocates behind your back (a function that allocate
   `!T`, or a function that itself returns `!T`) returns `!T`. A `Set!T` widens to `!T`
   wherever one is expected, so callers that do not care which error keep working.
 - **Ownership is explicit.** A type that owns memory has `deinit`; new code does not
-  add `release` or `destroy` for the same thing. A function whose result the caller
-  frees says so in its doc comment ("free with mem.free"); an `_alloc` suffix marks the
-  allocating form only where a non-allocating one exists beside it. Options structs are
-  passed by value, named `opts`.
+  add `release` or `destroy` for the same thing. A function that returns new memory
+  returns it in a `mem.Buf` (`defer b.deinit();`, `b.items()`), not as a slice to be
+  freed; a slice returned by any module but `std/mem` is a view. An `_alloc` suffix marks
+  the allocating form only where a non-allocating one exists beside it. Options structs
+  are passed by value, named `opts`.
 - **Threads share memory; synchronize it.** `spawn` copies its argument, so pass a
   pointer to shared data and protect it with `std/sync`, or use `parallel_for`, which
   hands each thread a disjoint range. The allocator is thread-safe; `Vec` and `Map`

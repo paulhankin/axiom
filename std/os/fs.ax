@@ -2,8 +2,8 @@
 // std/os/fs.ax - the file system: whole files, directories, metadata, walking
 // trees and expanding glob patterns.
 //
-//     let text = fs.read_file("notes.txt")!;           // mem.free it
-//     fs.write_file("out/copy.txt", text)!;
+//     let text = fs.read_file("notes.txt")!;           // a mem.Buf
+//     fs.write_file("out/copy.txt", text.items())!;
 //     fs.mkdir_all("out/a/b")!;
 //     let info = fs.stat("out")!;                      // info.kind == fs.Kind.DIR
 //     let mut d = fs.read_dir("out")!;                 // sorted entries
@@ -181,8 +181,8 @@ pub fn is_file(p: []u8) bool {
 // Whole files
 // -----------------------------------------------------------------------------
 
-/// The contents of a file (free them with mem.free).
-pub fn read_file(p: []u8) FsError![]mut u8 {
+/// The contents of a file (free them with deinit).
+pub fn read_file(p: []u8) FsError!mem.Buf.[u8] {
     let f = io.open(p) catch |e| return map_io(e);
     defer f.close();
     return f.reader().read_all() catch |e| return map_io(e);
@@ -518,8 +518,8 @@ fn entries_of(p: []u8, h: i32) FsError!Dir {
     }
 }
 
-/// The working directory (free it with mem.free).
-pub fn cwd() FsError![]mut u8 {
+/// The working directory (free it with deinit).
+pub fn cwd() FsError!mem.Buf.[u8] {
     let mut cap: usize = 256;
     loop {
         let buf = mem.alloc.[u8](cap)!;
@@ -530,10 +530,10 @@ pub fn cwd() FsError![]mut u8 {
         }
         let need = @bit_cast(usize, n);
         if need <= cap {
-            return unsafe(mem.realloc(buf, need)) catch |e| {
+            return unsafe(mem.Buf.[u8].own(unsafe(mem.realloc(buf, need)) catch |e| {
                 unsafe(mem.free(buf));
                 return e;
-            };
+            }));
         }
         unsafe(mem.free(buf));
         cap = need;
@@ -542,55 +542,55 @@ pub fn cwd() FsError![]mut u8 {
 
 /// p as an absolute, cleaned path (relative paths are taken from the
 /// working directory; symbolic links are not resolved).
-pub fn absolute(p: []u8) FsError![]mut u8 {
+pub fn absolute(p: []u8) FsError!mem.Buf.[u8] {
     if path.is_abs(p) {
         return path.clean(p);
     }
-    let here = cwd()!;
-    defer unsafe(mem.free(here));
-    return path.join2(here, p);
+    let mut here = cwd()!;
+    defer here.deinit();
+    return path.join2(here.items(), p);
 }
 
 /// The directory for temporary files: $TMPDIR, else /tmp (free it). On
 /// Windows: %TMP%, %TEMP% or %USERPROFILE%, as GetTempPath looks, else
 /// C:\Windows\Temp.
-pub fn temp_dir() FsError![]mut u8 {
+pub fn temp_dir() FsError!mem.Buf.[u8] {
     if os.is_windows() {
         for name in ["TMP", "TEMP", "USERPROFILE"] {
             let t = env_dir(name)!;
-            if t.len > 0 {
+            if t.len() > 0 {
                 return t;
             }
         }
-        return mem.dup("C:\\Windows\\Temp");
+        return mem.Buf.[u8].dup("C:\\Windows\\Temp")!;
     }
     let t = env_dir("TMPDIR")!;
-    if t.len == 0 {
-        return mem.dup("/tmp");
+    if t.len() == 0 {
+        return mem.Buf.[u8].dup("/tmp")!;
     }
     return t;
 }
 
 // The variable's value, or an empty slice when it is unset or empty.
-fn env_dir(name: []u8) FsError![]mut u8 {
-    let t = (os.getenv(name) catch |e| {
+fn env_dir(name: []u8) FsError!mem.Buf.[u8] {
+    let mut t = (os.getenv(name) catch |e| {
         if e == error.OutOfMemory {
             return e;
         }
-        return mem.dup("");
-    }) ?? return mem.dup("");
-    if t.len == 0 {
-        unsafe(mem.free(t));
-        return mem.dup("");
+        return mem.Buf.[u8].empty();
+    }) ?? return mem.Buf.[u8].empty();
+    if t.len() == 0 {
+        t.deinit();
+        return mem.Buf.[u8].empty();
     }
     return t;
 }
 
 /// Creates a new directory with a unique name in temp_dir(), starting with
 /// prefix; returns its path (free it; remove it with remove_all).
-pub fn make_temp_dir(prefix: []u8) FsError![]mut u8 {
-    let base = temp_dir()!;
-    defer unsafe(mem.free(base));
+pub fn make_temp_dir(prefix: []u8) FsError!mem.Buf.[u8] {
+    let mut base = temp_dir()!;
+    defer base.deinit();
     let digits = "0123456789abcdefghijklmnopqrstuvwxyz";
     for _attempt in @as(u32, 0)..100 {
         let mut name = strs.String.init();
@@ -601,9 +601,9 @@ pub fn make_temp_dir(prefix: []u8) FsError![]mut u8 {
         for b in rnd {
             name.push(digits[@as(usize, b) % 36])!;
         }
-        let p = path.join2(base, name.bytes())!;
-        mkdir_mode(p, 0o700) catch |e| {
-            unsafe(mem.free(p));
+        let mut p = path.join2(base.items(), name.bytes())!;
+        mkdir_mode(p.items(), 0o700) catch |e| {
+            p.deinit();
             if e == error.Exists {
                 continue;
             }
@@ -643,14 +643,14 @@ fn walk_at[C](h: *mut i32, at: []u8, ctx: C, visit: fn(C, []u8, Kind) bool, dept
     let mut d = read_dir_at(h.*)!;
     defer d.deinit();
     for e in d.entries.items() {
-        let child = path.join2(at, e.name)!;
-        defer unsafe(mem.free(child));
+        let mut child = path.join2(at, e.name)!;
+        defer child.deinit();
         let mut kind = e.kind;
         if kind == Kind.UNKNOWN {
-            let i = lstat(child) catch continue;
+            let i = lstat(child.items()) catch continue;
             kind = i.kind;
         }
-        if visit(ctx, child, kind) and (kind == Kind.DIR) {
+        if visit(ctx, child.items(), kind) and (kind == Kind.DIR) {
             let mut c = ax_dir_open(h.*, e.name.ptr, e.name.len);
             if c < 0 {
                 if (c == -2) or (c == -20) or (c == -40) {
@@ -663,7 +663,7 @@ fn walk_at[C](h: *mut i32, at: []u8, ctx: C, visit: fn(C, []u8, Kind) bool, dept
                 ax_dir_close(c);
                 return err;
             };
-            let r = walk_at(&mut c, child, ctx, visit, depth + 1);
+            let r = walk_at(&mut c, child.items(), ctx, visit, depth + 1);
             let u = unpark(h, c, depth, id);
             ax_dir_close(c);
             r!;
@@ -792,8 +792,8 @@ pub fn symlink(target: []u8, link: []u8) FsError!void {
     }
 }
 
-/// The target of a symbolic link (free it with mem.free).
-pub fn read_link(p: []u8) FsError![]mut u8 {
+/// The target of a symbolic link (free it with deinit).
+pub fn read_link(p: []u8) FsError!mem.Buf.[u8] {
     let mut cap: usize = 256;
     loop {
         let buf = mem.alloc.[u8](cap)!;
@@ -804,10 +804,10 @@ pub fn read_link(p: []u8) FsError![]mut u8 {
         }
         let need = @bit_cast(usize, n);
         if need <= cap {
-            return unsafe(mem.realloc(buf, need)) catch |e| {
+            return unsafe(mem.Buf.[u8].own(unsafe(mem.realloc(buf, need)) catch |e| {
                 unsafe(mem.free(buf));
                 return e;
-            };
+            }));
         }
         unsafe(mem.free(buf));
         cap = need;
@@ -1123,46 +1123,46 @@ fn count_visit(n: *mut u32, p: []u8, kind: Kind) bool {
     return true;
 }
 
-fn failed_with(r: ![]mut u8, want: error) bool {
-    let v = r catch |e| return e == want;
-    unsafe(mem.free(v));
+fn read_fails(name: []u8, want: error) bool {
+    let mut v = read_file(name) catch |e| return e == want;
+    v.deinit();
     return false;
 }
 
 test "files and directories" {
-    let tmp = make_temp_dir("axiom-fs-")!;
-    defer unsafe(mem.free(tmp));
-    defer remove_all(tmp) catch {};
-    @expect(is_dir(tmp));
-    let a = path.join2(tmp, "a/b/c")!;
-    defer unsafe(mem.free(a));
-    mkdir_all(a)!;
-    mkdir_all(a)!;  // again: fine
-    @expect(is_dir(a));
+    let mut tmp = make_temp_dir("axiom-fs-")!;
+    defer tmp.deinit();
+    defer remove_all(tmp.items()) catch {};
+    @expect(is_dir(tmp.items()));
+    let mut a = path.join2(tmp.items(), "a/b/c")!;
+    defer a.deinit();
+    mkdir_all(a.items())!;
+    mkdir_all(a.items())!;  // again: fine
+    @expect(is_dir(a.items()));
     // partly there, with doubled and trailing separators
-    let m = path.join2(tmp, "m/n")!;
-    defer unsafe(mem.free(m));
-    mkdir_all(m)!;
-    let m2 = path.join2(tmp, "m/n//x/y/z/")!;
-    defer unsafe(mem.free(m2));
-    mkdir_all(m2)!;
-    let m3 = path.join2(tmp, "m/n/x/y/z")!;
-    defer unsafe(mem.free(m3));
-    @expect(is_dir(m3));
-    remove_all(path.dir(m))!;
-    let f = path.join2(a, "hello.txt")!;
-    defer unsafe(mem.free(f));
-    write_file(f, "hello")!;
-    append_file(f, ", world")!;
-    let text = read_file(f)!;
-    defer unsafe(mem.free(text));
-    @expect_eq(text, "hello, world");
-    let info = stat(f)!;
+    let mut m = path.join2(tmp.items(), "m/n")!;
+    defer m.deinit();
+    mkdir_all(m.items())!;
+    let mut m2 = path.join2(tmp.items(), "m/n//x/y/z/")!;
+    defer m2.deinit();
+    mkdir_all(m2.items())!;
+    let mut m3 = path.join2(tmp.items(), "m/n/x/y/z")!;
+    defer m3.deinit();
+    @expect(is_dir(m3.items()));
+    remove_all(path.dir(m.items()))!;
+    let mut f = path.join2(a.items(), "hello.txt")!;
+    defer f.deinit();
+    write_file(f.items(), "hello")!;
+    append_file(f.items(), ", world")!;
+    let mut text = read_file(f.items())!;
+    defer text.deinit();
+    @expect_eq(text.items(), "hello, world");
+    let info = stat(f.items())!;
     @expect(info.is_file());
     @expect_eq(info.size, 12);
     @expect(info.mtime_ns > 0);
     // seek and size
-    let h = io.open(f)!;
+    let h = io.open(f.items())!;
     @expect_eq(h.size()!, 12);
     _ = h.seek(7, io.Whence.SET)!;
     let mut buf: [5]u8 = [0; 5];
@@ -1170,57 +1170,57 @@ test "files and directories" {
     @expect_eq(buf[..], "world");
     h.close();
     // copy and rename
-    let g = path.join2(tmp, "a/copy.txt")!;
-    defer unsafe(mem.free(g));
-    copy_file(f, g)!;
-    let moved = path.join2(tmp, "moved.txt")!;
-    defer unsafe(mem.free(moved));
-    rename(g, moved)!;
-    @expect(not exists(g));
-    @expect(is_file(moved));
+    let mut g = path.join2(tmp.items(), "a/copy.txt")!;
+    defer g.deinit();
+    copy_file(f.items(), g.items())!;
+    let mut moved = path.join2(tmp.items(), "moved.txt")!;
+    defer moved.deinit();
+    rename(g.items(), moved.items())!;
+    @expect(not exists(g.items()));
+    @expect(is_file(moved.items()));
     // errors
-    @expect(failed_with(read_file(g), error.NotFound));
-    mkdir(a) catch |e| {
+    @expect(read_fails(g.items(), error.NotFound));
+    mkdir(a.items()) catch |e| {
         @expect_eq(e, error.Exists);
     };
-    let ab = path.join2(tmp, "a")!;
-    defer unsafe(mem.free(ab));
-    remove(ab) catch |e| {
+    let mut ab = path.join2(tmp.items(), "a")!;
+    defer ab.deinit();
+    remove(ab.items()) catch |e| {
         @expect_eq(e, error.NotEmpty);
     };
-    @expect(not failed_with(read_file(ab), error.NotFound));
+    @expect(not read_fails(ab.items(), error.NotFound));
     // listing
-    let mut d = read_dir(tmp)!;
+    let mut d = read_dir(tmp.items())!;
     defer d.deinit();
     @expect_eq(d.entries.len(), 2);
     @expect_eq(d.entries.get(0).name, "a");
     @expect(d.entries.get(0).kind == Kind.DIR);
     @expect_eq(d.entries.get(1).name, "moved.txt");
     let mut n: u32 = 0;
-    walk(tmp, &mut n, count_visit)!;
+    walk(tmp.items(), &mut n, count_visit)!;
     @expect_eq(n, 5);  // a, a/b, a/b/c, a/b/c/hello.txt, moved.txt
     // globs
-    let pat = path.join2(tmp, "**/*.txt")!;
-    defer unsafe(mem.free(pat));
-    let mut gl = glob(pat)!;
+    let mut pat = path.join2(tmp.items(), "**/*.txt")!;
+    defer pat.deinit();
+    let mut gl = glob(pat.items())!;
     defer gl.deinit();
     @expect_eq(gl.items.len(), 2);
     @expect(strs.ends_with(gl.items.get(0), "a/b/c/hello.txt"));
     @expect(strs.ends_with(gl.items.get(1), "moved.txt"));
-    let abs = absolute("x/../y")!;
-    defer unsafe(mem.free(abs));
-    @expect(path.is_abs(abs));
-    @expect(strs.ends_with(abs, "/y"));
+    let mut abs = absolute("x/../y")!;
+    defer abs.deinit();
+    @expect(path.is_abs(abs.items()));
+    @expect(strs.ends_with(abs.items(), "/y"));
 }
 
 test "walk and remove_all on a tree deeper than the handles they keep open" {
-    let tmp = make_temp_dir("fsdeep")!;
-    defer unsafe(mem.free(tmp));
-    defer remove_all(tmp) catch {};
+    let mut tmp = make_temp_dir("fsdeep")!;
+    defer tmp.deinit();
+    defer remove_all(tmp.items()) catch {};
     let levels: usize = (2 * DEEP) + 5;
     let mut p = strs.String.init();
     defer p.deinit();
-    p.push_str(tmp)!;
+    p.push_str(tmp.items())!;
     for i in 0..levels {
         _ = i;
         p.push_str("/d")!;
@@ -1229,10 +1229,10 @@ test "walk and remove_all on a tree deeper than the handles they keep open" {
     p.push_str("/leaf.txt")!;
     write_file(p.bytes(), "deep")!;
     let mut n: u32 = 0;
-    walk(tmp, &mut n, count_visit)!;
+    walk(tmp.items(), &mut n, count_visit)!;
     @expect_eq(n, @int_cast(u32, levels + 1));
-    remove_all(tmp)!;
-    let left = stat(tmp) catch |e| {
+    remove_all(tmp.items())!;
+    let left = stat(tmp.items()) catch |e| {
         @expect_eq(e, error.NotFound);
         return;
     };
@@ -1241,80 +1241,80 @@ test "walk and remove_all on a tree deeper than the handles they keep open" {
 }
 
 test "temporary directories are private; names cannot hide a NUL" {
-    let d = make_temp_dir("phfs")!;
-    defer unsafe(mem.free(d));
-    let info = stat(d)!;
+    let mut d = make_temp_dir("phfs")!;
+    defer d.deinit();
+    let info = stat(d.items())!;
     if not os.is_windows() {  // (Windows has no permission bits)
         @expect_eq(info.mode & 0o077, 0);
     }
     let mut p = strs.String.init();
     defer p.deinit();
-    p.push_str(d)!;
+    p.push_str(d.items())!;
     p.push_str("/a.txt")!;
     write_file(p.bytes(), "x")!;
     // "a.txt\0.png" must not open a.txt
     p.push_str("\x00.png")!;
-    @expect(failed_with(read_file(p.bytes()), error.IoError) or failed_with(read_file(p.bytes()), error.NotFound));
-    remove_all(d)!;
+    @expect(read_fails(p.bytes(), error.IoError) or read_fails(p.bytes(), error.NotFound));
+    remove_all(d.items())!;
 }
 
 test "permissions, links and times" {
-    let dir = make_temp_dir("fsx")!;
-    defer unsafe(mem.free(dir));
-    defer remove_all(dir) catch {};
-    let f = path.join2(dir, "a.txt")!;
-    defer unsafe(mem.free(f));
-    write_file(f, "hello")!;
-    chmod(f, 0o400)!;
+    let mut dir = make_temp_dir("fsx")!;
+    defer dir.deinit();
+    defer remove_all(dir.items()) catch {};
+    let mut f = path.join2(dir.items(), "a.txt")!;
+    defer f.deinit();
+    write_file(f.items(), "hello")!;
+    chmod(f.items(), 0o400)!;
     if os.is_windows() {
-        @expect(stat(f)!.mode == 0o444);  // (only the read-only attribute)
+        @expect(stat(f.items())!.mode == 0o444);  // (only the read-only attribute)
     } else {
-        @expect(stat(f)!.mode == 0o400);
-        chmod(f, 0o600)!;
-        @expect(stat(f)!.mode == 0o600);
+        @expect(stat(f.items())!.mode == 0o400);
+        chmod(f.items(), 0o600)!;
+        @expect(stat(f.items())!.mode == 0o600);
         // a copy of a private file is private too
-        let c = path.join2(dir, "copy.txt")!;
-        defer unsafe(mem.free(c));
-        copy_file(f, c)!;
-        @expect(stat(c)!.mode == 0o600);
+        let mut c = path.join2(dir.items(), "copy.txt")!;
+        defer c.deinit();
+        copy_file(f.items(), c.items())!;
+        @expect(stat(c.items())!.mode == 0o600);
     }
-    chmod(f, 0o644)!;
-    @expect(stat(f)!.mode == 0o644);
-    let l = path.join2(dir, "link")!;
-    defer unsafe(mem.free(l));
+    chmod(f.items(), 0o644)!;
+    @expect(stat(f.items())!.mode == 0o644);
+    let mut l = path.join2(dir.items(), "link")!;
+    defer l.deinit();
     let mut links = true;
-    symlink("a.txt", l) catch |e| {
+    symlink("a.txt", l.items()) catch |e| {
         if not os.is_windows() or (e != error.PermissionDenied) {
             return e;
         }
         links = false;  // (Windows only lets some users make them)
     };
     if links {
-        let t = read_link(l)!;
-        defer unsafe(mem.free(t));
-        @expect_eq(t, "a.txt");
-        @expect((lstat(l)!.kind == Kind.SYMLINK) and (stat(l)!.kind == Kind.FILE));
+        let mut t = read_link(l.items())!;
+        defer t.deinit();
+        @expect_eq(t.items(), "a.txt");
+        @expect((lstat(l.items())!.kind == Kind.SYMLINK) and (stat(l.items())!.kind == Kind.FILE));
     }
-    let h = path.join2(dir, "hard")!;
-    defer unsafe(mem.free(h));
-    hard_link(f, h)!;
-    let hc = read_file(h)!;
-    defer unsafe(mem.free(hc));
-    @expect_eq(hc, "hello");
+    let mut h = path.join2(dir.items(), "hard")!;
+    defer h.deinit();
+    hard_link(f.items(), h.items())!;
+    let mut hc = read_file(h.items())!;
+    defer hc.deinit();
+    @expect_eq(hc.items(), "hello");
     if links {
-        @expect(exists_err(symlink("x", l)));
+        @expect(exists_err(symlink("x", l.items())));
     }
-    set_times(f, 1000000000000000000, 1500000000123456000)!;
-    let m = stat(f)!.mtime_ns;
+    set_times(f.items(), 1000000000000000000, 1500000000123456000)!;
+    let m = stat(f.items())!.mtime_ns;
     @expect((m >= 1500000000123000000) and (m <= 1500000000123456000));
-    let mut file = io.open_update(f)!;
+    let mut file = io.open_update(f.items())!;
     truncate(&file, 2)!;
     sync(&file)!;
     file.close();
-    let cut = read_file(f)!;
-    defer unsafe(mem.free(cut));
-    @expect_eq(cut, "he");
-    @expect(not_found(read_link("/surely/not/there")));
+    let mut cut = read_file(f.items())!;
+    defer cut.deinit();
+    @expect_eq(cut.items(), "he");
+    @expect(no_link("/surely/not/there"));
 }
 
 fn exists_err(r: !void) bool {
@@ -1322,22 +1322,22 @@ fn exists_err(r: !void) bool {
     return false;
 }
 
-fn not_found(r: ![]mut u8) bool {
-    let x = r catch |e| return e == error.NotFound;
-    unsafe(mem.free(x));
+fn no_link(name: []u8) bool {
+    let mut x = read_link(name) catch |e| return e == error.NotFound;
+    x.deinit();
     return false;
 }
 
 test "locks and mappings" {
-    let dir = make_temp_dir("fsm")!;
-    defer unsafe(mem.free(dir));
-    defer remove_all(dir) catch {};
-    let f = path.join2(dir, "data")!;
-    defer unsafe(mem.free(f));
-    write_file(f, "abcdefgh")!;
-    let a = io.open(f)!;
+    let mut dir = make_temp_dir("fsm")!;
+    defer dir.deinit();
+    defer remove_all(dir.items()) catch {};
+    let mut f = path.join2(dir.items(), "data")!;
+    defer f.deinit();
+    write_file(f.items(), "abcdefgh")!;
+    let a = io.open(f.items())!;
     defer a.close();
-    let b = io.open(f)!;
+    let b = io.open(f.items())!;
     defer b.close();
     let mut supported = true;
     lock(&a, Lock.EXCLUSIVE) catch |e| {
@@ -1353,28 +1353,28 @@ test "locks and mappings" {
         unlock(&a);
         unlock(&b);
     }
-    let mut m = map(f, true)!;
+    let mut m = map(f.items(), true)!;
     @expect_eq(m.data, "abcdefgh");
     m.data[0] = 'X';
     m.flush()!;
-    let now = read_file(f)!;
-    defer unsafe(mem.free(now));
-    @expect_eq(now, "Xbcdefgh");
+    let mut now = read_file(f.items())!;
+    defer now.deinit();
+    @expect_eq(now.items(), "Xbcdefgh");
     m.data[7] = 'Y';
     m.deinit();
-    let after = read_file(f)!;
-    defer unsafe(mem.free(after));
-    @expect_eq(after, "XbcdefgY");
-    let mut r = map(f, false)!;
+    let mut after = read_file(f.items())!;
+    defer after.deinit();
+    @expect_eq(after.items(), "XbcdefgY");
+    let mut r = map(f.items(), false)!;
     @expect(r.data.len == 8);
     r.deinit();
-    let e = path.join2(dir, "empty")!;
-    defer unsafe(mem.free(e));
-    write_file(e, "")!;
-    let mut z = map(e, false)!;
+    let mut e = path.join2(dir.items(), "empty")!;
+    defer e.deinit();
+    write_file(e.items(), "")!;
+    let mut z = map(e.items(), false)!;
     @expect(z.data.len == 0);
     z.deinit();
-    let mut d = map(dir, false) catch |err| {
+    let mut d = map(dir.items(), false) catch |err| {
         @expect(err == error.IsDirectory);
         return;
     };
@@ -1383,15 +1383,15 @@ test "locks and mappings" {
 }
 
 test "watching" {
-    let dir = make_temp_dir("fsw")!;
-    defer unsafe(mem.free(dir));
-    defer remove_all(dir) catch {};
+    let mut dir = make_temp_dir("fsw")!;
+    defer dir.deinit();
+    defer remove_all(dir.items()) catch {};
     let mut w = Watcher.init()!;
     defer w.deinit();
-    let id = w.add(dir)!;
-    let f = path.join2(dir, "new.txt")!;
-    defer unsafe(mem.free(f));
-    write_file(f, "x")!;
+    let id = w.add(dir.items())!;
+    let mut f = path.join2(dir.items(), "new.txt")!;
+    defer f.deinit();
+    write_file(f.items(), "x")!;
     // collect for a while: creation (and modification) of new.txt
     let mut created = false;
     for _k in @as(usize, 0)..20 {
@@ -1406,7 +1406,7 @@ test "watching" {
         }
     }
     @expect(created);
-    remove(f)!;
+    remove(f.items())!;
     let mut removed = false;
     for _k in @as(usize, 0)..20 {
         let evs = w.wait(200)!;

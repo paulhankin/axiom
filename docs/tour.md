@@ -335,12 +335,12 @@ import "std/hash" as hash;
 import "std/mem" as mem;
 
 export fn main() i32 {
-    // Memory comes from the one global allocator, by an explicit call, and
-    // goes back with mem.free; `defer` runs that call when the block ends.
-    let buf = mem.alloc.[f64](4) catch return 1;
-    defer unsafe(mem.free(buf));
-    for i in 0..buf.len {
-        buf[i] = @float_from_int(f64, i) / 2.0;
+    // Memory comes from the one global allocator, by an explicit call. A Buf
+    // owns a slice of it until deinit; `defer` runs that when the block ends.
+    let mut buf = mem.Buf.[f64].init(4) catch return 1;
+    defer buf.deinit();
+    for i in 0..buf.len() {
+        buf.items_mut()[i] = @float_from_int(f64, i) / 2.0;
     }
     // A growable vector and a hash map, both built on mem.alloc.
     let mut primes = vec.Vec.[u32].init();
@@ -353,7 +353,7 @@ export fn main() i32 {
     defer ages.deinit();
     ages.put("ada", 36) catch return 1;
     ages.put("alan", 41) catch return 1;
-    fmt.print("{} {} {} {}\n", [fmt.float(buf[3]), fmt.int(primes.items().len), fmt.int(primes.get(3)),
+    fmt.print("{} {} {} {}\n", [fmt.float(buf.items()[3]), fmt.int(primes.items().len), fmt.int(primes.get(3)),
                                 fmt.int(ages.get("alan") ?? 0)]) catch return 1;
     return 0;
 }
@@ -364,7 +364,8 @@ export fn main() i32 {
 ```
 
 No construct allocates. Memory comes from `std/mem`, the one global allocator, through
-calls you can see, and goes back with `mem.free`; `defer unsafe(mem.free(buf))` is the idiom.
+calls you can see, and goes back when its owner's `deinit` runs; `defer buf.deinit();` is the
+idiom. Functions of `std` and `lib` that return new memory return a `mem.Buf` too.
 The collections (`std/collections`: `vec`, `map`, `set`, `deque`, …) are built on it
 and own what they allocate until `deinit`. A `Map` takes its hash and equality
 functions as generic arguments, because the language has no traits to find them by.

@@ -298,8 +298,8 @@ pub fn find_math_font() MarkdownPdfError!font.Font {
         if not fs.exists(p) {
             continue;
         }
-        let bytes = fs.read_file(p) catch continue;
-        let f = math_face(bytes) catch continue;
+        let mut bytes = fs.read_file(p) catch continue;
+        let f = math_face(bytes.take()) catch continue;
         return f;
     }
     return error.FontNotFound;
@@ -382,8 +382,8 @@ pub struct Options {
 // Output
 // -----------------------------------------------------------------------------
 
-/// Parses Markdown and renders it as a PDF document (free it with mem.free).
-pub fn to_pdf(text: []u8, o: Options) ![]mut u8 {
+/// Parses Markdown and renders it as a PDF document (free it with deinit).
+pub fn to_pdf(text: []u8, o: Options) !mem.Buf.[u8] {
     let mut doc = pdf.Document.init();
     defer doc.deinit();
     render_owned(text, &mut doc, &o)!;
@@ -814,11 +814,11 @@ struct R {
 
     /// A block's text, as one plain paragraph.
     fn plain_block(self: *mut R, id: u32, x0: f64, x1: f64) !void {
-        let s = self.md.plain_text(id)!;
-        defer unsafe(mem.free(s));
+        let mut s = self.md.plain_text(id)!;
+        defer s.deinit();
         let mut p = Para.init();
         defer p.deinit();
-        p.add(s, self.style(self.base(), false, false, false, false, false), plain_meta())!;
+        p.add(s.items(), self.style(self.base(), false, false, false, false, false), plain_meta())!;
         self.space(self.o.size * 0.75);
         self.set(&mut p, x0, x1, 0.0)!;
     }
@@ -907,18 +907,19 @@ struct R {
         }
         self.space(size * 0.5);
         // the outline, and the title
-        let t = self.md.plain_text(id)!;
-        if (self.title.len() == 0) and (t.len > 0) {
-            self.title.push_str(t) catch {};
+        let mut t = self.md.plain_text(id)!;
+        if (self.title.len() == 0) and (t.len() > 0) {
+            self.title.push_str(t.items()) catch {};
         }
         let mut level = @int_cast(i32, lvl) - 1;
         if level > self.mark_level + 1 {
             level = self.mark_level + 1;
         }
         self.mark_level = level;
-        let m = Mark.{ level: @int_cast(u32, level), title: t, page: self.doc.page_count(), y: self.last_top };
+        let m = Mark.{ level: @int_cast(u32, level), title: t.items_mut(), page: self.doc.page_count(),
+                       y: self.last_top };
         self.marks.push(m) catch |e| {
-            unsafe(mem.free(t));
+            t.deinit();
             return e;
         };
     }
@@ -1546,11 +1547,11 @@ struct R {
             path.push('/')!;
             path.push_str(url)!;
         }
-        let data = fs.read_file(path.bytes()) catch {
+        let mut data = fs.read_file(path.bytes()) catch {
             return self.alt_text(id, x0, x1);
         };
-        defer unsafe(mem.free(data));
-        let mut img = formats.decode(data) catch {
+        defer data.deinit();
+        let mut img = formats.decode(data.items()) catch {
             return self.alt_text(id, x0, x1);
         };
         defer img.deinit();
@@ -1572,8 +1573,8 @@ struct R {
             let f = self.o.fonts.regular;
             self.draw_marker(self.y + (@float_from_int(f64, f.ascent) * font.scale_for(f, self.o.size)))!;
         }
-        if formats.detect(data) == formats.Format.JPEG {
-            self.page.jpeg(data, x0, self.y, w, h)!;
+        if formats.detect(data.items()) == formats.Format.JPEG {
+            self.page.jpeg(data.items(), x0, self.y, w, h)!;
         } else {
             self.page.image(&img, x0, self.y, w, h)!;
         }
@@ -1643,17 +1644,17 @@ fn number_text(buf: []mut u8, n: u32, delim: u8) []u8 {
 // -----------------------------------------------------------------------------
 
 /// The text of every page of a PDF, one after the other.
-fn pdf_text(bytes: []u8) ![]mut u8 {
+fn pdf_text(bytes: []u8) !mem.Buf.[u8] {
     let mut r = read.Reader.open(bytes)!;
     defer r.deinit();
     let mut out = strs.String.init();
     for i in @as(usize, 0)..r.page_count() {
-        let t = r.page_text(i) catch |e| {
+        let mut t = r.page_text(i) catch |e| {
             out.deinit();
             return e;
         };
-        defer unsafe(mem.free(t));
-        out.push_str(t) catch |e| {
+        defer t.deinit();
+        out.push_str(t.items()) catch |e| {
             out.deinit();
             return e;
         };
@@ -1706,11 +1707,11 @@ test "only safe links become annotations" {
     let mut set = FontSet.find() catch return;
     defer set.deinit();
     let o = Options.init(set.fonts());
-    let bytes = to_pdf("[c](javascript:app.alert(1)) [f](file://host/x.exe) [ok](https://example.org/y)\n", o)!;
-    defer unsafe(mem.free(bytes));
-    @expect(not strs.contains(bytes, "/URI (javascript:"));
-    @expect(not strs.contains(bytes, "/URI (file:"));
-    @expect(strs.contains(bytes, "/URI (https://example.org/y)"));
+    let mut bytes = to_pdf("[c](javascript:app.alert(1)) [f](file://host/x.exe) [ok](https://example.org/y)\n", o)!;
+    defer bytes.deinit();
+    @expect(not strs.contains(bytes.items(), "/URI (javascript:"));
+    @expect(not strs.contains(bytes.items(), "/URI (file:"));
+    @expect(strs.contains(bytes.items(), "/URI (https://example.org/y)"));
 }
 
 test "paths for images stay in their directory" {
@@ -1738,28 +1739,28 @@ test "a document reads back" {
     sb.push_str("- apples\n- pears\n\n1. first\n2. second\n\n> quoted words\n\n```\nlet x = 1;\n```\n\n")!;
     sb.push_str("| Name | Count |\n|---|--:|\n| alpha | 3 |\n| beta | 14 |\n\n## Second heading\n\nThe end.\n")!;
     let src = sb.bytes();
-    let bytes = to_pdf(src, o)!;
-    defer unsafe(mem.free(bytes));
-    @expect(strs.starts_with(bytes, "%PDF-"));
-    let t = pdf_text(bytes)!;
-    defer unsafe(mem.free(t));
-    @expect(strs.contains(t, "Report title"));
-    @expect(strs.contains(t, "emphasis"));
-    @expect(strs.contains(t, "apples"));
-    @expect(strs.contains(t, "2."));
-    @expect(strs.contains(t, "quoted words"));
-    @expect(strs.contains(t, "let x = 1;"));
-    @expect(strs.contains(t, "alpha"));
-    @expect(strs.contains(t, "14"));
-    @expect(strs.contains(t, "Second heading"));
+    let mut bytes = to_pdf(src, o)!;
+    defer bytes.deinit();
+    @expect(strs.starts_with(bytes.items(), "%PDF-"));
+    let mut t = pdf_text(bytes.items())!;
+    defer t.deinit();
+    @expect(strs.contains(t.items(), "Report title"));
+    @expect(strs.contains(t.items(), "emphasis"));
+    @expect(strs.contains(t.items(), "apples"));
+    @expect(strs.contains(t.items(), "2."));
+    @expect(strs.contains(t.items(), "quoted words"));
+    @expect(strs.contains(t.items(), "let x = 1;"));
+    @expect(strs.contains(t.items(), "alpha"));
+    @expect(strs.contains(t.items(), "14"));
+    @expect(strs.contains(t.items(), "Second heading"));
     // the title, the outline and the link
-    let mut r = read.Reader.open(bytes)!;
+    let mut r = read.Reader.open(bytes.items())!;
     defer r.deinit();
-    let title = r.info("Title")!;
-    defer unsafe(mem.free(title));
-    @expect_eq(title, "Report title");
-    @expect(strs.contains(bytes, "/Outlines"));
-    @expect(strs.contains(bytes, "/URI (https://example.org/x)"));
+    let mut title = r.info("Title")!;
+    defer title.deinit();
+    @expect_eq(title.items(), "Report title");
+    @expect(strs.contains(bytes.items(), "/Outlines"));
+    @expect(strs.contains(bytes.items(), "/URI (https://example.org/x)"));
     // write streams the same document
     let mut s = strs.String.init();
     defer s.deinit();
@@ -1784,16 +1785,16 @@ test "long documents run onto more pages" {
         src.push_str("code line\n")!;
     }
     src.push_str("```\n\nlast words\n")!;
-    let bytes = to_pdf(src.bytes(), o)!;
-    defer unsafe(mem.free(bytes));
-    let pages = page_count(bytes)!;
+    let mut bytes = to_pdf(src.bytes(), o)!;
+    defer bytes.deinit();
+    let pages = page_count(bytes.items())!;
     @expect(pages >= 3);
-    let t = pdf_text(bytes)!;
-    defer unsafe(mem.free(t));
-    @expect(strs.contains(t, "last words"));
+    let mut t = pdf_text(bytes.items())!;
+    defer t.deinit();
+    @expect(strs.contains(t.items(), "last words"));
     // nothing is lost: every code line is there
     let mut n: usize = 0;
-    let mut rest = t[..];
+    let mut rest = t.items()[..];
     loop {
         let k = strs.index_of(rest, "code line") ?? break;
         n += 1;
@@ -1804,34 +1805,34 @@ test "long documents run onto more pages" {
     o.page_width = 300.0;
     o.page_height = 400.0;
     o.margin = 30.0;
-    let small = to_pdf(src.bytes(), o)!;
-    defer unsafe(mem.free(small));
-    @expect(page_count(small)! > pages);
+    let mut small = to_pdf(src.bytes(), o)!;
+    defer small.deinit();
+    @expect(page_count(small.items())! > pages);
 }
 
 test "images are read only from image_dir" {
     let mut set = FontSet.find() catch return;
     defer set.deinit();
     let o = Options.init(set.fonts());
-    let bytes = to_pdf("![the alt text](lib/graphics/qr/testdata/none.png)\n", o)!;
-    defer unsafe(mem.free(bytes));
-    let t = pdf_text(bytes)!;
-    defer unsafe(mem.free(t));
-    @expect(strs.contains(t, "the alt text"));
-    @expect(not strs.contains(bytes, "/Subtype /Image"));
+    let mut bytes = to_pdf("![the alt text](lib/graphics/qr/testdata/none.png)\n", o)!;
+    defer bytes.deinit();
+    let mut t = pdf_text(bytes.items())!;
+    defer t.deinit();
+    @expect(strs.contains(t.items(), "the alt text"));
+    @expect(not strs.contains(bytes.items(), "/Subtype /Image"));
 }
 
 test "math, and math that does not parse" {
     let mut set = FontSet.find() catch return;
     defer set.deinit();
     let o = Options.init(set.fonts());
-    let bytes = to_pdf("Energy $E = mc^2$ here.\n\n$$\\frac{1}{2}$$\n\nBad $\\frac{1}$ math.\n", o)!;
-    defer unsafe(mem.free(bytes));
-    let t = pdf_text(bytes)!;
-    defer unsafe(mem.free(t));
-    @expect(strs.contains(t, "Energy"));
-    @expect(strs.contains(t, "here."));
-    @expect(strs.contains(t, "\\frac{1}"));  // shown as its source
+    let mut bytes = to_pdf("Energy $E = mc^2$ here.\n\n$$\\frac{1}{2}$$\n\nBad $\\frac{1}$ math.\n", o)!;
+    defer bytes.deinit();
+    let mut t = pdf_text(bytes.items())!;
+    defer t.deinit();
+    @expect(strs.contains(t.items(), "Energy"));
+    @expect(strs.contains(t.items(), "here."));
+    @expect(strs.contains(t.items(), "\\frac{1}"));  // shown as its source
 }
 
 test "hostile nesting stays readable" {
@@ -1855,21 +1856,21 @@ test "hostile nesting stays readable" {
         src.push_str("*")!;
     }
     src.push_str("x\n")!;
-    let bytes = to_pdf(src.bytes(), o)!;
-    defer unsafe(mem.free(bytes));
-    let t = pdf_text(bytes)!;
-    defer unsafe(mem.free(t));
-    @expect(strs.contains(t, "deep quote"));
-    @expect(strs.contains(t, "deep list"));
+    let mut bytes = to_pdf(src.bytes(), o)!;
+    defer bytes.deinit();
+    let mut t = pdf_text(bytes.items())!;
+    defer t.deinit();
+    @expect(strs.contains(t.items(), "deep quote"));
+    @expect(strs.contains(t.items(), "deep list"));
 }
 
 test "an empty document is a page" {
     let mut set = FontSet.find() catch return;
     defer set.deinit();
     let o = Options.init(set.fonts());
-    let bytes = to_pdf("", o)!;
-    defer unsafe(mem.free(bytes));
-    @expect_eq(page_count(bytes)!, 1);
+    let mut bytes = to_pdf("", o)!;
+    defer bytes.deinit();
+    @expect_eq(page_count(bytes.items())!, 1);
 }
 
 test "onto a document of one's own, with one font" {
@@ -1883,19 +1884,19 @@ test "onto a document of one's own, with one font" {
     render_text("# One\n\ntext\n", &mut doc, &o)!;
     render_text("# Two\n\nmore text\n", &mut doc, &o)!;
     @expect_eq(doc.page_count(), 2);
-    let bytes = doc.bytes()!;
-    defer unsafe(mem.free(bytes));
-    @expect(not strs.contains(bytes, "/Outlines"));
-    let t = pdf_text(bytes)!;
-    defer unsafe(mem.free(t));
-    @expect(strs.contains(t, "more text"));
+    let mut bytes = doc.bytes()!;
+    defer bytes.deinit();
+    @expect(not strs.contains(bytes.items(), "/Outlines"));
+    let mut t = pdf_text(bytes.items())!;
+    defer t.deinit();
+    @expect(strs.contains(t.items(), "more text"));
 }
 
 test "math fonts are fonts with a MATH table" {
-    let packed = fs.read_file("lib/text/math/testdata/STIXTwoMath-subset.ttf.xz")!;
-    defer unsafe(mem.free(packed));
-    let data = xz.decompress(packed, 4000000)!;
-    let mut f = math_face(data)!;  // it owns data now
+    let mut packed = fs.read_file("lib/text/math/testdata/STIXTwoMath-subset.ttf.xz")!;
+    defer packed.deinit();
+    let mut data = xz.decompress(packed.items(), 4000000)!;
+    let mut f = math_face(data.take())!;  // it owns data now
     defer f.deinit();
     @expect(f.table("MATH").len > 0);
     let mut set = FontSet.find() catch return;
@@ -1916,9 +1917,9 @@ test "math fonts are fonts with a MATH table" {
     @expect(set.has_math());
     let fonts = set.fonts();
     @expect(fonts.math.table("MATH").len > 0);
-    let bytes = to_pdf("$$x^2$$\n", Options.init(fonts))!;
-    defer unsafe(mem.free(bytes));
-    @expect(strs.starts_with(bytes, "%PDF-"));
+    let mut bytes = to_pdf("$$x^2$$\n", Options.init(fonts))!;
+    defer bytes.deinit();
+    @expect(strs.starts_with(bytes.items(), "%PDF-"));
 }
 
 /// Whether math_face takes the bytes (which it frees either way).

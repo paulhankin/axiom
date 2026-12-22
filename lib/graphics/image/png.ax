@@ -2,7 +2,7 @@
 // lib/graphics/image/png.ax - PNG (ISO/IEC 15948) decoding and encoding.
 //
 //     let img = png.decode(bytes)!;           // an image.Image
-//     let out = png.encode(&img, png.DEFAULT)!;  // mem.free it
+//     let out = png.encode(&img, png.DEFAULT)!;  // a mem.Buf
 //     png.encode_to(file.writer(), &img, png.DEFAULT)!;  // or stream it
 //
 // Decoding handles every colour type and bit depth, interlacing (Adam7),
@@ -172,9 +172,9 @@ pub fn decode_with(data: []u8, opts: image.DecodeOptions) PngError!image.Image {
             break;
         }
     }
-    let raw = deflate.decompress(idat.bytes(), deflate.Format.ZLIB, expected) catch |e| return to_png_error(e);
-    defer unsafe(mem.free(raw));
-    if raw.len < expected {
+    let mut raw = deflate.decompress(idat.bytes(), deflate.Format.ZLIB, expected) catch |e| return to_png_error(e);
+    defer raw.deinit();
+    if raw.len() < expected {
         return error.Corrupt;
     }
     // output layout
@@ -213,8 +213,8 @@ pub fn decode_with(data: []u8, opts: image.DecodeOptions) PngError!image.Image {
             let bpp = @max((hdr.depth * hdr.samples) / 8, 1);
             @mem_set(prev[..rb], 0);
             for r in @as(usize, 0)..ph {
-                let row = raw[at + 1..at + 1 + rb];
-                unfilter(raw[at], row, prev[..rb], bpp) catch |e| {
+                let row = raw.items_mut()[at + 1..at + 1 + rb];
+                unfilter(raw.items()[at], row, prev[..rb], bpp) catch |e| {
                     img.deinit();
                     return e;
                 };
@@ -443,8 +443,8 @@ fn expand_row(e: *Expand, row: []u8, w: usize, img: *mut image.Image, x0: usize,
 // Encoding
 // -----------------------------------------------------------------------------
 
-/// Encodes an image as PNG (free the result with mem.free).
-pub fn encode(img: *image.Image, level: u32) image.ImageError![]mut u8 {
+/// Encodes an image as PNG (free the result with deinit).
+pub fn encode(img: *image.Image, level: u32) image.ImageError!mem.Buf.[u8] {
     let mut s = strs.String.init();
     encode_to(s.writer(), img, level) catch |e| {
         s.deinit();
@@ -626,10 +626,10 @@ test "round trips" {
                     img.set(x, y, color.Color.rgba(v, 1.0 - v, v * v, 1.0 - (v / 2.0)));
                 }
             }
-            let enc = encode(&img, DEFAULT)!;
-            defer unsafe(mem.free(enc));
-            @expect(is_png(enc));
-            let mut back = decode(enc)!;
+            let mut enc = encode(&img, DEFAULT)!;
+            defer enc.deinit();
+            @expect(is_png(enc.items()));
+            let mut back = decode(enc.items())!;
             defer back.deinit();
             @expect_eq(back.channels, ch);
             @expect(back.depth == d);
@@ -641,14 +641,14 @@ test "round trips" {
 test "rejects" {
     let mut img = image.Image.init(4, 4, 3, image.Depth.U8)!;
     defer img.deinit();
-    let enc = encode(&img, FAST)!;
-    defer unsafe(mem.free(enc));
-    let bad = mem.dup(enc[..])!;
+    let mut enc = encode(&img, FAST)!;
+    defer enc.deinit();
+    let bad = mem.dup(enc.items()[..])!;
     defer unsafe(mem.free(bad));
     bad[20] ^= 1;  // inside IHDR: its CRC fails
     _ = decode(bad) catch |e| {
         @expect_eq(e, error.ChecksumMismatch);
-        _ = decode(enc[..enc.len - 12]) catch return;  // no IEND
+        _ = decode(enc.items()[..enc.len() - 12]) catch return;  // no IEND
         @trap();
     };
     @trap();
@@ -667,17 +667,17 @@ test "rows too long for a usize" {
 test "pixel limits" {
     let mut img = image.Image.init(11, 10, 3, image.Depth.U8)!;
     defer img.deinit();
-    let enc = encode(&img, FAST)!;
-    defer unsafe(mem.free(enc));
-    @expect(too_large(enc, image.DecodeOptions.{ max_pixels: 100 }));
-    let mut back = decode(enc)!;
+    let mut enc = encode(&img, FAST)!;
+    defer enc.deinit();
+    @expect(too_large(enc.items(), image.DecodeOptions.{ max_pixels: 100 }));
+    let mut back = decode(enc.items())!;
     defer back.deinit();
     @expect_eq(back.width, 11);
     // a header claiming 8193 x 8192 (past the default limit), with no data
-    binary.put_u32_be(enc[16..], 8193);
-    binary.put_u32_be(enc[20..], 8192);
-    binary.put_u32_be(enc[29..], deflate.crc32(0, enc[12..29]));
-    @expect(too_large(enc, image.DecodeOptions.default()));
+    binary.put_u32_be(enc.items_mut()[16..], 8193);
+    binary.put_u32_be(enc.items_mut()[20..], 8192);
+    binary.put_u32_be(enc.items_mut()[29..], deflate.crc32(0, enc.items()[12..29]));
+    @expect(too_large(enc.items(), image.DecodeOptions.default()));
 }
 
 fn too_large(data: []u8, opts: image.DecodeOptions) bool {
@@ -692,12 +692,12 @@ test "encode_to" {
     for i in @as(usize, 0)..img.data.len {
         img.data[i] = @truncate(u8, (i * 13) + (i / 40));
     }
-    let enc = encode(&img, DEFAULT)!;
-    defer unsafe(mem.free(enc));
+    let mut enc = encode(&img, DEFAULT)!;
+    defer enc.deinit();
     let mut s = strs.String.init();
     defer s.deinit();
     encode_to(s.writer(), &img, DEFAULT)!;
-    @expect_eq(s.bytes(), enc[..]);
+    @expect_eq(s.bytes(), enc.items()[..]);
     // the writer's errors come through
     let mut small: [100]u8 = [0; 100];
     let mut bw = io.BufferWriter.init(small[..]);

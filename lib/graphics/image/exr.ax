@@ -2,7 +2,7 @@
 // lib/graphics/image/exr.ax - OpenEXR: floating-point HDR images.
 //
 //     let img = exr.decode(bytes)!;                       // F32, linear
-//     let out = exr.encode(&img, exr.Options.default())!;  // mem.free it
+//     let out = exr.encode(&img, exr.Options.default())!;  // a mem.Buf
 //     exr.encode_to(w, &img, exr.Options.default())!;     // or to an io.Writer
 //
 // Decoding reads single-part scanline and tiled images (the full-resolution
@@ -395,12 +395,12 @@ fn read_chunks(data: []u8, start: usize, h: *Header, img: *mut image.Image) ExrE
             rle_decode(packed, out)!;
             unpredict(out)!;
         } else if (h.compression == Compression.ZIPS) or (h.compression == Compression.ZIP) {
-            let z = deflate.decompress(packed, deflate.Format.ZLIB, n) catch return error.Corrupt;
-            defer unsafe(mem.free(z));
-            if z.len != n {
+            let mut z = deflate.decompress(packed, deflate.Format.ZLIB, n) catch return error.Corrupt;
+            defer z.deinit();
+            if z.len() != n {
                 return error.Corrupt;
             }
-            @mem_copy(out, z);
+            @mem_copy(out, z.items());
             unpredict(out)!;
         } else if h.compression == Compression.PXR24 {
             pxr24_decode(packed, out, h, bw, bh)!;
@@ -465,8 +465,8 @@ fn rle_decode(src: []u8, out: []mut u8) ExrError!void {
 
 fn pxr24_decode(src: []u8, out: []mut u8, h: *Header, bw: usize, bh: usize) ExrError!void {
     let n = out.len;
-    let z = deflate.decompress(src, deflate.Format.ZLIB, n) catch return error.Corrupt;
-    defer unsafe(mem.free(z));
+    let mut z = deflate.decompress(src, deflate.Format.ZLIB, n) catch return error.Corrupt;
+    defer z.deinit();
     let mut t: usize = 0;
     let mut o: usize = 0;
     for yy in @as(usize, 0)..bh {
@@ -478,7 +478,7 @@ fn pxr24_decode(src: []u8, out: []mut u8, h: *Header, bw: usize, bh: usize) ExrE
             } else if kind == PixelType.UINT {
                 planes = 4;
             }
-            if (t + (planes * bw)) > z.len {
+            if (t + (planes * bw)) > z.len() {
                 return error.Corrupt;
             }
             let mut pixel: u32 = 0;
@@ -486,13 +486,13 @@ fn pxr24_decode(src: []u8, out: []mut u8, h: *Header, bw: usize, bh: usize) ExrE
                 let mut diff: u32 = 0;
                 if kind == PixelType.UINT {
                     diff = (
-                        ((@as(u32, z[t + j]) << 24) | (@as(u32, z[t + bw + j]) << 16)) | (
-                            @as(u32, z[t + (2 * bw) + j]) << 8)) | @as(u32, z[t + (3 * bw) + j]);
+                        ((@as(u32, z.items()[t + j]) << 24) | (@as(u32, z.items()[t + bw + j]) << 16)) | (
+                            @as(u32, z.items()[t + (2 * bw) + j]) << 8)) | @as(u32, z.items()[t + (3 * bw) + j]);
                 } else if kind == PixelType.HALF {
-                    diff = (@as(u32, z[t + j]) << 8) | @as(u32, z[t + bw + j]);
+                    diff = (@as(u32, z.items()[t + j]) << 8) | @as(u32, z.items()[t + bw + j]);
                 } else {
-                    diff = ((@as(u32, z[t + j]) << 24) | (@as(u32, z[t + bw + j]) << 16)) | (
-                        @as(u32, z[t + (2 * bw) + j]) << 8);
+                    diff = ((@as(u32, z.items()[t + j]) << 24) | (@as(u32, z.items()[t + bw + j]) << 16)) | (
+                        @as(u32, z.items()[t + (2 * bw) + j]) << 8);
                 }
                 pixel = pixel +% diff;
                 if kind == PixelType.HALF {
@@ -1057,8 +1057,8 @@ fn to_image_error(e: error) image.ImageError {
     }
 }
 
-/// Encodes an image as OpenEXR (free the result with mem.free).
-pub fn encode(img: *image.Image, opts: Options) image.ImageError![]mut u8 {
+/// Encodes an image as OpenEXR (free the result with deinit).
+pub fn encode(img: *image.Image, opts: Options) image.ImageError!mem.Buf.[u8] {
     let mut s = strs.String.init();
     write(s.writer(), img, opts, true) catch |e| {
         s.deinit();
@@ -1367,9 +1367,9 @@ test "round trips" {
                 for i in @as(usize, 0)..px.len {
                     px[i] = @float_from_int(f32, (i * 7) % 50) * 0.125;  // exact in half
                 }
-                let enc = encode(&img, Options.{ compression: comp, pixel_type: t })!;
-                defer unsafe(mem.free(enc));
-                let mut back = decode(enc)!;
+                let mut enc = encode(&img, Options.{ compression: comp, pixel_type: t })!;
+                defer enc.deinit();
+                let mut back = decode(enc.items())!;
                 defer back.deinit();
                 @expect_eq(back.channels, ch);
                 @expect_eq(back.data[..], img.data[..]);
@@ -1381,21 +1381,21 @@ test "round trips" {
 test "pixel limits" {
     let mut img = image.Image.init(11, 10, 3, image.Depth.F32)!;
     defer img.deinit();
-    let enc = encode(&img, Options.default())!;
-    defer unsafe(mem.free(enc));
-    @expect(fails_with(enc, image.DecodeOptions.{ max_pixels: 100 }, error.TooLarge));
-    let mut back = decode(enc)!;
+    let mut enc = encode(&img, Options.default())!;
+    defer enc.deinit();
+    @expect(fails_with(enc.items(), image.DecodeOptions.{ max_pixels: 100 }, error.TooLarge));
+    let mut back = decode(enc.items())!;
     defer back.deinit();
     @expect_eq(back.width, 11);
     // a data window of 8193 x 8192: past the default limit, and too big for
     // the file under MAX_PIXELS
-    let at = (strs.index_of(enc, "dataWindow\x00box2i\x00") ?? {
+    let at = (strs.index_of(enc.items(), "dataWindow\x00box2i\x00") ?? {
         @trap();
     }) + 21;
-    binary.put_u32_le(enc[at + 8..], 8192);
-    binary.put_u32_le(enc[at + 12..], 8191);
-    @expect(fails_with(enc, image.DecodeOptions.default(), error.TooLarge));
-    @expect(fails_with(enc, image.DecodeOptions.{ max_pixels: image.MAX_PIXELS }, error.Corrupt));
+    binary.put_u32_le(enc.items_mut()[at + 8..], 8192);
+    binary.put_u32_le(enc.items_mut()[at + 12..], 8191);
+    @expect(fails_with(enc.items(), image.DecodeOptions.default(), error.TooLarge));
+    @expect(fails_with(enc.items(), image.DecodeOptions.{ max_pixels: image.MAX_PIXELS }, error.Corrupt));
 }
 
 fn fails_with(data: []u8, opts: image.DecodeOptions, want: ExrError) bool {
@@ -1414,12 +1414,12 @@ test "encode_to" {
     }
     for comp in comps {
         let opts = Options.{ compression: comp, pixel_type: PixelType.HALF };
-        let enc = encode(&img, opts)!;
-        defer unsafe(mem.free(enc));
+        let mut enc = encode(&img, opts)!;
+        defer enc.deinit();
         let mut s = strs.String.init();
         defer s.deinit();
         encode_to(s.writer(), &img, opts)!;
-        @expect_eq(s.bytes(), enc[..]);
+        @expect_eq(s.bytes(), enc.items()[..]);
         let mut small: [100]u8 = [0; 100];
         let mut bw = io.BufferWriter.init(small[..]);
         encode_to(bw.writer(), &img, opts) catch |e| {

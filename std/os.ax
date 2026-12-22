@@ -3,10 +3,10 @@
 // and exit.
 //
 //     for i in @as(usize, 1)..os.arg_count() {
-//         let a = os.arg(i)! ?? continue;          // mem.free it
+//         let a = os.arg(i)! ?? continue;          // a mem.Buf
 //         ...
 //     }
-//     let home = os.getenv("HOME")! ?? ...;        // .none if unset (mem.free it)
+//     let home = os.getenv("HOME")! ?? ...;        // .none if unset (a mem.Buf)
 //     os.setenv("LANG", "C")!;
 //     os.chdir("/tmp")!;
 //     os.signal_catch(os.SIGINT)!;                  // then poll or wait:
@@ -52,8 +52,8 @@ pub fn arg_count() usize {
     return @as(usize, @bit_cast(u32, n));
 }
 
-/// Argument i (free it with mem.free); .none past the last.
-pub fn arg(i: usize) OsError!?[]mut u8 {
+/// Argument i (free it with deinit); .none past the last.
+pub fn arg(i: usize) OsError!?mem.Buf.[u8] {
     if i >= arg_count() {
         return .none;
     }
@@ -68,10 +68,10 @@ pub fn arg(i: usize) OsError!?[]mut u8 {
         }
         let need = @bit_cast(usize, n);
         if need <= cap {
-            return unsafe(mem.realloc(buf, need)) catch |e| {
+            return unsafe(mem.Buf.[u8].own(unsafe(mem.realloc(buf, need)) catch |e| {
                 unsafe(mem.free(buf));
                 return e;
-            };
+            }));
         }
         unsafe(mem.free(buf));
         cap = need;
@@ -95,13 +95,12 @@ pub struct Args {
 pub fn args() OsError!Args {
     let mut out = Args.{ items: vec.Vec.[[]mut u8].init() };
     for i in @as(usize, 0)..arg_count() {
-        let maybe_a = arg(i) catch |e| {
+        let mut a = (arg(i) catch |e| {
             out.deinit();
             return e;
-        };
-        let a = maybe_a ?? break;
-        out.items.push(a) catch |e| {
-            unsafe(mem.free(a));
+        }) ?? break;
+        out.items.push(a.items_mut()) catch |e| {
+            a.deinit();
             out.deinit();
             return e;
         };
@@ -109,9 +108,9 @@ pub fn args() OsError!Args {
     return out;
 }
 
-/// The value of an environment variable (free it with mem.free);
+/// The value of an environment variable (free it with deinit);
 /// .none if it is not set.
-pub fn getenv(name: []u8) OsError!?[]mut u8 {
+pub fn getenv(name: []u8) OsError!?mem.Buf.[u8] {
     let mut cap: usize = 256;
     loop {
         let buf = mem.alloc.[u8](cap)!;
@@ -122,10 +121,10 @@ pub fn getenv(name: []u8) OsError!?[]mut u8 {
         }
         let need = @bit_cast(usize, n);
         if need <= cap {
-            return unsafe(mem.realloc(buf, need)) catch |e| {
+            return unsafe(mem.Buf.[u8].own(unsafe(mem.realloc(buf, need)) catch |e| {
                 unsafe(mem.free(buf));
                 return e;
-            };
+            }));
         }
         unsafe(mem.free(buf));
         cap = need;
@@ -286,8 +285,8 @@ pub fn pid() i32 {
     return ax_getpid();
 }
 
-/// The working directory (free it with mem.free).
-pub fn cwd() OsError![]mut u8 {
+/// The working directory (free it with deinit).
+pub fn cwd() OsError!mem.Buf.[u8] {
     let mut cap: usize = 256;
     loop {
         let buf = mem.alloc.[u8](cap)!;
@@ -298,10 +297,10 @@ pub fn cwd() OsError![]mut u8 {
         }
         let need = @bit_cast(usize, n);
         if need <= cap {
-            return unsafe(mem.realloc(buf, need)) catch |e| {
+            return unsafe(mem.Buf.[u8].own(unsafe(mem.realloc(buf, need)) catch |e| {
                 unsafe(mem.free(buf));
                 return e;
-            };
+            }));
         }
         unsafe(mem.free(buf));
         cap = need;
@@ -411,36 +410,39 @@ pub fn exit(code: i32) void {
     @trap();
 }
 
-fn is_absent(r: !?[]mut u8) bool {
-    let opt = r catch return false;
-    if let .some(v) = opt {
-        unsafe(mem.free(v));
-        return false;
-    }
-    return true;
+fn no_arg(i: usize) bool {
+    let mut v = (arg(i) catch return false) ?? return true;
+    v.deinit();
+    return false;
+}
+
+fn no_env(name: []u8) bool {
+    let mut v = (getenv(name) catch return false) ?? return true;
+    v.deinit();
+    return false;
 }
 
 test "arguments and environment" {
     @expect(arg_count() >= 1 or arg_count() == 0);
-    @expect(is_absent(arg(1000000)));
-    @expect(is_absent(getenv("AXIOM_SURELY_UNSET_VARIABLE")));
+    @expect(no_arg(1000000));
+    @expect(no_env("AXIOM_SURELY_UNSET_VARIABLE"));
     @expect(not has_env("AXIOM_SURELY_UNSET_VARIABLE"));
     if has_env("PATH") {
-        let p = getenv("PATH")! ?? @trap();
-        defer unsafe(mem.free(p));
-        @expect(p.len > 0);
+        let mut p = getenv("PATH")! ?? @trap();
+        defer p.deinit();
+        @expect(p.len() > 0);
     }
 }
 
 test "changing the environment and directory" {
     setenv("AXIOM_TEST_VAR", "one two")!;
-    let v = getenv("AXIOM_TEST_VAR")! ?? @trap();
-    defer unsafe(mem.free(v));
-    @expect_eq(v, "one two");
+    let mut v = getenv("AXIOM_TEST_VAR")! ?? @trap();
+    defer v.deinit();
+    @expect_eq(v.items(), "one two");
     setenv("AXIOM_TEST_VAR", "")!;
-    let e = getenv("AXIOM_TEST_VAR")! ?? @trap();
-    defer unsafe(mem.free(e));
-    @expect(e.len == 0);
+    let mut e = getenv("AXIOM_TEST_VAR")! ?? @trap();
+    defer e.deinit();
+    @expect(e.len() == 0);
     let mut env = environ()!;
     let mut found = false;
     for i in @as(usize, 0)..env.len() {
@@ -454,21 +456,21 @@ test "changing the environment and directory" {
     @expect(not has_env("AXIOM_TEST_VAR"));
     @expect(bad_arg(setenv("A=B", "x")) and bad_arg(setenv("", "x")) and bad_arg(unsetenv("")));
     @expect(pid() > 0);
-    let here = cwd()!;
-    defer unsafe(mem.free(here));
+    let mut here = cwd()!;
+    defer here.deinit();
     chdir("/") catch |err| {
         // (the node host: only the main thread may change directory)
         @expect(err == error.Failed);
         return;
     };
-    let root = cwd()!;
-    defer unsafe(mem.free(root));
+    let mut root = cwd()!;
+    defer root.deinit();
     if is_windows() {
-        @expect((root.len == 3) and (root[1] == ':') and (root[2] == '/'));  // the drive's root
+        @expect((root.len() == 3) and (root.items()[1] == ':') and (root.items()[2] == '/'));  // the drive's root
     } else {
-        @expect_eq(root, "/");
+        @expect_eq(root.items(), "/");
     }
-    chdir(here)!;
+    chdir(here.items())!;
     @expect(not_found(chdir("/surely/not/a/directory")));
 }
 

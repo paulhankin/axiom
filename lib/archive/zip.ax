@@ -249,7 +249,7 @@ pub nocopy struct Archive {
 
     /// An entry's contents, checked against its size and CRC-32; the caller
     /// frees them.
-    pub fn extract(self: *Archive, e: Entry) ![]mut u8 {
+    pub fn extract(self: *Archive, e: Entry) !mem.Buf.[u8] {
         if e.encrypted() {
             return error.PasswordRequired;
         }
@@ -259,7 +259,7 @@ pub nocopy struct Archive {
 
     /// An entry's contents, decrypted with password if it is encrypted
     /// (as extract otherwise); the caller frees them.
-    pub fn extract_password(self: *Archive, e: Entry, password: []u8) ![]mut u8 {
+    pub fn extract_password(self: *Archive, e: Entry, password: []u8) !mem.Buf.[u8] {
         if not e.encrypted() {
             return self.extract(e);
         }
@@ -312,24 +312,24 @@ pub nocopy struct Archive {
         }
         fs.mkdir_all(dir)!;
         for e in self.entries {
-            let target = path.join2(dir, e.name)!;
-            defer unsafe(mem.free(target));
+            let mut target = path.join2(dir, e.name)!;
+            defer target.deinit();
             if e.is_dir() {
-                fs.mkdir_all(target)!;
+                fs.mkdir_all(target.items())!;
                 continue;
             }
-            let parent = path.dir(target);
+            let parent = path.dir(target.items());
             if parent.len > 0 {
                 fs.mkdir_all(parent)!;
             }
             let mut data: []mut u8 = [];
             if password.len > 0 {
-                data = self.extract_password(e, password)!;
+                data = self.extract_password(e, password)!.release();
             } else {
-                data = self.extract(e)!;
+                data = self.extract(e)!.release();
             }
             defer unsafe(mem.free(data));
-            fs.write_file(target, data)!;
+            fs.write_file(target.items(), data)!;
         }
     }
 }
@@ -345,18 +345,17 @@ fn span_less(a: Span, b: Span) bool {
 
 // An entry's (decrypted) data, decompressed and checked against its size
 // and, unless check_crc is false, its CRC-32.
-fn unpack(e: Entry, src: []u8, method: u16, check_crc: bool) ![]mut u8 {
+fn unpack(e: Entry, src: []u8, method: u16, check_crc: bool) !mem.Buf.[u8] {
     if e.size > @as(u64, 0xffffffffffff) {
         return error.TooLarge;
     }
     let n = @truncate(usize, e.size);
-    let mut out: []mut u8 = [];
+    let mut out = mem.Buf.[u8].empty();
     if method == STORE {
         if @as(u64, src.len) != e.size {
             return error.Corrupt;
         }
-        out = mem.alloc.[u8](n)!;
-        @mem_copy(out, src);
+        out = mem.Buf.[u8].dup(src)!;
     } else if method == DEFLATE {
         out = deflate.decompress(src, deflate.Format.RAW, n) catch |err| {
             if err == error.TooLarge {
@@ -367,15 +366,15 @@ fn unpack(e: Entry, src: []u8, method: u16, check_crc: bool) ![]mut u8 {
             }
             return error.Corrupt;
         };
-        if out.len != n {
-            unsafe(mem.free(out));
+        if out.len() != n {
+            out.deinit();
             return error.Corrupt;
         }
     } else {
         return error.Unsupported;
     }
-    if check_crc and (deflate.crc32(0, out) != e.crc) {
-        unsafe(mem.free(out));
+    if check_crc and (deflate.crc32(0, out.items()) != e.crc) {
+        out.deinit();
         return error.ChecksumMismatch;
     }
     return out;
@@ -683,7 +682,7 @@ pub nocopy struct Writer {
         let mut method = opts.method;
         let mut packed: []mut u8 = [];
         if method == DEFLATE {
-            packed = deflate.compress(data, deflate.Format.RAW, opts.level)!;
+            packed = deflate.compress(data, deflate.Format.RAW, opts.level)!.release();
             if packed.len >= data.len {
                 unsafe(mem.free(packed));
                 packed = [];
@@ -733,13 +732,13 @@ pub nocopy struct Writer {
         if method == AES {
             flags |= 1;
         }
-        let dup_name = strs.dup(name)!;
+        let mut dup_name = strs.dup(name)!;
         let mut dtime: u16 = 0;
         let mut ddate: u16 = 0;
         to_dos(mtime, &mut dtime, &mut ddate);
         let csize = @as(u64, body.len);
         self.written.push(Written.{
-            name: dup_name,
+            name: dup_name.items_mut(),
             method: method,
             crc: crc,
             csize: csize,
@@ -752,7 +751,7 @@ pub nocopy struct Writer {
             aes_method: aes_method,
             flags: flags,
         }) catch |e| {
-            unsafe(mem.free(dup_name));
+            dup_name.deinit();
             return e;
         };
         let big = (size >= 0xffffffff) or (csize >= 0xffffffff);
@@ -950,14 +949,14 @@ struct Buf {
 // The listing format of cmd/axiom/internal/tests/tools/gen_archive_tests.py.
 fn listing(a: *Archive, out: *mut strs.String) !void {
     for e in a.entries {
-        let data = a.extract(e)!;
-        defer unsafe(mem.free(data));
+        let mut data = a.extract(e)!;
+        defer data.deinit();
         let mut kind: []u8 = "f";
         if e.is_dir() {
             kind = "d";
         }
         fmt.write(out.writer(), "{} {} {:o} {} {:08x} {}\n", [fmt.str(kind), fmt.int(e.size), fmt.int(e.mode & 0o7777),
-                                                              fmt.int(e.mtime), fmt.int(deflate.crc32(0, data)),
+                                                              fmt.int(e.mtime), fmt.int(deflate.crc32(0, data.items())),
                                                               fmt.str(e.name)])!;
     }
 }
@@ -967,22 +966,22 @@ test "archives made by Python's zipfile" {
         let mut zp = strs.String.init();
         defer zp.deinit();
         fmt.write(zp.writer(), "lib/archive/zip/testdata/{}.zip", [fmt.str(name)])!;
-        let data = fs.read_file(zp.bytes()) catch return;
-        defer unsafe(mem.free(data));
+        let mut data = fs.read_file(zp.bytes()) catch return;
+        defer data.deinit();
         zp.truncate(zp.len() - 3);
         zp.push_str("txt")!;
-        let want = fs.read_file(zp.bytes())!;
-        defer unsafe(mem.free(want));
-        let mut a = Archive.open(data)!;
+        let mut want = fs.read_file(zp.bytes())!;
+        defer want.deinit();
+        let mut a = Archive.open(data.items())!;
         defer a.deinit();
         @expect_eq(a.comment, "made by cmd/axiom/internal/tests/tools/gen_archive_tests.py");
         let mut got = strs.String.init();
         defer got.deinit();
         listing(&a, &mut got)!;
-        @expect_eq(got.bytes(), want);
-        let h = a.extract(a.find("hello.txt")!)!;
-        defer unsafe(mem.free(h));
-        @expect_eq(h, "Hello, world!\n");
+        @expect_eq(got.bytes(), want.items());
+        let mut h = a.extract(a.find("hello.txt")!)!;
+        defer h.deinit();
+        @expect_eq(h.items(), "Hello, world!\n");
     }
 }
 
@@ -1014,9 +1013,9 @@ test "writing and reading back" {
     let e = a.find("big.bin")!;
     @expect_eq(e.method, DEFLATE);
     @expect_eq(e.mtime, 1700000000);
-    let b = a.extract(e)!;
-    defer unsafe(mem.free(b));
-    @expect_eq(b, big.bytes());
+    let mut b = a.extract(e)!;
+    defer b.deinit();
+    @expect_eq(b.items(), big.bytes());
     @expect_eq(a.find("tiny")!.method, STORE);
     @expect_eq(a.find("run.sh")!.mode, 0o100755);
     @expect(a.find("empty/")!.is_dir());
@@ -1064,8 +1063,8 @@ test "hostile archives" {
     for n in @as(usize, 0)..good.len {
         let mut t = Archive.open(good[..n]) catch continue;
         for e in t.entries {
-            let x = t.extract(e) catch continue;
-            unsafe(mem.free(x));
+            let mut x = t.extract(e) catch continue;
+            x.deinit();
         }
         t.deinit();
     }
@@ -1141,9 +1140,9 @@ test "entries sharing their bytes, and extract_all's limit" {
     let mut a2 = Archive.open(y)!;
     defer a2.deinit();
     @expect_eq(a2.entries.len, 2);
-    let z = a2.extract(a2.entries[1])!;
-    defer unsafe(mem.free(z));
-    @expect_eq(z, zeros.bytes());
+    let mut z = a2.extract(a2.entries[1])!;
+    defer z.deinit();
+    @expect_eq(z.items(), zeros.bytes());
 }
 
 test "a ZIP64 locator in a short archive" {
@@ -1157,8 +1156,8 @@ test "a ZIP64 locator in a short archive" {
 }
 
 fn fails_extract(a: *Archive, e: Entry) bool {
-    let x = a.extract(e) catch return true;
-    unsafe(mem.free(x));
+    let mut x = a.extract(e) catch return true;
+    x.deinit();
     return false;
 }
 
@@ -1176,15 +1175,15 @@ fn data_bin(out: *mut strs.String) ZipError!void {
 }
 
 fn wrong_password(a: *Archive, e: Entry, pw: []u8) bool {
-    let r = a.extract_password(e, pw) catch |err| return (err == error.WrongPassword) or
-            (err == error.ChecksumMismatch) or (err == error.Corrupt);
-    unsafe(mem.free(r));
+    let mut r = a.extract_password(e, pw) catch |err| return (err == error.WrongPassword) or
+                (err == error.ChecksumMismatch) or (err == error.Corrupt);
+    r.deinit();
     return false;
 }
 
 fn needs_password(a: *Archive, e: Entry) bool {
-    let r = a.extract(e) catch |err| return err == error.PasswordRequired;
-    unsafe(mem.free(r));
+    let mut r = a.extract(e) catch |err| return err == error.PasswordRequired;
+    r.deinit();
     return false;
 }
 
@@ -1196,37 +1195,37 @@ test "encrypted archives: ZipCrypto and WinZip AES" {
         let mut zp = strs.String.init();
         defer zp.deinit();
         fmt.write(zp.writer(), "lib/archive/zip/testdata/{}.zip", [fmt.str(name)])!;
-        let data = fs.read_file(zp.bytes())!;
-        defer unsafe(mem.free(data));
-        let mut a = Archive.open(data)!;
+        let mut data = fs.read_file(zp.bytes())!;
+        defer data.deinit();
+        let mut a = Archive.open(data.items())!;
         defer a.deinit();
         @expect_eq(a.entries.len, 3);
         for e in a.entries {
             @expect(e.encrypted());
             @expect(needs_password(&a, e));
         }
-        let h = a.extract_password(a.find("hello.txt")!, "secret")!;
-        defer unsafe(mem.free(h));
-        @expect_eq(h, "Hello, world!\n");
-        let d = a.extract_password(a.find("data.bin")!, "secret")!;
-        defer unsafe(mem.free(d));
-        @expect_eq(d, want.bytes());
-        let z = a.extract_password(a.find("empty.txt")!, "secret")!;
-        defer unsafe(mem.free(z));
-        @expect_eq(z.len, 0);
+        let mut h = a.extract_password(a.find("hello.txt")!, "secret")!;
+        defer h.deinit();
+        @expect_eq(h.items(), "Hello, world!\n");
+        let mut d = a.extract_password(a.find("data.bin")!, "secret")!;
+        defer d.deinit();
+        @expect_eq(d.items(), want.bytes());
+        let mut z = a.extract_password(a.find("empty.txt")!, "secret")!;
+        defer z.deinit();
+        @expect_eq(z.len(), 0);
         @expect(wrong_password(&a, a.find("data.bin")!, "Secret"));
         @expect(wrong_password(&a, a.find("hello.txt")!, ""));
     }
     // an AES entry whose ciphertext was altered fails its MAC
-    let data = fs.read_file("lib/archive/zip/testdata/aes256.zip")!;
-    defer unsafe(mem.free(data));
-    let mut a = Archive.open(data)!;
+    let mut data = fs.read_file("lib/archive/zip/testdata/aes256.zip")!;
+    defer data.deinit();
+    let mut a = Archive.open(data.items())!;
     defer a.deinit();
     let e = a.find("data.bin")!;
     let raw = a.raw(e)!;
-    let copy = mem.dup(data)!;
+    let copy = mem.dup(data.items())!;
     defer unsafe(mem.free(copy));
-    let at = (@int_from_ptr(raw.ptr) - @int_from_ptr(data.ptr)) + 100;
+    let at = (@int_from_ptr(raw.ptr) - @int_from_ptr(data.items().ptr)) + 100;
     copy[at] ^= 1;
     let mut b = Archive.open(copy)!;
     defer b.deinit();
@@ -1260,20 +1259,20 @@ test "writing AES-encrypted entries" {
     @expect(e.encrypted() and (e.method == AES) and (e.aes_strength == 3) and (e.aes_version == 2));
     @expect_eq(e.aes_method, DEFLATE);
     @expect_eq(e.crc, 0);
-    let b = a.extract_password(e, "pa55")!;
-    defer unsafe(mem.free(b));
-    @expect_eq(b, big.bytes());
-    let t = a.extract_password(a.find("tiny")!, "pa55")!;
-    defer unsafe(mem.free(t));
-    @expect_eq(t, "x");
+    let mut b = a.extract_password(e, "pa55")!;
+    defer b.deinit();
+    @expect_eq(b.items(), big.bytes());
+    let mut t = a.extract_password(a.find("tiny")!, "pa55")!;
+    defer t.deinit();
+    @expect_eq(t.items(), "x");
     @expect_eq(a.find("tiny")!.aes_method, STORE);
-    let z = a.extract_password(a.find("empty")!, "pa55")!;
-    defer unsafe(mem.free(z));
-    @expect_eq(z.len, 0);
+    let mut z = a.extract_password(a.find("empty")!, "pa55")!;
+    defer z.deinit();
+    @expect_eq(z.len(), 0);
     @expect(wrong_password(&a, e, "pass"));
     // unencrypted entries need no password, and take one harmlessly
-    let p = a.extract_password(a.find("plain.txt")!, "pa55")!;
-    defer unsafe(mem.free(p));
-    @expect_eq(p, "not secret");
+    let mut p = a.extract_password(a.find("plain.txt")!, "pa55")!;
+    defer p.deinit();
+    @expect_eq(p.items(), "not secret");
     @expect(not a.find("plain.txt")!.encrypted());
 }

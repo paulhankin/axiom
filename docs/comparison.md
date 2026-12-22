@@ -197,8 +197,8 @@ they are not part of the language's meaning.
 ## Memory and resources
 
 - **Axiom** has one global allocator, `std/mem`, like Rust and C++, but nothing in the
-  language calls it for you: memory comes from `mem.alloc` and goes back through
-  `mem.free` (usually in a `defer`), and a type that owns memory has a `deinit` you call.
+  language calls it for you: memory comes from calls you can see, and a type that
+  owns memory (`Vec`, `String`, `mem.Buf`) has a `deinit` you call, usually in a `defer`.
   There are no destructors and no RAII: releasing memory or closing a file is a statement
   you can see. The allocator itself is ordinary Axiom code (size-class spans for small
   objects, boundary-tagged blocks for large ones, no locking until a second thread

@@ -15,7 +15,7 @@
 //     let mut child = cmd.spawn()!;
 //     child.stdin.write_all("b\na\n")!;
 //     child.stdin.close();                          // (wait closes it too)
-//     let sorted = child.stdout.read_all()!;        // mem.free
+//     let sorted = child.stdout.read_all()!;        // a mem.Buf
 //     let status = child.wait()!;
 //
 // A program named without a "/" is looked for in the directories of the
@@ -112,8 +112,8 @@ pub nocopy struct Pipe {
         }
     }
 
-    /// Everything until the end (free it with mem.free).
-    pub fn read_all(self: *Pipe) ProcessError![]mut u8 {
+    /// Everything until the end (free it with deinit).
+    pub fn read_all(self: *Pipe) ProcessError!mem.Buf.[u8] {
         let mut s = strs.String.init();
         let mut buf: [16384]u8 = [0; 16384];
         loop {
@@ -367,24 +367,25 @@ pub nocopy struct Command {
             unsafe(mem.free(side.data));
             return e;
         };
-        let out = child.stdout.read_all();
+        let mut failure: ?ProcessError = .none;
+        let mut o = child.stdout.read_all() catch |e| note_failure(&mut failure, e);
         t.join();
         let st = child.wait();
-        let o = out catch |e| {
+        if let .some(e) = failure {
             unsafe(mem.free(side.data));
             return e;
-        };
+        }
         if side.failed {
-            unsafe(mem.free(o));
+            o.deinit();
             unsafe(mem.free(side.data));
             return error.IoError;
         }
         let status = st catch |e| {
-            unsafe(mem.free(o));
+            o.deinit();
             unsafe(mem.free(side.data));
             return e;
         };
-        return Output.{ status: status, stdout: o, stderr: side.data };
+        return Output.{ status: status, stdout: o.take(), stderr: side.data };
     }
 
     /// Runs the child to the end, with its streams as set; its status.
@@ -479,6 +480,12 @@ pub nocopy struct Command {
     }
 }
 
+// Keeps the error of a read; nothing was read.
+fn note_failure(at: *mut ?ProcessError, e: ProcessError) mem.Buf.[u8] {
+    at.* = .some(e);
+    return mem.Buf.[u8].empty();
+}
+
 nocopy struct Drain {
     pipe: *mut Pipe,
     data: []mut u8,
@@ -486,12 +493,12 @@ nocopy struct Drain {
 }
 
 fn drain(d: *mut Drain) void {
-    let got = d.pipe.read_all() catch {
+    let mut got = d.pipe.read_all() catch {
         d.failed = true;
         return;
     };
     unsafe(mem.free(d.data));
-    d.data = got;
+    d.data = got.take();
 }
 
 // Whether a and b name the same environment variable: on Windows, names
@@ -559,9 +566,9 @@ test "running programs" {
     let mut child = c.spawn()!;
     child.stdin.write_all("b\nc\na\n")!;
     child.stdin.close();
-    let sorted = child.stdout.read_all()!;
-    defer unsafe(mem.free(sorted));
-    @expect_eq(sorted, "c\nb\na\n");
+    let mut sorted = child.stdout.read_all()!;
+    defer sorted.deinit();
+    @expect_eq(sorted.items(), "c\nb\na\n");
     @expect(child.wait()!.success());
     // lots of output on both streams at once does not deadlock
     let big: [3][]u8 = ["sh", "-c", "i=0; while [ $i -lt 3000 ]; do echo line $i; echo err $i >&2; i=$((i+1)); done"];
@@ -632,9 +639,9 @@ fn running_programs_windows() !void {
     let mut child = c.spawn()!;
     child.stdin.write_all("hello\r\n")!;
     child.stdin.close();
-    let got = child.stdout.read_all()!;
-    defer unsafe(mem.free(got));
-    @expect_eq(got, "got hello\r\n");
+    let mut got = child.stdout.read_all()!;
+    defer got.deinit();
+    @expect_eq(got.items(), "got hello\r\n");
     @expect(child.wait()!.success());
     // lots of output on both streams at once does not deadlock
     let mut name = strs.String.init();
@@ -666,8 +673,8 @@ fn running_programs_windows() !void {
 }
 
 fn environment_windows() ProcessError!void {
-    let here = os.cwd()!;
-    defer unsafe(mem.free(here));
+    let mut here = os.cwd()!;
+    defer here.deinit();
     let mut c = Command.init("cmd");
     defer c.deinit();
     let script: [3][]u8 = ["/v:on", "/c", "echo !AX_A!,!AX_B!,!CD!"];
@@ -675,13 +682,13 @@ fn environment_windows() ProcessError!void {
     c.set_env("AX_A", "1")!;
     c.set_env("AX_B", "x y")!;
     c.set_env("AX_A", "2")!;
-    c.dir(here[0..3]);  // the drive's root
+    c.dir(here.items()[0..3]);  // the drive's root
     let mut o = c.output()!;
     defer o.deinit();
     let mut want = strs.String.init();
     defer want.deinit();
     want.push_str("2,x y,")!;
-    want.push(here[0])!;
+    want.push(here.items()[0])!;
     want.push_str(":\\\r\n")!;
     @expect_eq(o.stdout, want.bytes());
     let nothing: [1][]u8 = ["/surely/no/such/program"];

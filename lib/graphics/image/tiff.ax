@@ -5,7 +5,7 @@
 //     let n = tiff.page_count(bytes)!;
 //     let mut p = tiff.decode_page(bytes, 2)!;        // the third
 //
-//     let out = tiff.encode(&img, tiff.Options.default())!;   // unsafe(mem.free(out))
+//     let out = tiff.encode(&img, tiff.Options.default())!;   // a mem.Buf
 //     let book = tiff.encode_pages(pages, tiff.Options.default())!;
 //     tiff.encode_to(w, &img, tiff.Options.default())!;       // or to an io.Writer
 //
@@ -841,15 +841,15 @@ fn decompress_chunk(f: *File, p: *Page, fx: *Fax, src: []u8, out: []mut u8, cw: 
     } else if comp == 5 {
         return lzw_decode(src, out);
     } else if (comp == 8) or (comp == 32946) {
-        let z = deflate.decompress(src, deflate.Format.ZLIB, out.len + 65536) catch |e| {
+        let mut z = deflate.decompress(src, deflate.Format.ZLIB, out.len + 65536) catch |e| {
             if e == error.OutOfMemory {
                 return error.OutOfMemory;
             }
             return error.Corrupt;
         };
-        let k = @min(z.len, out.len);
-        @mem_copy(out[..k], z[..k]);
-        unsafe(mem.free(z));
+        let k = @min(z.len(), out.len);
+        @mem_copy(out[..k], z.items()[..k]);
+        z.deinit();
         return k;
     }
     @mem_set(out, 0);
@@ -1907,8 +1907,8 @@ nocopy struct Fax {
 // Encoding
 // -----------------------------------------------------------------------------
 
-/// Writes one image (free the result with mem.free).
-pub fn encode(img: *image.Image, opts: Options) image.ImageError![]mut u8 {
+/// Writes one image (free the result with deinit).
+pub fn encode(img: *image.Image, opts: Options) image.ImageError!mem.Buf.[u8] {
     let one: [1]*image.Image = [img];
     return encode_pages(one[..], opts);
 }
@@ -1937,8 +1937,8 @@ fn field(o: *mut strs.String, tag: u64, typ: u64, count: u64, value: u64) TiffEr
     put32(o, value)!;
 }
 
-/// Writes images as the pages of one file (free the result with mem.free).
-pub fn encode_pages(imgs: []*image.Image, opts: Options) image.ImageError![]mut u8 {
+/// Writes images as the pages of one file (free the result with deinit).
+pub fn encode_pages(imgs: []*image.Image, opts: Options) image.ImageError!mem.Buf.[u8] {
     let mut s = strs.String.init();
     write_pages(s.writer(), imgs, opts, true) catch |e| {
         s.deinit();
@@ -2306,9 +2306,9 @@ fn num(fs_: *mut strs.Fields) usize {
 }
 
 test "files made by tifffile and libtiff" {
-    let list = fs.read_file("lib/graphics/image/testdata/tiff/cases.txt") catch return;
-    defer unsafe(mem.free(list));
-    let mut lines = strs.lines(list);
+    let mut list = fs.read_file("lib/graphics/image/testdata/tiff/cases.txt") catch return;
+    defer list.deinit();
+    let mut lines = strs.lines(list.items());
     let mut path = strs.String.init();
     defer path.deinit();
     let mut cases: usize = 0;
@@ -2329,15 +2329,15 @@ test "files made by tifffile and libtiff" {
         path.clear();
         path.push_str("lib/graphics/image/testdata/tiff/")!;
         path.push_str(name)!;
-        let data = fs.read_file(path.bytes())!;
-        defer unsafe(mem.free(data));
-        @expect(is_tiff(data));
+        let mut data = fs.read_file(path.bytes())!;
+        defer data.deinit();
+        @expect(is_tiff(data.items()));
         path.clear();
         path.push_str("lib/graphics/image/testdata/tiff/")!;
         path.push_str(rawname)!;
-        let want = fs.read_file(path.bytes())!;
-        defer unsafe(mem.free(want));
-        let mut img = decode_page(data, page) catch |e| {
+        let mut want = fs.read_file(path.bytes())!;
+        defer want.deinit();
+        let mut img = decode_page(data.items(), page) catch |e| {
             @expect_eq(name, "");
             return e;
         };
@@ -2351,11 +2351,11 @@ test "files made by tifffile and libtiff" {
         if (img.width != w) or (img.height != h) or (img.channels != c) or (img.depth != depth) {
             @expect_eq(name, "");
         }
-        @expect(img.data.len >= want.len);
+        @expect(img.data.len >= want.len());
         let mut worst: usize = 0;
-        for i in @as(usize, 0)..want.len {
+        for i in @as(usize, 0)..want.len() {
             let a = @as(usize, img.data[i]);
-            let b = @as(usize, want[i]);
+            let b = @as(usize, want.items()[i]);
             worst = @max(worst, @max(a, b) - @min(a, b));
         }
         if worst > tol {
@@ -2398,9 +2398,9 @@ test "round trips" {
             defer img.deinit();
             for k in @as(usize, 0)..4 {
                 for pr in @as(usize, 0)..2 {
-                    let enc = encode(&img, Options.{ compression: comps[k], predictor: pr == 1 })!;
-                    defer unsafe(mem.free(enc));
-                    let mut back = decode(enc)!;
+                    let mut enc = encode(&img, Options.{ compression: comps[k], predictor: pr == 1 })!;
+                    defer enc.deinit();
+                    let mut back = decode(enc.items())!;
                     defer back.deinit();
                     @expect((back.width == 301) and (back.height == 250) and (back.channels == ch));
                     @expect(back.depth == depths[d]);
@@ -2417,13 +2417,13 @@ test "pages" {
     let mut b = test_image(7, 30, 1, image.Depth.U16)!;
     defer b.deinit();
     let both: [2]*image.Image = [&a, &b];
-    let enc = encode_pages(both[..], Options.default())!;
-    defer unsafe(mem.free(enc));
-    @expect_eq(page_count(enc)!, 2);
-    let mut p1 = decode_page(enc, 1)!;
+    let mut enc = encode_pages(both[..], Options.default())!;
+    defer enc.deinit();
+    @expect_eq(page_count(enc.items())!, 2);
+    let mut p1 = decode_page(enc.items(), 1)!;
     defer p1.deinit();
     @expect(strs.eq(p1.data, b.data));
-    @expect(fails_page(enc, 2));
+    @expect(fails_page(enc.items(), 2));
 }
 
 test "directories that loop" {
@@ -2466,11 +2466,11 @@ fn fails(data: []u8) bool {
 test "pixel limits" {
     let mut img = test_image(11, 10, 3, image.Depth.U8)!;
     defer img.deinit();
-    let enc = encode(&img, Options.default())!;
-    defer unsafe(mem.free(enc));
+    let mut enc = encode(&img, Options.default())!;
+    defer enc.deinit();
     let small = image.DecodeOptions.{ max_pixels: 100 };
-    @expect(too_large(enc, small));
-    let mut back = decode(enc)!;
+    @expect(too_large(enc.items(), small));
+    let mut back = decode(enc.items())!;
     defer back.deinit();
     @expect_eq(back.width, 11);
     // pages of 8193 x 8192 and 8323125 x 21, past the default limit, with no
@@ -2510,21 +2510,21 @@ test "damaged files" {
                           "lib/graphics/image/testdata/tiff/jpeg.tif",
                           "lib/graphics/image/testdata/tiff/rgba8_tiled.tif"];
     for n in @as(usize, 0)..4 {
-        let data = fs.read_file(names[n]) catch return;
-        defer unsafe(mem.free(data));
+        let mut data = fs.read_file(names[n]) catch return;
+        defer data.deinit();
         // every truncation, and bytes changed here and there
         let mut k: usize = 0;
-        while k < data.len {
-            _ = fails(data[..k]);
+        while k < data.len() {
+            _ = fails(data.items()[..k]);
             k += 1 + (k / 16);
         }
-        let copy = strs.dup(data)!;
-        defer unsafe(mem.free(copy));
-        for i in @as(usize, 0)..copy.len {
-            let old = copy[i];
-            copy[i] = old ^ @truncate(u8, (i * 37) | 1);
-            _ = fails(copy);
-            copy[i] = old;
+        let mut copy = strs.dup(data.items())!;
+        defer copy.deinit();
+        for i in @as(usize, 0)..copy.len() {
+            let old = copy.items()[i];
+            copy.items_mut()[i] = old ^ @truncate(u8, (i * 37) | 1);
+            _ = fails(copy.items());
+            copy.items_mut()[i] = old;
             if i > 400 {
                 break;
             }
@@ -2543,16 +2543,16 @@ test "encode_to" {
     defer s.deinit();
     for c in comps {
         let opts = Options.{ compression: c, predictor: true };
-        let enc = encode_pages(both[..], opts)!;
-        defer unsafe(mem.free(enc));
+        let mut enc = encode_pages(both[..], opts)!;
+        defer enc.deinit();
         s.clear();
         encode_pages_to(s.writer(), both[..], opts)!;
-        @expect(strs.eq(s.bytes(), enc));
-        let one = encode(&b, opts)!;
-        defer unsafe(mem.free(one));
+        @expect(strs.eq(s.bytes(), enc.items()));
+        let mut one = encode(&b, opts)!;
+        defer one.deinit();
         s.clear();
         encode_to(s.writer(), &b, opts)!;
-        @expect(strs.eq(s.bytes(), one));
+        @expect(strs.eq(s.bytes(), one.items()));
     }
     let mut small: [100]u8 = [0; 100];
     let mut bw = io.BufferWriter.init(small[..]);

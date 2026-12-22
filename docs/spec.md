@@ -778,7 +778,8 @@ pointers (`*T`, `*mut T`) and slices (`[]T`, `[]mut T`) are always copyable.
 - Rvalues (calls, struct/union/array literals, `@swap(&mut a, &mut b)`, `.some(x)`, `catch`,
   `??`, and `e!` on an rvalue) may produce `nocopy` values freely.
 - Moving a bare local variable `v` is allowed in `return v;`, struct literal fields
-  `S.{ f: v }`, union variant constructors `U.V(v)`, array literals `[v]`, and `.some(v)`.
+  `S.{ f: v }`, union variant constructors `U.V(v)`, array literals `[v]`, and `.some(v)`,
+  and in the operators that unwrap it: `v catch …`, `v ?? …` and `v!`.
   Any later read, address-take (`&v`, `&mut v`), method call, or second move of `v` before
   direct reassignment (`v = …;`) is `E0709`.
 - Copying a `nocopy` value from any other place (including `let b = a;`, `dst = a;`,
@@ -2877,10 +2878,13 @@ These are ordinary functions (§10), not builtins. The rules:
   `realloc_bytes` need `unsafe` (§12.9): `defer unsafe(mem.free(buf));`.
 - **`Box` and `Buf`** own their memory, as `Vec` and `String` do, and need no `unsafe` to
   free it: `mem.Box.[T].init(v)` holds one value (`ptr`, `view`), `mem.Buf.[T].init(n)` a
-  slice of zeroed ones (`items`, `items_mut`, `len`). They are `nocopy` (§5.9), and a
-  second `deinit` does nothing. `unsafe(mem.Buf.[T].own(s))` and `unsafe(mem.Box.[T].own(p))`
-  take over memory that a function returned.
-
+  slice of zeroed ones (`items`, `items_mut`, `len`), `mem.Buf.[T].dup(s)` a copy of a slice
+  and `mem.Buf.[T].empty()` nothing. They are `nocopy` (§5.9), and a second `deinit` does
+  nothing. `unsafe(mem.Buf.[T].own(s))` and `unsafe(mem.Box.[T].own(p))` take over memory
+  from the functions above. `b.take()`, and `f()!.release()` for the result of a call, give
+  the slice back, to be freed with `free`.
+- **Results.** Functions of `std` and `lib` that return new memory return it in a `Buf`:
+  `let mut text = fs.read_file(p)!; defer text.deinit();`, and then `text.items()`.
 - **Sized free.** `free` takes the slice that `alloc` (or `realloc`) returned, so the
   allocator knows the size without storing it. Freeing memory that did not come from the
   allocator, or with the wrong size, traps (`T0000`) where the allocator can tell: always

@@ -7,6 +7,5 @@
   `unsafe(mem.free(buf))` is an error as before.
 - `mem.Box.[T]` (one value) and `mem.Buf.[T]` (a slice) own memory and free it in `deinit`,
   without `unsafe`: for a buffer, `let mut b = mem.Buf.[u8].init(4096)!; defer b.deinit();`,
-  and then `b.items_mut()`. `unsafe(mem.Buf.[u8].own(s))` takes over a slice that a function
-  returned to be freed.
+  and then `b.items_mut()`. `unsafe(mem.Buf.[u8].own(s))` takes over a slice from `mem.alloc`.
 - These need `unsafe` with `--allow-unmarked` too, as every `unsafe fn` does.

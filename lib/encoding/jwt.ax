@@ -6,7 +6,7 @@
 // Signing (the claims are JSON text, built with std/encoding/json's Writer or
 // by hand):
 //
-//     let tok = jwt.sign(jwt.Alg.HS256, jwt.SigningKey.Secret(secret), claims, "")!;  // mem.free
+//     let tok = jwt.sign(jwt.Alg.HS256, jwt.SigningKey.Secret(secret), claims, "")!;  // a mem.Buf
 //     let mut sk = x509.parse_private_key_pem(pem)!;
 //     defer sk.deinit();
 //     jwt.sign_to(w, jwt.Alg.ES384, jwt.SigningKey.Private(&sk), claims, "key-1")!;
@@ -151,8 +151,8 @@ pub struct PublicKey {
         let mut it = x509.pem_blocks(text);
         while let .some(b) = (it.next() catch return error.InvalidKey) {
             if strs.eq(b.label, "PUBLIC KEY") {
-                let d = x509.pem_decode(b)!;
-                return PublicKey.adopt(d);
+                let mut d = x509.pem_decode(b)!;
+                return PublicKey.adopt(d.take());
             }
         }
         return error.InvalidKey;
@@ -379,8 +379,8 @@ pub fn sign_to(w: io.Writer, alg: Alg, key: SigningKey, claims: []u8, kid: []u8)
     base64.encode_to(w, sig[..n], base64.URL)!;
 }
 
-/// A token for the claims, in new memory (free it with mem.free).
-pub fn sign(alg: Alg, key: SigningKey, claims: []u8, kid: []u8) ![]mut u8 {
+/// A token for the claims, in new memory (free it with deinit).
+pub fn sign(alg: Alg, key: SigningKey, claims: []u8, kid: []u8) !mem.Buf.[u8] {
     let mut s = strs.String.init();
     sign_to(s.writer(), alg, key, claims, kid) catch |e| {
         s.deinit();
@@ -420,7 +420,7 @@ fn b64url_char(c: u8) bool {
 }
 
 /// Strict base64url (RFC 7515 §2: no padding, no white space) into new memory.
-fn segment(s: []u8) JwtError![]mut u8 {
+fn segment(s: []u8) JwtError!mem.Buf.[u8] {
     for c in s {
         if not b64url_char(c) {
             return error.InvalidToken;
@@ -500,9 +500,9 @@ fn split(token: []u8) JwtError!Parts {
 /// its "kid" before verifying. The caller frees the Document (deinit).
 pub fn header_unverified(token: []u8) JwtError!json.Document {
     let p = split(token)!;
-    let h = segment(p.header)!;
-    defer unsafe(mem.free(h));
-    return parse_object(h);
+    let mut h = segment(p.header)!;
+    defer h.deinit();
+    return parse_object(h.items());
 }
 
 /// Verifies a token's structure, header and signature (not its claims:
@@ -511,9 +511,9 @@ pub fn header_unverified(token: []u8) JwtError!json.Document {
 /// AlgorithmMismatch.
 pub fn verify(token: []u8, alg: Alg, key: VerifyingKey) JwtError!Token {
     let p = split(token)!;
-    let hb = segment(p.header)!;
-    defer unsafe(mem.free(hb));
-    let mut hd = parse_object(hb)!;
+    let mut hb = segment(p.header)!;
+    defer hb.deinit();
+    let mut hd = parse_object(hb.items())!;
     let name = hd.root.get("alg") ?? {
         hd.deinit();
         return error.InvalidToken;
@@ -533,26 +533,26 @@ pub fn verify(token: []u8, alg: Alg, key: VerifyingKey) JwtError!Token {
     let kv = hd.root.get("kid") ?? json.Value.Null;
     let kid = kv.as_str() catch "";
     // the signature, before looking at the claims
-    let sig = segment(p.sig) catch |e| {
+    let mut sig = segment(p.sig) catch |e| {
         hd.deinit();
         return e;
     };
-    defer unsafe(mem.free(sig));
-    verify_bytes(alg, key, p.input, sig) catch |e| {
+    defer sig.deinit();
+    verify_bytes(alg, key, p.input, sig.items()) catch |e| {
         hd.deinit();
         return e;
     };
-    let pb = segment(p.payload) catch |e| {
+    let mut pb = segment(p.payload) catch |e| {
         hd.deinit();
         return e;
     };
-    let cd = parse_object(pb) catch |e| {
-        unsafe(mem.free(pb));
+    let cd = parse_object(pb.items()) catch |e| {
+        pb.deinit();
         hd.deinit();
         return e;
     };
-    return Token.{ alg: alg, header: hd.root, claims: cd.root, payload: pb, kid: kid, header_doc: hd, claims_doc: cd,
-                   payload_buf: pb };
+    return Token.{ alg: alg, header: hd.root, claims: cd.root, payload: pb.items(), kid: kid, header_doc: hd,
+                   claims_doc: cd, payload_buf: pb.take() };
 }
 
 // -----------------------------------------------------------------------------
@@ -680,7 +680,7 @@ pub fn decode(token: []u8, alg: Alg, key: VerifyingKey, v: Validation) JwtError!
 // Tests: tokens and keys from PyJWT (cmd/axiom/internal/tests/tools/gen_jwt_tests.py), and by hand
 // -----------------------------------------------------------------------------
 
-fn read_key_file(name: []u8, suffix: []u8) JwtError![]mut u8 {
+fn read_key_file(name: []u8, suffix: []u8) JwtError!mem.Buf.[u8] {
     let mut p = strs.String.init();
     defer p.deinit();
     p.push_str("lib/encoding/jwt/testdata/")!;
@@ -702,9 +702,9 @@ fn verify_result(token: []u8, alg: Alg, key: VerifyingKey) []u8 {
 }
 
 test "tokens from PyJWT" {
-    let text = fs.read_file("lib/encoding/jwt/testdata/cases.json") catch return;
-    defer unsafe(mem.free(text));
-    let mut doc = json.parse(text)!;
+    let mut text = fs.read_file("lib/encoding/jwt/testdata/cases.json") catch return;
+    defer text.deinit();
+    let mut doc = json.parse(text.items())!;
     defer doc.deinit();
     let now = (doc.root.get("now") ?? @trap()).as_i64()!;
     let mut n: usize = 0;
@@ -724,9 +724,9 @@ test "tokens from PyJWT" {
         defer pk.deinit();
         let mut vk = VerifyingKey.Secret(secret);
         if secret.len == 0 {
-            let pem = read_key_file(key_name, "-public.pem")!;
-            defer unsafe(mem.free(pem));
-            pk = PublicKey.from_pem(pem)!;
+            let mut pem = read_key_file(key_name, "-public.pem")!;
+            defer pem.deinit();
+            pk = PublicKey.from_pem(pem.items())!;
             vk = pk.verifying();
         }
         let got = decode_result(token, alg, vk, v);
@@ -746,19 +746,19 @@ test "tokens from PyJWT" {
             defer sk.deinit();
             let mut skey = SigningKey.Secret(secret);
             if secret.len == 0 {
-                sk_pem = read_key_file(key_name, "-private.pem")!;
+                sk_pem = read_key_file(key_name, "-private.pem")!.release();
                 sk = x509.parse_private_key_pem(sk_pem)!;
                 skey = SigningKey.Private(&sk);
             }
-            let mine = sign(alg, skey, t.payload, t.kid)!;
-            defer unsafe(mem.free(mine));
+            let mut mine = sign(alg, skey, t.payload, t.kid)!;
+            defer mine.deinit();
             let payload = c.get("payload") ?? json.Value.Null;
             if not payload.is_null() {
                 @expect_eq(t.payload, payload.as_str()!);
-                @expect_eq(mine, token);
+                @expect_eq(mine.items(), token);
                 resigned += 1;
             }
-            let mut t2 = decode(mine, alg, vk, v)!;
+            let mut t2 = decode(mine.items(), alg, vk, v)!;
             defer t2.deinit();
             @expect_eq(t2.payload, t.payload);
             @expect_eq(t2.kid, t.kid);
@@ -776,38 +776,38 @@ fn ed_public(sk: *curve25519.Ed25519) VerifyingKey {
 test "claims at their boundaries" {
     let secret = "0123456789abcdef0123456789abcdef";
     let key = VerifyingKey.Secret(secret);
-    let tok = sign(Alg.HS256, SigningKey.Secret(secret), "{\"exp\":1000,\"nbf\":900,\"iat\":900}", "")!;
-    defer unsafe(mem.free(tok));
+    let mut tok = sign(Alg.HS256, SigningKey.Secret(secret), "{\"exp\":1000,\"nbf\":900,\"iat\":900}", "")!;
+    defer tok.deinit();
     let mut v = Validation.at(999);
-    @expect_eq(decode_result(tok, Alg.HS256, key, v), "ok");
+    @expect_eq(decode_result(tok.items(), Alg.HS256, key, v), "ok");
     v.now = 1000;
-    @expect_eq(decode_result(tok, Alg.HS256, key, v), "Expired");  // exp <= now
+    @expect_eq(decode_result(tok.items(), Alg.HS256, key, v), "Expired");  // exp <= now
     v.leeway = 1;
-    @expect_eq(decode_result(tok, Alg.HS256, key, v), "ok");
+    @expect_eq(decode_result(tok.items(), Alg.HS256, key, v), "ok");
     v = Validation.at(899);
-    @expect_eq(decode_result(tok, Alg.HS256, key, v), "NotYetValid");
+    @expect_eq(decode_result(tok.items(), Alg.HS256, key, v), "NotYetValid");
     v.leeway = 1;
-    @expect_eq(decode_result(tok, Alg.HS256, key, v), "ok");
+    @expect_eq(decode_result(tok.items(), Alg.HS256, key, v), "ok");
     // required claims, and claims of the wrong type
-    let bare = sign(Alg.HS256, SigningKey.Secret(secret), "{\"sub\":\"x\",\"aud\":[]}", "")!;
-    defer unsafe(mem.free(bare));
+    let mut bare = sign(Alg.HS256, SigningKey.Secret(secret), "{\"sub\":\"x\",\"aud\":[]}", "")!;
+    defer bare.deinit();
     v = Validation.at(0);
-    @expect_eq(decode_result(bare, Alg.HS256, key, v), "ok");  // (an empty aud is no aud)
+    @expect_eq(decode_result(bare.items(), Alg.HS256, key, v), "ok");  // (an empty aud is no aud)
     v.require_exp = true;
-    @expect_eq(decode_result(bare, Alg.HS256, key, v), "MissingClaim");
+    @expect_eq(decode_result(bare.items(), Alg.HS256, key, v), "MissingClaim");
     v = Validation.at(0);
     v.require_nbf = true;
-    @expect_eq(decode_result(bare, Alg.HS256, key, v), "MissingClaim");
-    let odd = sign(Alg.HS256, SigningKey.Secret(secret), "{\"exp\":\"tomorrow\"}", "")!;
-    defer unsafe(mem.free(odd));
-    @expect_eq(decode_result(odd, Alg.HS256, key, Validation.at(0)), "InvalidClaim");
-    let iss = sign(Alg.HS256, SigningKey.Secret(secret), "{\"iss\":7}", "")!;
-    defer unsafe(mem.free(iss));
+    @expect_eq(decode_result(bare.items(), Alg.HS256, key, v), "MissingClaim");
+    let mut odd = sign(Alg.HS256, SigningKey.Secret(secret), "{\"exp\":\"tomorrow\"}", "")!;
+    defer odd.deinit();
+    @expect_eq(decode_result(odd.items(), Alg.HS256, key, Validation.at(0)), "InvalidClaim");
+    let mut iss = sign(Alg.HS256, SigningKey.Secret(secret), "{\"iss\":7}", "")!;
+    defer iss.deinit();
     v = Validation.at(0);
     v.issuer = "7";
-    @expect_eq(decode_result(iss, Alg.HS256, key, v), "InvalidIssuer");
+    @expect_eq(decode_result(iss.items(), Alg.HS256, key, v), "InvalidIssuer");
     // verify alone does not look at the claims
-    let mut t = verify(tok, Alg.HS256, key)!;
+    let mut t = verify(tok.items(), Alg.HS256, key)!;
     defer t.deinit();
     @expect_eq((t.claims.get("exp") ?? @trap()).as_i64()!, 1000);
     @expect_eq(t.kid, "");
@@ -819,10 +819,10 @@ test "keys must suit the algorithm" {
     @expect(fails_sign(sign(Alg.HS256, SigningKey.Secret(short), "{}", "")));
     let long = "0123456789abcdef0123456789abcdef0123456789abcdef";  // 48 bytes
     @expect(fails_sign(sign(Alg.HS512, SigningKey.Secret(long), "{}", "")));
-    let tok = sign(Alg.HS384, SigningKey.Secret(long), "{}", "")!;
-    defer unsafe(mem.free(tok));
-    @expect_eq(verify_result(tok, Alg.HS384, VerifyingKey.Secret(long[..40])), "InvalidKey");
-    @expect_eq(verify_result(tok, Alg.HS384, VerifyingKey.Secret(long)), "ok");
+    let mut tok = sign(Alg.HS384, SigningKey.Secret(long), "{}", "")!;
+    defer tok.deinit();
+    @expect_eq(verify_result(tok.items(), Alg.HS384, VerifyingKey.Secret(long[..40])), "InvalidKey");
+    @expect_eq(verify_result(tok.items(), Alg.HS384, VerifyingKey.Secret(long)), "ok");
     // an Ed25519 key for everything but EdDSA
     let seed: [32]u8 = [7; 32];
     let ed = curve25519.Ed25519.from_seed(seed[..]);
@@ -830,49 +830,49 @@ test "keys must suit the algorithm" {
     defer xk.deinit();
     @expect(fails_sign(sign(Alg.ES256, SigningKey.Private(&xk), "{}", "")));
     @expect(fails_sign(sign(Alg.HS256, SigningKey.Private(&xk), "{}", "")));
-    let et = sign(Alg.EDDSA, SigningKey.Private(&xk), "{\"a\":1}", "k")!;
-    defer unsafe(mem.free(et));
-    @expect_eq(verify_result(et, Alg.EDDSA, ed_public(&ed)), "ok");
-    @expect_eq(verify_result(et, Alg.ES256, ed_public(&ed)), "AlgorithmMismatch");
+    let mut et = sign(Alg.EDDSA, SigningKey.Private(&xk), "{\"a\":1}", "k")!;
+    defer et.deinit();
+    @expect_eq(verify_result(et.items(), Alg.EDDSA, ed_public(&ed)), "ok");
+    @expect_eq(verify_result(et.items(), Alg.ES256, ed_public(&ed)), "AlgorithmMismatch");
     // the HMAC algorithm with a public key, and EdDSA with a secret
-    let forged = sign(Alg.HS256, SigningKey.Secret(ed.public[..]), "{\"a\":1}", "")!;
-    defer unsafe(mem.free(forged));
-    @expect_eq(verify_result(forged, Alg.HS256, ed_public(&ed)), "InvalidKey");
-    @expect_eq(verify_result(et, Alg.EDDSA, VerifyingKey.Secret(long)), "InvalidKey");
+    let mut forged = sign(Alg.HS256, SigningKey.Secret(ed.public[..]), "{\"a\":1}", "")!;
+    defer forged.deinit();
+    @expect_eq(verify_result(forged.items(), Alg.HS256, ed_public(&ed)), "InvalidKey");
+    @expect_eq(verify_result(et.items(), Alg.EDDSA, VerifyingKey.Secret(long)), "InvalidKey");
     // RSA: the key file from the tests above, against ES256
-    let pem = read_key_file("rsa", "-public.pem") catch return;
-    defer unsafe(mem.free(pem));
-    let mut pk = PublicKey.from_pem(pem)!;
+    let mut pem = read_key_file("rsa", "-public.pem") catch return;
+    defer pem.deinit();
+    let mut pk = PublicKey.from_pem(pem.items())!;
     defer pk.deinit();
-    let es = read_key_file("p256", "-private.pem")!;
-    defer unsafe(mem.free(es));
-    let mut esk = x509.parse_private_key_pem(es)!;
+    let mut es = read_key_file("p256", "-private.pem")!;
+    defer es.deinit();
+    let mut esk = x509.parse_private_key_pem(es.items())!;
     defer esk.deinit();
-    let et2 = sign(Alg.ES256, SigningKey.Private(&esk), "{}", "")!;
-    defer unsafe(mem.free(et2));
-    @expect_eq(verify_result(et2, Alg.ES256, pk.verifying()), "InvalidKey");
+    let mut et2 = sign(Alg.ES256, SigningKey.Private(&esk), "{}", "")!;
+    defer et2.deinit();
+    @expect_eq(verify_result(et2.items(), Alg.ES256, pk.verifying()), "InvalidKey");
     @expect(fails_sign(sign(Alg.ES384, SigningKey.Private(&esk), "{}", "")));
-    @expect_eq(verify_result(et2, Alg.ES256, VerifyingKey.Secret(long)), "InvalidKey");
+    @expect_eq(verify_result(et2.items(), Alg.ES256, VerifyingKey.Secret(long)), "InvalidKey");
     let bad_pem = PublicKey.from_pem("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n") catch pk;
     @expect_eq(bad_pem.der.len, pk.der.len);
 }
 
-fn fails_sign(r: ![]mut u8) bool {
-    let x = r catch return true;
-    unsafe(mem.free(x));
+fn fails_sign(r: !mem.Buf.[u8]) bool {
+    let mut x = r catch return true;
+    x.deinit();
     return false;
 }
 
 test "malformed tokens" {
     let secret = "0123456789abcdef0123456789abcdef";
     let key = VerifyingKey.Secret(secret);
-    let good = sign(Alg.HS256, SigningKey.Secret(secret), "{\"sub\":\"x\"}", "kid \"one\"")!;
-    defer unsafe(mem.free(good));
-    let mut h = header_unverified(good)!;
+    let mut good = sign(Alg.HS256, SigningKey.Secret(secret), "{\"sub\":\"x\"}", "kid \"one\"")!;
+    defer good.deinit();
+    let mut h = header_unverified(good.items())!;
     defer h.deinit();
     @expect_eq((h.root.get("kid") ?? @trap()).as_str()!, "kid \"one\"");
     @expect_eq((h.root.get("typ") ?? @trap()).as_str()!, "JWT");
-    let mut t = verify(good, Alg.HS256, key)!;
+    let mut t = verify(good.items(), Alg.HS256, key)!;
     defer t.deinit();
     @expect_eq(t.kid, "kid \"one\"");
     let cases: [9][]u8 = [
@@ -896,10 +896,10 @@ test "malformed tokens" {
     // every byte changed: an error (or, where base64url has slack, the same token), never a trap
     let mut m = strs.String.init();
     defer m.deinit();
-    for i in 0..good.len {
+    for i in 0..good.len() {
         for flip in [@as(u8, 1), 0x20, 0x80] {
             m.clear();
-            m.push_str(good)!;
+            m.push_str(good.items())!;
             m.bytes_mut()[i] ^= flip;
             let r = decode_result(m.bytes(), Alg.HS256, key, Validation.at(0));
             @expect(not strs.eq(r, "ok"));
@@ -917,11 +917,11 @@ fn fails_header(token: []u8) bool {
 // for each parameter set, the public key of the all-zeros seed and a JWS of
 // a text payload (not claims) signed by it.
 test "ML-DSA tokens" {
-    let text = fs.read_file("lib/encoding/jwt/testdata/mldsa_examples.txt") catch return;
-    defer unsafe(mem.free(text));
+    let mut text = fs.read_file("lib/encoding/jwt/testdata/mldsa_examples.txt") catch return;
+    defer text.deinit();
     let zero: [32]u8 = [0; 32];
     let mut n: usize = 0;
-    let mut lines = strs.split(text, "\n");
+    let mut lines = strs.split(text.items(), "\n");
     while let .some(line) = lines.next() {
         if (line.len == 0) or (line[0] == '#') {
             continue;
@@ -935,38 +935,39 @@ test "ML-DSA tokens" {
         // the seed makes the draft's public key
         let mut sk = x509.PrivateKey.MlDsa(mldsa.PrivateKey.from_seed(kind.ml_dsa(), zero[..])!);
         defer sk.deinit();
-        let want = segment(pub_b64)!;
-        defer unsafe(mem.free(want));
+        let mut want = segment(pub_b64)!;
+        defer want.deinit();
         let mut pk: [2592]u8 = [0; 2592];
         let pl = kind.ml_dsa().public_key_size();
         match &sk {
             .MlDsa(m) => { m.public_key(pk[..pl]); }
             else      => { @expect(false); }
         }
-        @expect_eq(pk[..pl], want);
+        @expect_eq(pk[..pl], want.items());
         let vk = VerifyingKey.Public(x509.PublicKey.{ kind: kind, point: pk[..pl], n: "", e: "" });
         // its token's signature holds (the payload is text, so verify, which
         // reads claims, stops after the signature)
         let p = split(jws)!;
-        let sig = segment(p.sig)!;
-        defer unsafe(mem.free(sig));
-        verify_bytes(alg, vk, p.input, sig)!;
+        let mut sig = segment(p.sig)!;
+        defer sig.deinit();
+        verify_bytes(alg, vk, p.input, sig.items())!;
         @expect_eq(verify_result(jws, alg, vk), "InvalidToken");
-        sig[100] ^= 1;
-        @expect(fails_verify(verify_bytes(alg, vk, p.input, sig)));
+        sig.items_mut()[100] ^= 1;
+        @expect(fails_verify(verify_bytes(alg, vk, p.input, sig.items())));
         // our own tokens, checked by the key and refused by other algorithms
-        let tok = sign(alg, SigningKey.Private(&sk), "{\"sub\":\"x\"}", "k")!;
-        defer unsafe(mem.free(tok));
-        let mut t = verify(tok, alg, vk)!;
+        let mut tok = sign(alg, SigningKey.Private(&sk), "{\"sub\":\"x\"}", "k")!;
+        defer tok.deinit();
+        let mut t = verify(tok.items(), alg, vk)!;
         t.deinit();
-        @expect_eq(verify_result(tok, Alg.EDDSA, vk), "AlgorithmMismatch");
-        @expect_eq(verify_result(tok, alg, VerifyingKey.Secret("0123456789abcdef0123456789abcdef")), "InvalidKey");
+        @expect_eq(verify_result(tok.items(), Alg.EDDSA, vk), "AlgorithmMismatch");
+        @expect_eq(verify_result(tok.items(), alg, VerifyingKey.Secret("0123456789abcdef0123456789abcdef")),
+                   "InvalidKey");
         let mut other = x509.KeyKind.ML_DSA_44;
         if kind == x509.KeyKind.ML_DSA_44 {
             other = x509.KeyKind.ML_DSA_65;
         }
         let wrong = VerifyingKey.Public(x509.PublicKey.{ kind: other, point: pk[..pl], n: "", e: "" });
-        @expect_eq(verify_result(tok, alg, wrong), "InvalidKey");
+        @expect_eq(verify_result(tok.items(), alg, wrong), "InvalidKey");
         n += 1;
     }
     @expect_eq(n, 3);

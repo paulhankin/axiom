@@ -2683,7 +2683,7 @@ await section('spec §15.3', {
         '    let mut n: usize = 0;', '    for c in s {', '        if c == \'x\' {', '            n += 1;', '        }', '    }',
         '    if n > 2 {', '        return "many";', '    }', '    return "other";', '}', '',
         'export fn main() i32 {', '    let s = (os.arg(1) catch return 1) ?? return 1;',
-        '    io.stdout().write_all(classify(s)) catch return 1;', '    return 0;', '}', ''].join('\n'));
+        '    io.stdout().write_all(classify(s.items())) catch return 1;', '    return 0;', '}', ''].join('\n'));
       const o = path.join(dir, 'cov');
       const c = spawnSync(compiler, ['build', f, '--coverage=afl', '-o', o, '--target=native', ...extraFlags], { encoding: 'utf8' });
       if (c.status) return c.stderr;
