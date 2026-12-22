@@ -1,0 +1,957 @@
+// =============================================================================
+// races.ax - E0715 and W0715: a mutable global, or the context that lib/net/http
+// gives to its handlers, that threads running at the same time use without a
+// lock, one of them writing it (spec §12.8.2).
+//
+// Each function of the program is walked once, in the order it runs, for what
+// it uses (Acc) and whether a lock is held there, and for the threads it
+// starts, which run until something waits for them. What a thread's function
+// does is then held against what runs beside it: the code after the start, the
+// other threads, and itself if it is started again (in a loop, by
+// thread.parallel_for or by the HTTP server).
+//
+// It takes any lock to be the right one, and leaves out what two threads do to
+// elements of an array (they may each have their own), what std and lib do
+// inside, calls through function values, and what is reached through a pointer
+// given to thread.spawn, which takes `unsafe`. An `unsafe fn` given to a thread
+// answers for itself.
+// =============================================================================
+import "ast.ax" as ast;
+import "diag.ax" as dg;
+import "lexer.ax" as lx;
+import "modload.ax" as modl;
+import "origins.ax" as org;
+import "sema.ax" as sema;
+import "util.ax" as u;
+
+// A use of the global d's part path, or of that of what parameter param (from
+// 0) points at.
+struct Acc {
+    d: *mut ast.Decl,
+    param: i32,
+    path: []u8,
+    write: bool,
+    locked: bool,
+    ty: *mut ast.Type,
+    sp: u.Span,
+}
+
+// A thread, or a pool's task, that runs f; or a handler of the HTTP server.
+struct Entry {
+    f: *mut ast.Decl,
+    at: u.Span,
+}
+
+// What a function does. all: with what it uses, for one that a thread runs or
+// that is called beside one; else only the threads it starts matter.
+struct Sum {
+    f: *mut ast.Decl,
+    all: bool,
+    done: bool,
+    acc: u.List.[Acc],
+    have: u.U64Map,        // the keys of acc
+    lock: i32,             // the locks it takes and leaves held
+    live: u.List.[Entry],  // the threads it leaves running
+}
+
+// A local pointer to a place.
+struct Alias {
+    l: *mut ast.Local,
+    at: Place,
+}
+
+struct Place {
+    d: *mut ast.Decl,
+    param: i32,  // -1: none
+    path: []u8,
+}
+
+let mut g_sums: u.List.[Sum] = u.List.[Sum].{ data: unsafe(@ptr_from_int(*mut Sum, 0)), len: 0, cap: 0 };
+let mut g_handlers: u.List.[Entry] = u.List.[Entry].{ data: unsafe(@ptr_from_int(*mut Entry, 0)), len: 0, cap: 0 };
+let mut g_reported: u.List.[Acc] = u.List.[Acc].{ data: unsafe(@ptr_from_int(*mut Acc, 0)), len: 0, cap: 0 };
+
+let mut g_sum_at: u.U64Map = u.U64Map.{
+    keys: unsafe(@ptr_from_int(*mut u64, 0)), vals: unsafe(@ptr_from_int(*mut u64, 0)), cap: 0, len: 0 };  // by function and all: its index + 1
+// By node of origins.ax: whether the function starts a thread, itself or
+// through the program's functions that it calls.
+let mut g_starting: u.List.[bool] = u.List.[bool].{ data: unsafe(@ptr_from_int(*mut bool, 0)), len: 0, cap: 0 };
+
+// The function being walked.
+let mut g_fn: *mut ast.Decl = unsafe(@ptr_from_int(*mut ast.Decl, 0));
+let mut g_cur: usize = 0;
+let mut g_lock: i32 = 0;
+let mut g_live: u.List.[Entry] = u.List.[Entry].{ data: unsafe(@ptr_from_int(*mut Entry, 0)), len: 0, cap: 0 };
+let mut g_alias: u.List.[Alias] = u.List.[Alias].{ data: unsafe(@ptr_from_int(*mut Alias, 0)), len: 0, cap: 0 };
+let mut g_defers: u.List.[*mut ast.Stmt] = u.List.[*mut ast.Stmt].{ data: unsafe(@ptr_from_int(*mut *mut ast.Stmt, 0)),
+                                                                    len: 0, cap: 0 };
+let mut g_ends: usize = 0;      // the ends of the function met
+let mut g_end_lock: i32 = 0;    // the fewest locks held at one
+let mut g_polls: bool = false;  // an atomic was read
+let mut g_again: bool = false;  // in a loop's second walk
+
+fn mine(f: *mut ast.Decl) bool {
+    return u.notnil(f) and (f.kind == ast.D_FN) and u.notnil(f.body) and not f.poisoned and u.notnil(f.module) and
+           (modl.own_module(f.module) or not modl.is_library_module(f.module));
+}
+
+fn in_file(f: *mut ast.Decl, path: []u8) bool {
+    // (the file: lib/net/http's module is in parts)
+    return u.notnil(f.module) and modl.is_library_module(f.module) and (f.span.file >= 0) and
+           u.ends(u.file_of(f.span.file).path, path);
+}
+
+// Whether values of t look after themselves between threads: std/sync's types,
+// and a type of std or lib that holds one.
+fn is_sync(t0: *mut ast.Type) bool {
+    let mut t = t0;
+    while u.notnil(t) and (t.kind == ast.TY_PTR) {
+        t = t.elem;
+    }
+    if u.isnil(t) or (t.kind != ast.TY_STRUCT) or u.isnil(t.decl) or u.isnil(t.decl.module) {
+        return false;
+    }
+    let d = t.decl;
+    if not modl.is_library_module(d.module) {
+        return false;
+    }
+    if u.ends(d.module.path, "/sync.ax") or u.ends(d.module.path, "/thread.ax") or u.ends(d.module.path, "/pool.ax") {
+        return true;
+    }
+    for i in 0..d.fields.len {
+        let ft = d.fields.at(i).ty;
+        if u.notnil(ft) and (ft.kind == ast.TY_STRUCT) and u.notnil(ft.decl) and u.notnil(ft.decl.module) and
+           u.ends(ft.decl.module.path, "/sync.ax") {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn nowhere() Place {
+    return Place.{ d: u.nil.[ast.Decl](), param: -1, path: "" };
+}
+
+fn found(p: *Place) bool {
+    return u.notnil(p.d) or (p.param >= 0);
+}
+
+fn strip(e0: *mut ast.Expr) *mut ast.Expr {
+    let mut e = e0;
+    while u.notnil(e) and ((e.kind == ast.E_CONV) or (e.kind == ast.E_TRY) or (e.kind == ast.E_OPT_SOME)) {
+        e = e.a;
+    }
+    return e;
+}
+
+// The global, or what a parameter points at, that e is a part of or points to.
+fn place(e0: *mut ast.Expr) Place {
+    let e = strip(e0);
+    if u.isnil(e) {
+        return nowhere();
+    }
+    let k = e.kind;
+    if k == ast.E_IDENT {
+        let l = ast.local_of(e);
+        if u.notnil(l) {
+            for i in 0..g_alias.len {
+                if g_alias.at(i).l == l {
+                    return g_alias.at(i).at;
+                }
+            }
+            return nowhere();
+        }
+    }
+    if (k == ast.E_IDENT) or ((k == ast.E_FIELD) and (u.isnil(e.a) or (e.a.cat != ast.CAT_VALUE))) {
+        let d = ast.decl_of(e);
+        if u.notnil(d) and (d.kind == ast.D_GLOBAL) and d.is_mut and not d.is_tls and not d.extern_c {
+            return Place.{ d: d, param: -1, path: "" };
+        }
+        return nowhere();
+    }
+    if (k == ast.E_DEREF) or ((k == ast.E_UNARY) and (ast.op_of(e) == lx.TK_AMP)) {
+        return place(e.a);
+    }
+    if (k == ast.E_INDEX) or (k == ast.E_SLICE) {
+        let mut p = place(e.a);
+        p.path = u.cat2(p.path, "[]");
+        return p;
+    }
+    if k == ast.E_FIELD {
+        let mut p = place(e.a);
+        if found(&p) {
+            p.path = u.f2("%s.%s", p.path, e.name);
+        }
+        return p;
+    }
+    if (k == ast.E_CALL) and org.has_receiver(e) and u.notnil(e.ty) and (e.ty.kind == ast.TY_PTR) {
+        // (Vec.at_mut, say: a part of what the receiver holds)
+        let mut p = place(org.receiver(e));
+        p.path = u.cat2(p.path, "[]");
+        return p;
+    }
+    return nowhere();
+}
+
+fn uses(p: *mut Place, write: bool, locked: bool, t: *mut ast.Type, sp: u.Span) void {
+    if not found(p) or is_sync(t) {
+        return;
+    }
+    let a = Acc.{ d: p.d, param: p.param, path: p.path, write: write, locked: locked or (g_lock > 0), ty: t, sp: sp };
+    if u.notnil(p.d) {
+        for i in 0..g_live.len {
+            let e = g_live.get(i);
+            let n = sum_of(e.f, true);
+            against(&a, n, e.at, false);
+        }
+    }
+    let me = g_sums.at_mut(g_cur);
+    if not me.all {
+        return;
+    }
+    let mut h = u.hash_fnv(a.path) ^ (@as(u64, @int_from_ptr(a.d)) *% 0x9E37_79B9_7F4A_7C15);
+    h = (h *% 0x1000_0000_01B3) +% (@as(u64, @bit_cast(u32, a.param)) << 2);
+    if a.write {
+        h +%= 1;
+    }
+    if a.locked {
+        h +%= 2;
+    }
+    h |= 1;
+    if me.have.get(h) == 0 {
+        me.have.put(h, 1);
+        me.acc.push(a);
+    }
+}
+
+// What f does, as a part of the function being walked: with these arguments
+// for its parameters.
+fn does(n: usize, e: *mut ast.Expr, locked: bool) void {
+    let mut i: usize = 0;
+    while i < g_sums.at(n).acc.len {
+        let a = g_sums.at(n).acc.get(i);
+        i += 1;
+        let mut p = Place.{ d: a.d, param: -1, path: a.path };
+        if a.param >= 0 {
+            let x = arg_at(e, @int_cast(usize, a.param));
+            if u.isnil(x) {
+                continue;
+            }
+            p = place(x);
+            p.path = u.cat2(p.path, a.path);
+        }
+        uses(&mut p, a.write, locked or a.locked, a.ty, a.sp);
+    }
+}
+
+fn arg_at(e: *mut ast.Expr, i: usize) *mut ast.Expr {
+    let args = ast.args_of(e);
+    let mut first: usize = 0;
+    if org.has_receiver(e) {
+        if i == 0 {
+            return org.receiver(e);
+        }
+        first = 1;
+    }
+    if i - first >= args.len {
+        return u.nil.[ast.Expr]();
+    }
+    return args.get(i - first);
+}
+
+// Whether the parts a and b of one thing overlap.
+fn overlap(a: []u8, b: []u8) bool {
+    let n = @min(a.len, b.len);
+    if not u.str_eq(a[..n], b[..n]) {
+        return false;
+    }
+    if a.len == b.len {
+        return true;
+    }
+    let mut c: u8 = 0;
+    if a.len > n {
+        c = a[n];
+    } else {
+        c = b[n];
+    }
+    return (c == '.') or (c == '[');
+}
+
+// a, against what the function of summary n does at the same time.
+fn against(a: *Acc, n: usize, at: u.Span, handler: bool) void {
+    let mut i: usize = 0;
+    while i < g_sums.at(n).acc.len {
+        let b = g_sums.at(n).acc.get(i);
+        i += 1;
+        if (a.d != b.d) or (not a.write and not b.write) or (a.locked and b.locked) or not overlap(a.path, b.path) {
+            continue;
+        }
+        if u.isnil(a.d) and (not handler or (a.param != 0) or (b.param != 0)) {
+            continue;
+        }
+        if not handler and u.contains(a.path, "[]") and u.contains(b.path, "[]") {
+            continue;  // (each thread may have its own elements)
+        }
+        race(a, &b, at, handler);
+        return;
+    }
+}
+
+fn race(a: *Acc, b: *Acc, at: u.Span, handler: bool) void {
+    // the one to report: not under a lock, a write if it can be
+    let mut x = a.*;
+    let mut y = b.*;
+    if x.locked or (not x.write and y.write and not y.locked) {
+        x = b.*;
+        y = a.*;
+    }
+    for i in 0..g_reported.len {
+        let r = g_reported.at(i);
+        if (r.d == x.d) and (u.notnil(x.d) or (r.sp.file == x.sp.file)) and overlap(r.path, x.path) {
+            return;
+        }
+    }
+    if sema.in_unsafe(x.sp) or sema.in_unsafe(y.sp) {
+        return;
+    }
+    g_reported.push(x);
+    let mut what = u.f1("the handlers' context%s", x.path);
+    if u.notnil(x.d) {
+        what = u.f2("the global '%s%s'", x.d.name, x.path);
+    }
+    let mut verb: []u8 = "read";
+    if x.write {
+        verb = "written";
+    }
+    let msg = u.f2("%s is %s here with no lock held, while another thread may use it", what, verb);
+    let mut d = u.nil.[dg.Diag]();
+    // (a torn number is a number; a torn slice reaches anywhere)
+    if (sema.holds_pointer(x.ty, 0) or sema.holds_pointer(y.ty, 0)) and not sema.g_allow_unmarked and
+       not modl.is_library_module(g_fn.module) {
+        d = dg.err(x.sp, "E0715", msg);
+    } else if g_warn {
+        d = dg.warning(x.sp, "W0715", msg);
+    } else {
+        return;
+    }
+    if (y.sp.file != x.sp.file) or (y.sp.start != x.sp.start) {
+        if y.write {
+            dg.note(d, y.sp, "written here");
+        } else {
+            dg.note(d, y.sp, "read here");
+        }
+    }
+    if handler {
+        dg.note(d, at, "the server runs its handlers on several threads");
+    } else {
+        dg.note(d, at, "the thread is started here");
+    }
+    dg.note(d, x.sp,
+            "hold a std/sync Mutex for both, use atomics (std/sync Atomic), or make it `threadlocal`; `unsafe(...)` if something else keeps them apart");
+}
+
+let mut g_warn: bool = false;
+
+// A thread that runs e's function starts at sp.
+fn starts(f: *mut ast.Decl, sp: u.Span, twice: bool) void {
+    if not mine(f) or f.is_unsafe {
+        return;
+    }
+    let n = sum_of(f, true);
+    let mut i: usize = 0;
+    if twice {
+        while i < g_sums.at(n).acc.len {
+            let a = g_sums.at(n).acc.get(i);
+            i += 1;
+            against(&a, n, sp, false);
+        }
+        return;  // (parallel_for: they are done when it returns)
+    }
+    for j in 0..g_live.len {
+        let m = sum_of(g_live.at_mut(j).f, true);
+        i = 0;
+        while i < g_sums.at(n).acc.len {
+            let a = g_sums.at(n).acc.get(i);
+            i += 1;
+            against(&a, m, sp, false);
+        }
+    }
+    running(Entry.{ f: f, at: sp });
+}
+
+fn running(e: Entry) void {
+    for j in 0..g_live.len {
+        if g_live.at(j).f == e.f {
+            return;
+        }
+    }
+    g_live.push(e);
+}
+
+fn handles(f: *mut ast.Decl, sp: u.Span) void {
+    if not mine(f) or f.is_unsafe {
+        return;
+    }
+    for j in 0..g_handlers.len {
+        if g_handlers.at(j).f == f {
+            return;
+        }
+    }
+    g_handlers.push(Entry.{ f: f, at: sp });
+    let n = sum_of(f, true);
+    for j in 0..g_handlers.len {
+        let o = g_handlers.get(j);
+        let same = (o.f.param_types.len > 0) and (f.param_types.len > 0) and (o.f.param_types[0] == f.param_types[0]);
+        let m = sum_of(o.f, true);
+        let mut i: usize = 0;
+        while i < g_sums.at(n).acc.len {
+            let a = g_sums.at(n).acc.get(i);
+            i += 1;
+            if u.notnil(a.d) or same {
+                against(&a, m, sp, true);
+            }
+        }
+    }
+}
+
+// The function that the argument a names.
+fn fn_value(a: *mut ast.Expr) *mut ast.Decl {
+    let e = strip(a);
+    if u.notnil(e) and u.notnil(e.ty) and (e.ty.kind == ast.TY_FN) and
+       ((e.kind == ast.E_IDENT) or (e.kind == ast.E_FIELD)) and u.isnil(ast.local_of(e)) {
+        let d = ast.decl_of(e);
+        if u.notnil(d) and (d.kind == ast.D_FN) {
+            return d;
+        }
+    }
+    return u.nil.[ast.Decl]();
+}
+
+fn is_pointer(t: *mut ast.Type) bool {
+    return u.notnil(t) and (t.kind == ast.TY_PTR);
+}
+
+fn call(e: *mut ast.Expr) void {
+    let f = org.callee(e);
+    let own = mine(f);
+    let args = ast.args_of(e);
+    let mut n = args.len;
+    if org.has_receiver(e) {
+        n += 1;
+    }
+    // what the arguments themselves use
+    for i in 0..n {
+        let a = arg_at(e, i);
+        if u.isnil(a) {
+            continue;
+        }
+        let mut pt = u.nil.[ast.Type]();
+        if u.notnil(f) and (i < f.param_types.len) {
+            pt = f.param_types[i];
+        }
+        let mut p = place(a);
+        if not is_pointer(pt) or not found(&p) {
+            ex(a);
+            continue;
+        }
+        inner(a);
+        if own {
+            continue;
+        }
+        let mut t = a.ty;
+        if is_pointer(t) {
+            t = t.elem;
+        }
+        uses(&mut p, pt.is_mut, false, t, a.span);
+    }
+    if u.isnil(f) {
+        return;
+    }
+    if own {
+        let all = g_sums.at(g_cur).all or (g_live.len > 0);
+        if not all and not starting(f) {
+            return;
+        }
+        let s = sum_of(f, all);
+        if not g_sums.at(s).done {
+            return;  // (it calls itself)
+        }
+        does(s, e, false);
+        g_lock += g_sums.at(s).lock;
+        for x in g_sums.at(s).live.items() {
+            running(x);
+        }
+        return;
+    }
+    if in_file(f, "/sync.ax") {
+        synchronizes(f, args);
+        return;
+    }
+    if in_file(f, "/thread.ax") {
+        if u.str_eq(f.name, "spawn") or u.str_eq(f.name, "parallel_for") {
+            for a in args.items() {
+                starts(fn_value(a), e.span, f.name.len > 5);
+            }
+        } else if u.str_eq(f.name, "join") or u.str_eq(f.name, "wait_all") {
+            g_live.len = 0;
+        } else if u.str_eq(f.name, "is_finished") {
+            g_polls = true;
+        }
+        return;
+    }
+    if in_file(f, "/thread/pool.ax") {
+        if u.str_eq(f.name, "submit") or u.str_eq(f.name, "run") {
+            for a in args.items() {
+                starts(fn_value(a), e.span, false);
+            }
+        } else if u.str_eq(f.name, "done") {
+            g_polls = true;
+        } else if not u.str_eq(f.name, "size") {
+            g_live.len = 0;
+        }
+        return;
+    }
+    if in_file(f, "/net/http/server.ax") {
+        for a in args.items() {
+            handles(fn_value(a), e.span);
+        }
+    }
+}
+
+// A call of a function of std/sync.
+fn synchronizes(f: *mut ast.Decl, args: u.List.[*mut ast.Expr]) void {
+    let n = f.name;
+    if u.ends(n, "unlock") {
+        g_lock -= 1;
+    } else if u.ends(n, "lock") {
+        g_lock += 1;
+    } else if u.str_eq(n, "call") {
+        // (Once: what it did is done, and seen, after it)
+        for a in args.items() {
+            let g = fn_value(a);
+            if mine(g) {
+                let s = sum_of(g, true);
+                let mut i: usize = 0;
+                while i < g_sums.at(s).acc.len {
+                    let x = g_sums.at(s).acc.get(i);
+                    i += 1;
+                    if u.notnil(x.d) {
+                        let mut p = Place.{ d: x.d, param: -1, path: x.path };
+                        uses(&mut p, x.write, true, x.ty, x.sp);
+                    }
+                }
+            }
+        }
+        g_lock += 1;
+    } else if u.str_eq(n, "load") {
+        g_polls = true;
+    } else if (u.starts(n, "wait") or u.str_eq(n, "recv") or u.str_eq(n, "acquire")) and u.notnil(f.owner) and
+              not u.str_eq(f.owner.name, "Condvar") {
+        g_live.len = 0;
+    }
+}
+
+// The expressions in the place e that are values of their own (an index).
+fn inner(e0: *mut ast.Expr) void {
+    let e = strip(e0);
+    if u.isnil(e) {
+        return;
+    }
+    if e.kind == ast.E_CALL {
+        ex(e);
+        return;
+    }
+    if (e.kind == ast.E_INDEX) or (e.kind == ast.E_SLICE) {
+        ex(ast.b_of(e));
+        ex(ast.c_of(e));
+    }
+    if (e.kind != ast.E_IDENT) and ((e.kind != ast.E_FIELD) or (u.notnil(e.a) and (e.a.cat == ast.CAT_VALUE))) {
+        inner(e.a);
+    }
+}
+
+fn is_atomic(b: ast.BuiltinId) bool {
+    return (@int_from_enum(b) >= @int_from_enum(ast.BI_ATOMIC_LOAD)) and
+           (@int_from_enum(b) <= @int_from_enum(ast.BI_ATOMIC_NOTIFY));
+}
+
+fn ex(e: *mut ast.Expr) void {
+    if u.isnil(e) or (e.cat != ast.CAT_VALUE) {
+        return;
+    }
+    let k = e.kind;
+    if (k == ast.E_INT) or (k == ast.E_STRING) or (k == ast.E_BOOL) or (k == ast.E_FLOAT) {
+        return;
+    }
+    if (k == ast.E_IDENT) or (k == ast.E_FIELD) or (k == ast.E_INDEX) or (k == ast.E_SLICE) or (k == ast.E_DEREF) {
+        let mut p = place(e);
+        if found(&p) {
+            inner(e);
+            // (a pointer that stands for the place isn't a use of it)
+            if (k != ast.E_IDENT) or u.isnil(ast.local_of(e)) {
+                uses(&mut p, false, false, e.ty, e.span);
+            }
+            return;
+        }
+        ex(e.a);
+        if (k == ast.E_INDEX) or (k == ast.E_SLICE) {
+            ex(ast.b_of(e));
+            ex(ast.c_of(e));
+        }
+        return;
+    }
+    if (k == ast.E_UNARY) and (ast.op_of(e) == lx.TK_AMP) {
+        inner(e.a);
+        return;
+    }
+    if k == ast.E_BUILTIN {
+        if u.notnil(e.more) {
+            let at = is_atomic(ast.builtin_of(e));
+            if at {
+                g_polls = true;
+            }
+            for i in 0..e.more.bargs.len {
+                let a = e.more.bargs.at_mut(i).e;
+                if at and (i == 0) {
+                    inner(a);
+                } else {
+                    ex(a);
+                }
+            }
+        }
+        return;
+    }
+    if k == ast.E_STRUCT_LIT {
+        if u.notnil(e.more) {
+            for i in 0..e.more.inits.len {
+                ex(e.more.inits.at_mut(i).value);
+            }
+        }
+        return;
+    }
+    if (k == ast.E_CATCH) or (k == ast.E_ORELSE) {
+        ex(e.a);
+        let before = now(true);
+        ex(ast.handler_expr(e));
+        if k == ast.E_CATCH {
+            match ast.more(e).handler {
+                .Return(h) => { ex(h); }
+                else => {}
+            }
+        }
+        stmt(ast.handler_block(e));
+        // (what goes on is mostly the value's path)
+        settle(&before);
+        return;
+    }
+    if k == ast.E_CALL {
+        if ast.call_kind_of(e) == ast.CALLK_VARIANT {
+            for a in ast.args_of(e).items() {
+                ex(a);
+            }
+            return;
+        }
+        call(e);
+        return;
+    }
+    ex(e.a);
+    let b = ast.b_of(e);
+    if b != e.a {
+        ex(b);
+    }
+    ex(ast.c_of(e));
+    for a in ast.args_of(e).items() {
+        ex(a);
+    }
+}
+
+fn run_defers(first: usize) void {
+    let mut i = g_defers.len;
+    while i > first {
+        i -= 1;
+        stmt(g_defers.get(i).body);
+    }
+}
+
+// The function may end here.
+fn ends() void {
+    let lock = g_lock;
+    let live = g_live.copy();
+    run_defers(0);
+    if (g_ends == 0) or (g_lock < g_end_lock) {
+        g_end_lock = g_lock;
+    }
+    g_ends += 1;
+    g_sums.at_mut(g_cur).live = g_live.copy();  // (the last end: those before are mostly failures)
+    g_lock = lock;
+    g_live = live;
+}
+
+struct State {
+    some: bool,
+    lock: i32,
+    live: u.List.[Entry],
+}
+
+// The body of a branch, from the state before: joined to acc if it goes on.
+fn branch(acc: *mut State, before: *State, s: *mut ast.Stmt) void {
+    g_lock = before.lock;
+    g_live = before.live.copy();
+    stmt(s);
+    if u.notnil(s) and s.diverges {
+        return;
+    }
+    if not acc.some {
+        acc.* = State.{ some: true, lock: g_lock, live: g_live.copy() };
+        return;
+    }
+    acc.lock = @min(acc.lock, g_lock);
+    if g_live.len > acc.live.len {
+        acc.live = g_live.copy();
+    }
+}
+
+fn settle(acc: *State) void {
+    if acc.some {
+        g_lock = acc.lock;
+        g_live = acc.live.copy();
+    }
+}
+
+fn now(some: bool) State {
+    return State.{ some: some, lock: g_lock, live: g_live.copy() };
+}
+
+fn stmt(s: *mut ast.Stmt) void {
+    if u.isnil(s) {
+        return;
+    }
+    let k = s.kind;
+    if k == ast.S_BLOCK {
+        let first = g_defers.len;
+        let mut leaves = false;
+        for x in s.stmts.items() {
+            stmt(x);
+            if x.diverges {
+                leaves = true;
+                break;
+            }
+        }
+        if not leaves {
+            run_defers(first);
+        }
+        g_defers.len = first;
+        return;
+    }
+    if k == ast.S_DEFER {
+        if u.isnil(s.more) or not s.more.on_error {
+            g_defers.push(s);
+        }
+        return;
+    }
+    if k == ast.S_RETURN {
+        ex(s.e);
+        ends();
+        return;
+    }
+    if k == ast.S_LET {
+        if u.notnil(s.local) and is_pointer(s.local.ty) {
+            let mut p = place(s.e);
+            if found(&p) {
+                inner(s.e);
+                g_alias.push(Alias.{ l: s.local, at: p });
+                return;
+            }
+        }
+        ex(s.e);
+        return;
+    }
+    if k == ast.S_ASSIGN {
+        let mut p = place(s.e);
+        ex(s.e2);
+        if found(&p) and ((s.e.kind != ast.E_IDENT) or u.isnil(ast.local_of(s.e))) {
+            inner(s.e);
+            uses(&mut p, true, false, s.e.ty, s.e.span);
+        } else {
+            ex(s.e);
+        }
+        return;
+    }
+    if k == ast.S_IF {
+        ex(s.e);
+        let before = now(true);
+        let mut acc = now(false);
+        branch(&mut acc, &before, s.body);
+        branch(&mut acc, &before, s.els);
+        settle(&acc);
+        return;
+    }
+    if k == ast.S_MATCH {
+        ex(s.e);
+        let before = now(true);
+        let mut acc = now(false);
+        if u.notnil(s.more) {
+            for i in 0..s.more.arms.len {
+                if not s.more.arms.at(i).alt {
+                    branch(&mut acc, &before, s.more.arms.at_mut(i).body);
+                }
+            }
+        }
+        settle(&acc);
+        return;
+    }
+    if (k == ast.S_WHILE) or (k == ast.S_LOOP) or (k == ast.S_FOR) {
+        let polled = g_polls;
+        g_polls = false;
+        ex(s.e);
+        ex(s.e2);
+        let before = now(true);
+        stmt(s.body);
+        // (a thread started in it runs beside its next round)
+        if (g_live.len > before.live.len) and not g_again {
+            g_again = true;
+            g_lock = before.lock;
+            stmt(s.body);
+            g_again = false;
+        }
+        g_lock = before.lock;
+        if g_polls {
+            g_live.len = 0;  // (it waited for them)
+        }
+        g_polls = polled;
+        return;
+    }
+    ex(s.e);
+    ex(s.e2);
+    stmt(s.body);
+    stmt(s.els);
+    for x in s.stmts.items() {
+        stmt(x);
+    }
+}
+
+// The summary of f, which is made first if it is new.
+fn sum_of(f: *mut ast.Decl, all: bool) usize {
+    let mut key = @as(u64, @int_from_ptr(f));
+    if all {
+        key += 1;
+    }
+    let at = g_sum_at.get(key);
+    if at != 0 {
+        return @int_cast(usize, at - 1);
+    }
+    let n = g_sums.len;
+    g_sum_at.put(key, @as(u64, n) + 1);
+    g_sums.push(Sum.{ f: f, all: all, done: false, acc: u.List.[Acc].empty(), have: u.U64Map.empty(), lock: 0,
+                      live: u.List.[Entry].empty() });
+    let was_fn = g_fn;
+    let was_cur = g_cur;
+    let was_lock = g_lock;
+    let was_live = g_live;
+    let was_alias = g_alias;
+    let was_defers = g_defers;
+    let was_ends = g_ends;
+    let was_end_lock = g_end_lock;
+    let was_polls = g_polls;
+    let was_again = g_again;
+    g_fn = f;
+    g_cur = n;
+    g_lock = 0;
+    g_live = u.List.[Entry].empty();
+    g_alias = u.List.[Alias].empty();
+    g_defers = u.List.[*mut ast.Stmt].empty();
+    g_ends = 0;
+    g_end_lock = 0;
+    g_polls = false;
+    g_again = false;
+    for i in 0..f.params.len {
+        let l = f.params.at_mut(i).local;
+        if u.notnil(l) and is_pointer(l.ty) {
+            g_alias.push(Alias.{ l: l, at: Place.{ d: u.nil.[ast.Decl](), param: @int_cast(i32, i), path: "" } });
+        }
+    }
+    stmt(f.body);
+    if not f.body.diverges {
+        ends();
+    }
+    let s = g_sums.at_mut(n);
+    s.lock = g_end_lock;
+    s.done = true;
+    g_fn = was_fn;
+    g_cur = was_cur;
+    g_lock = was_lock;
+    g_live = was_live;
+    g_alias = was_alias;
+    g_defers = was_defers;
+    g_ends = was_ends;
+    g_end_lock = was_end_lock;
+    g_polls = was_polls;
+    g_again = was_again;
+    return n;
+}
+
+fn starting(f: *mut ast.Decl) bool {
+    return (f.org_node > 0) and (@int_cast(usize, f.org_node) < g_starting.len) and
+           g_starting.get(@int_cast(usize, f.org_node));
+}
+
+fn find_starting() void {
+    g_starting.len = 0;
+    for n in 0..org.node_count() {
+        let d = org.node_fn(n);
+        g_starting.push(u.notnil(d) and not mine(d) and
+                        (in_file(d, "/thread.ax") or in_file(d, "/thread/pool.ax") or
+                         in_file(d, "/net/http/server.ax")));
+    }
+    // (callees first; those that call each other together)
+    let order = org.node_order();
+    let mut i: usize = 0;
+    while i < order.len {
+        let mut j = i;
+        let mut any = false;
+        while order.get(j) != 0 {
+            let n = @as(usize, order.get(j));
+            if mine(org.node_fn(n)) {
+                for c in org.node_calls(n).items() {
+                    any = any or g_starting.get(@as(usize, c));
+                }
+            }
+            j += 1;
+        }
+        for k in i..j {
+            let n = @as(usize, order.get(k));
+            if any and mine(org.node_fn(n)) {
+                g_starting.set(n, true);
+            }
+        }
+        i = j + 1;
+    }
+}
+
+/// E0715 for the program's modules, if they start threads; W0715 too if warn.
+pub fn check_races(warn: bool) void {
+    g_warn = warn;
+    let mut threads = false;
+    for m in modl.g_prog.modules.items() {
+        threads = threads or
+                  (modl.is_library_module(m) and (u.ends(m.path, "std/thread.ax") or u.ends(m.path, "/net/http.ax")));
+    }
+    if not threads {
+        return;
+    }
+    find_starting();
+    for m in modl.g_prog.modules.items() {
+        if not modl.own_module(m) {
+            continue;
+        }
+        for d in m.decls.items() {
+            if mine(d) and starting(d) {
+                _ = sum_of(d, false);
+            }
+            for md in d.methods.items() {
+                if mine(md) and starting(md) {
+                    _ = sum_of(md, false);
+                }
+            }
+        }
+    }
+}

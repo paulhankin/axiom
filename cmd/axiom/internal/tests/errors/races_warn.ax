@@ -1,0 +1,167 @@
+// W0715 (spec §12.8.2): numbers that threads use at the same time without a
+// lock, and uses that are right, which have no warning.
+// expect: 13
+import "../lib/io.ax" as io;
+import "std/sync" as sync;
+import "std/thread" as thread;
+import "std/thread/pool" as pool;
+
+let mut g_lock: sync.Mutex = sync.MUTEX_INIT;
+let mut g_count: i64 = 0;
+let mut g_done: bool = false;
+let mut g_held: i64 = 0;
+let mut g_tasks: i64 = 0;
+let mut g_locked: i64 = 0;
+let mut g_result: i64 = 0;
+let mut g_each: [4]i64 = [0; 4];
+let mut g_atomic: i64 = 0;
+let mut g_one: i64 = 0;
+let mut g_kept_apart: i64 = 0;
+let mut g_unsafe: i64 = 0;
+threadlocal let mut g_mine: i64 = 0;
+
+// -- races
+
+fn add_one() void {
+    g_count += 1;  // expect-warning: W0715
+}
+
+fn counts(_x: i64) void {
+    add_one();
+}
+
+fn in_a_loop() !void {
+    let mut ts: [2]thread.Thread.[i64] = [thread.spawn(counts, @as(i64, 0))!, thread.spawn(counts, @as(i64, 1))!];
+    ts[0].join();
+    ts[1].join();
+}
+
+fn sets_done(_x: i64) void {
+    g_done = true;  // expect-warning: W0715
+}
+
+fn spins() !void {
+    let mut t = thread.spawn(sets_done, @as(i64, 1))!;
+    defer t.join();
+    let mut n: i32 = 0;
+    while not g_done and (n < 1) {
+        thread.sleep_ms(1);
+        n += 1;
+    }
+}
+
+fn holds(_x: i64) void {
+    g_lock.lock();
+    g_held += 1;
+    g_lock.unlock();
+}
+
+fn reads_unlocked() !i64 {
+    let mut t = thread.spawn(holds, @as(i64, 1))!;
+    let r = g_held;  // expect-warning: W0715
+    t.join();
+    return r;
+}
+
+fn task(_x: i64) void {
+    g_tasks += 1;  // expect-warning: W0715
+}
+
+fn in_a_pool() !void {
+    let p = pool.Pool.create(2)!;
+    defer p.deinit();
+    for i in @as(i64, 0)..2 {
+        p.run(task, i)!;
+    }
+    p.wait();
+}
+
+// -- no race
+
+fn locked(_x: i64) void {
+    g_lock.lock();
+    defer g_lock.unlock();
+    g_locked += 1;
+}
+
+fn both_lock() !i64 {
+    let mut t = thread.spawn(locked, @as(i64, 1))!;
+    locked(1);
+    t.join();
+    return g_locked;
+}
+
+fn result(x: i64) void {
+    g_result = x;
+}
+
+fn after_the_join() !i64 {
+    let mut t = thread.spawn(result, @as(i64, 3))!;
+    t.join();
+    return g_result;
+}
+
+fn own_element(x: i64) void {
+    g_each[@int_cast(usize, x)] = x;
+}
+
+fn elements() !i64 {
+    let mut t = thread.spawn(own_element, @as(i64, 1))!;
+    own_element(2);
+    t.join();
+    return g_each[1] + g_each[2];
+}
+
+fn atomic(_x: i64) void {
+    _ = @atomic_add(&mut g_atomic, 1);
+    g_mine += 1;
+}
+
+fn atomics() !i64 {
+    let mut t = thread.spawn(atomic, @as(i64, 1))!;
+    atomic(1);
+    t.join();
+    return @atomic_load(&g_atomic) + g_mine - 1;
+}
+
+fn one(_x: i64) void {
+    g_one += 1;
+}
+
+fn one_at_a_time() !i64 {
+    for i in @as(i64, 0)..2 {
+        let mut t = thread.spawn(one, i)!;
+        t.join();
+    }
+    return g_one;
+}
+
+fn marked(_x: i64) void {
+    unsafe(g_unsafe) += 1;
+}
+
+// Unsafe: run it on one thread at a time.
+unsafe fn answers(_x: i64) void {
+    g_kept_apart += 1;
+}
+
+fn said_so() !i64 {
+    let mut t = unsafe(thread.spawn(answers, @as(i64, 1)))!;
+    t.join();
+    let mut v = thread.spawn(marked, @as(i64, 1))!;
+    marked(1);
+    v.join();
+    return g_kept_apart + g_unsafe - 2;
+}
+
+fn all() !i64 {
+    in_a_loop()!;
+    spins()!;
+    _ = reads_unlocked()!;
+    in_a_pool()!;
+    return both_lock()! + after_the_join()! + elements()! + atomics()! + one_at_a_time()! + said_so()!;
+}
+
+export fn run() void {
+    io.int(all() catch -1);
+}

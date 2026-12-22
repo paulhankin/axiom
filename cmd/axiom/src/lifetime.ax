@@ -10,13 +10,15 @@
 // with what its end left, and a defer is not followed. origins.ax says what
 // the functions called do (without it, a *mut Self method is taken to move
 // memory). A pointer that is stored is followed to its place (g_held): a field,
-// a container, a global within the function. For a call given a pointer beside
+// a container, a new object, a global (effects.ax says what the functions called
+// do with those). For a call given a pointer beside
 // what it points into, the function called is walked with its parameters taken
-// so (g_overlaps). It misses what goes through a global between functions, a
-// new heap object or another thread.
+// so (g_overlaps). It misses what a function finds in a global already, and
+// what another thread does.
 // =============================================================================
 import "ast.ax" as ast;
 import "diag.ax" as dg;
+import "effects.ax" as fx;
 import "lexer.ax" as lx;
 import "modload.ax" as modl;
 import "origins.ax" as org;
@@ -61,6 +63,7 @@ struct Held {
     deep: bool,
     what: *mut ast.Local,  // stands for the pointer: it is stale when the pointer is
     at: u.Span,
+    was: bool,  // it was there before: this function only read it
 }
 
 // A local that is `let p = &mut root.path`.
@@ -375,22 +378,85 @@ fn named(e: *mut ast.Expr, path: *mut []u8) ?*mut ast.Local {
         }
         return .none;
     }
+    return .some(global_local(d));
+}
+
+fn global_local(d: *mut ast.Decl) *mut ast.Local {
     for i in 0..g_globals.len {
         if g_globals.at(i).d == d {
-            return .some(g_globals.at_mut(i).l);
+            return g_globals.at_mut(i).l;
         }
     }
     let l = u.new.[ast.Local]();
     l.name = d.name;
-    l.ty = e.ty;
+    l.ty = d.ty;
     l.span = d.span;
     g_globals.push(Global.{ d: d, l: l });
-    return .some(l);
+    return l;
 }
 
-fn globals_unknown() void {
+// What the call e of f does to globals, and to what came from them.
+fn globals_after(e: *mut ast.Expr, f: *mut ast.Decl) void {
+    if g_globals.len == 0 {
+        return;
+    }
+    let does = fx.of_fn(f);
     for i in 0..g_globals.len {
-        drop_held(g_globals.at_mut(i).l, "", true);
+        let d = g_globals.at_mut(i).d;
+        let l = g_globals.at_mut(i).l;
+        if does.reads(d) {
+            for j in 0..g_held.len {
+                let h = g_held.at_mut(j);
+                if (h.l == l) and not h.was and
+                   left_stale(h, e.span, u.cat3("'", f.name,
+                                                "', which is called here, may use '%s', which holds a pointer ")) {
+                    break;
+                }
+            }
+        }
+        for x in does.freed(d).items() {
+            if x.whole {
+                for j in 0..g_held.len {
+                    let h = g_held.get(j);
+                    if (h.l == l) and not h.deep and u.str_eq(h.path, x.path) {
+                        make_stale(Stale.{ l: h.what, path: "", at: e.span, freed: true, what: f.name, whose: "",
+                                           payload: false });
+                    }
+                }
+            } else {
+                changed(l, x.path, x.fields, x.direct, e, u.f3("%s may free or move the memory of the global '%s%s'",
+                                                               f.name, d.name, x.path));
+            }
+        }
+        if does.sets(d) {
+            drop_held(l, "", true);
+        }
+    }
+}
+
+// A pointer that a call of f keeps in a global is there after it.
+fn globals_given(e: *mut ast.Expr, f: *mut ast.Decl) void {
+    for i in 0..nparams(e) {
+        if not org.arg_use(e, i).kept {
+            continue;
+        }
+        let to = fx.of_fn(f).all_set();
+        if to.len > 2 {
+            return;  // (in which isn't known)
+        }
+        for d in to.items() {
+            give(global_local(d), "", not is_ref(d.ty), arg_at(e, i), e.span);
+        }
+    }
+}
+
+// The function ends at sp: what it stored in a global is still there.
+fn globals_left(sp: u.Span) void {
+    for i in 0..g_held.len {
+        let h = g_held.at_mut(i);
+        if is_global(h.l) and not h.was {
+            _ = left_stale(h, sp, "the function ends here and leaves '%s' holding a pointer ");
+        }
     }
 }
 
@@ -509,7 +575,7 @@ fn drop_held(l: *mut ast.Local, path: []u8, deep: bool) void {
 }
 
 fn holds(l: *mut ast.Local, path: []u8, deep: bool, what: *mut ast.Local, at: u.Span) void {
-    g_held.push(Held.{ l: l, path: path, deep: deep, what: what, at: at });
+    g_held.push(Held.{ l: l, path: path, deep: deep, what: what, at: at, was: false });
 }
 
 // The value of e is stored in the place l.path (deep: in memory that owns).
@@ -565,6 +631,10 @@ fn give(l: *mut ast.Local, path: []u8, deep: bool, e0: *mut ast.Expr, at: u.Span
         }
         return;
     }
+    if e.kind == ast.E_CALL {
+        made_of(l, path, deep, e, e.ty, at);
+        return;
+    }
     // (a copy of a struct holds what it does)
     let mut from: []u8 = "";
     let mut fdeep = false;
@@ -581,6 +651,45 @@ fn give(l: *mut ast.Local, path: []u8, deep: bool, e0: *mut ast.Expr, at: u.Span
                 p = u.cat2(path, h.path[from.len..]);
             }
             holds(l, p, deep or h.deep, h.what, at);
+        }
+    }
+}
+
+// The place l.path has the result of the call e, of type t, or is what that
+// points at: it holds the pointers given to e that may be in it.
+fn made_of(l: *mut ast.Local, path: []u8, deep: bool, e: *mut ast.Expr, t: *mut ast.Type, at: u.Span) void {
+    if u.isnil(callee(e)) {
+        return;
+    }
+    for i in 0..nparams(e) {
+        let a = arg_at(e, i);
+        if u.isnil(a) or u.isnil(a.ty) or not org.arg_use(e, i).same {
+            continue;
+        }
+        if (is_ref(a.ty) or org.can_hold(a.ty)) and sema.in_unsafe_use(e.span) {
+            return;
+        }
+        if a.ty == t {
+            give(l, path, deep, a, at);
+            continue;
+        }
+        if not is_ref(a.ty) or deep {
+            give(l, path, true, a, at);
+            continue;
+        }
+        // (the fields it can be in)
+        let mut in_field = false;
+        if (t.kind == ast.TY_STRUCT) and u.notnil(t.decl) {
+            for k in 0..t.decl.fields.len {
+                let ft = ty.type_field(t, k);
+                if u.notnil(ft) and (ft.kind == a.ty.kind) and (ft.elem == a.ty.elem) {
+                    give(l, u.f2("%s.%s", path, t.decl.fields.at(k).name), false, a, at);
+                    in_field = true;
+                }
+            }
+        }
+        if not in_field {
+            give(l, path, true, a, at);
         }
     }
 }
@@ -647,10 +756,35 @@ fn loaded(l: *mut ast.Local, e: *mut ast.Expr) void {
         what.span = e.span;
         same_memory(what, l);
         holds(src, path, false, what, e.span);
+        g_held.at_mut(g_held.len - 1).was = true;
     }
 }
 
 // The pointer kept in h is used at sp: whether that is reported.
+// The pointer kept in h is still in a global, at sp.
+fn left_stale(h: *mut Held, sp: u.Span, msg: []u8) bool {
+    let k = find_stale(h.what);
+    if k < 0 {
+        return false;
+    }
+    let s = g_stale.get(@int_cast(usize, k));
+    if sema.in_unsafe(sp) or sema.in_unsafe(h.at) or reported(&s) {
+        return true;
+    }
+    g_reported.push(s);
+    let place = u.cat2(h.l.name, h.path);
+    if s.freed {
+        let d = report(sp, u.cat2(u.f1(msg, place), "into memory that was freed"));
+        dg.note(d, s.at, u.f1("freed here (%s)", s.what));
+        dg.note(d, h.at, "the pointer was stored here");
+    } else {
+        let d = report(sp, u.cat2(u.f1(msg, place), u.f1("that came from '%s', which changed since", s.whose)));
+        dg.note(d, s.at, u.f2("'%s' changed here (%s)", s.whose, s.what));
+        dg.note(d, h.at, "the pointer was stored here");
+    }
+    return true;
+}
+
 fn use_held(h: *mut Held, sp: u.Span) bool {
     let k = find_stale(h.what);
     if k < 0 {
@@ -1247,9 +1381,7 @@ fn call_done(e: *mut ast.Expr) void {
     }
     if g_origins {
         call_reads(e, f);
-        if not modl.is_library_module(f.module) {
-            globals_unknown();  // (f may have given them something else)
-        }
+        globals_after(e, f);
         overlaps(e, f);
         let mut i: usize = 0;
         if org.has_receiver(e) {
@@ -1307,6 +1439,7 @@ fn call_done(e: *mut ast.Expr) void {
             }
         }
         call_stores(e, f);
+        globals_given(e, f);
         return;
     }
     // (a *mut Self method that returns a view, items_mut, is an accessor)
@@ -1598,6 +1731,11 @@ fn let_holds(l: *mut ast.Local, e: *mut ast.Expr) void {
         }
         return;
     }
+    let c = strip(e);
+    if (l.ty.kind == ast.TY_PTR) and u.notnil(c) and (c.kind == ast.E_CALL) and
+       (ast.call_kind_of(c) != ast.CALLK_VARIANT) {
+        made_of(l, "", false, c, l.ty.elem, e.span);
+    }
     loaded(l, e);
 }
 
@@ -1631,6 +1769,8 @@ fn stmt(s: *mut ast.Stmt) void {
     if k == ast.S_RETURN {
         ex(s.e);
         if (g_defers.len == 0) or u.isnil(s.e) {
+            run_defers(0);
+            globals_left(s.span);
             return;
         }
         let mut value = u.nil.[ast.Local]();
@@ -1644,6 +1784,7 @@ fn stmt(s: *mut ast.Stmt) void {
         }
         run_defers(0);
         _ = use_at(value, "", s.e.span);
+        globals_left(s.span);
         return;
     }
     if k == ast.S_LET {
@@ -1781,6 +1922,9 @@ fn check_fn(d: *mut ast.Decl) void {
     }
     start();
     stmt(d.body);
+    if not d.body.diverges {
+        globals_left(u.Span.{ file: d.body.span.file, start: d.body.span.end - 1, end: d.body.span.end });
+    }
 }
 
 /// E0711 or W0711 for the program's own modules (those whose tests run, as

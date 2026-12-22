@@ -1,0 +1,323 @@
+// =============================================================================
+// effects.ax - what a function does with the program's globals, itself and
+// through the functions it calls: which it reads, which it sets, and of which it
+// frees or moves the memory. lifetime.ax asks, to follow pointers from one
+// function to another through a global (spec §12.1).
+//
+// Only globals that can hold a pointer count. A call through a function value
+// isn't followed.
+// =============================================================================
+import "ast.ax" as ast;
+import "lexer.ax" as lx;
+import "origins.ax" as org;
+import "util.ax" as u;
+
+/// Memory of a global that a function may free or move: that of these fields of
+/// d.path; or, whole, the memory the slice or pointer d.path points at.
+pub struct Freed {
+    pub d: *mut ast.Decl,
+    pub path: []u8,
+    pub fields: u64,
+    pub direct: u64,
+    pub whole: bool,
+}
+
+let mut g_freed: u.List.[Freed] = u.List.[Freed].{ data: unsafe(@ptr_from_int(*mut Freed, 0)), len: 0, cap: 0 };
+let mut g_decls: u.List.[*mut ast.Decl] = u.List.[*mut ast.Decl].{ data: unsafe(@ptr_from_int(*mut *mut ast.Decl, 0)),
+                                                                   len: 0, cap: 0 };
+// By node of origins.ax, bits: 3n: g_decls[n] is read, 3n + 1: it is set, 3n + 2: g_freed[n].
+let mut g_bits: u.List.[u.List.[u64]] = u.List.[u.List.[u64]].{ data: unsafe(@ptr_from_int(*mut u.List.[u64], 0)),
+                                                                len: 0, cap: 0 };
+let mut g_cur: usize = 0;
+let mut g_ready: bool = false;
+
+const READ: usize = 0;
+const SET: usize = 1;
+const FREE: usize = 2;
+
+fn mark(n: usize, what: usize) void {
+    let i = (n * 3) + what;
+    let b = g_bits.at_mut(g_cur);
+    while b.len <= i / 64 {
+        b.push(0);
+    }
+    b.set(i / 64, b.get(i / 64) | (@as(u64, 1) << @int_cast(u32, i % 64)));
+}
+
+fn has(b: *u.List.[u64], n: usize, what: usize) bool {
+    let i = (n * 3) + what;
+    return (i / 64 < b.len) and (((b.get(i / 64) >> @int_cast(u32, i % 64)) & 1) != 0);
+}
+
+fn number(d: *mut ast.Decl) usize {
+    if d.effect_id == 0 {
+        g_decls.push(d);
+        d.effect_id = @int_cast(u32, g_decls.len);
+    }
+    return @as(usize, d.effect_id) - 1;
+}
+
+/// The global that e names, if it can hold a pointer, else nil.
+pub fn global_of(e: *mut ast.Expr) *mut ast.Decl {
+    if u.notnil(e) and
+       (((e.kind == ast.E_IDENT) and u.isnil(ast.local_of(e))) or
+        ((e.kind == ast.E_FIELD) and (u.isnil(e.a) or (e.a.cat != ast.CAT_VALUE)))) {
+        let d = ast.decl_of(e);
+        if u.notnil(d) and (d.kind == ast.D_GLOBAL) and u.notnil(e.ty) and org.can_hold(e.ty) {
+            return d;
+        }
+    }
+    return u.nil.[ast.Decl]();
+}
+
+// The global e is a part of, or points into, and the path to it.
+fn place(e0: *mut ast.Expr, path: *mut []u8) *mut ast.Decl {
+    let mut e = e0;
+    while u.notnil(e) and
+          ((e.kind == ast.E_DEREF) or (e.kind == ast.E_CONV) or
+           ((e.kind == ast.E_UNARY) and (ast.op_of(e) == lx.TK_AMP))) {
+        e = e.a;
+    }
+    path.* = "";
+    let d = global_of(e);
+    if u.notnil(d) or u.isnil(e) or (e.kind != ast.E_FIELD) or (ast.field_kind_of(e) != ast.FK_STRUCT) {
+        return d;
+    }
+    let r = place(e.a, path);
+    if u.notnil(r) {
+        path.* = u.f2("%s.%s", path.*, e.name);
+    }
+    return r;
+}
+
+fn is_ref(t: *mut ast.Type) bool {
+    return u.notnil(t) and ((t.kind == ast.TY_SLICE) or (t.kind == ast.TY_PTR));
+}
+
+fn frees(d: *mut ast.Decl, path: []u8, fields: u64, direct: u64, whole: bool) void {
+    for i in 0..g_freed.len {
+        let f = g_freed.at(i);
+        if (f.d == d) and (f.whole == whole) and (f.fields == fields) and (f.direct == direct) and
+           u.str_eq(f.path, path) {
+            mark(i, FREE);
+            return;
+        }
+    }
+    mark(g_freed.len, FREE);
+    g_freed.push(Freed.{ d: d, path: path, fields: fields, direct: direct, whole: whole });
+}
+
+fn call(e: *mut ast.Expr) void {
+    let f = org.callee(e);
+    if u.isnil(f) {
+        return;
+    }
+    let mut first: usize = 0;
+    if org.has_receiver(e) {
+        first = 1;
+    }
+    let args = ast.args_of(e);
+    for i in 0..@min(args.len + first, 64) {
+        let mut a = u.nil.[ast.Expr]();
+        if (i == 0) and (first == 1) {
+            a = org.receiver(e);
+        } else {
+            a = args.get(i - first);
+        }
+        let mut path: []u8 = "";
+        let d = place(a, &mut path);
+        if u.isnil(d) {
+            continue;
+        }
+        let x = org.arg_use(e, i);
+        if (i < f.param_types.len) and is_ref(f.param_types[i]) and f.param_types[i].is_mut and
+           (f.param_types[i].kind == ast.TY_PTR) {
+            mark(number(d), SET);
+        }
+        if x.is_free and is_ref(a.ty) {
+            frees(d, path, 0, 0, true);
+        } else if x.freed != 0 {
+            frees(d, path, x.freed, x.direct, false);
+        }
+    }
+}
+
+fn ex(e: *mut ast.Expr) void {
+    if u.isnil(e) {
+        return;
+    }
+    let k = e.kind;
+    if (k == ast.E_IDENT) or (k == ast.E_FIELD) {
+        let d = global_of(e);
+        if u.notnil(d) {
+            mark(number(d), READ);
+            return;
+        }
+        ex(e.a);
+        return;
+    }
+    if (k == ast.E_CALL) and (ast.call_kind_of(e) != ast.CALLK_VARIANT) {
+        call(e);
+    }
+    ex(e.a);
+    if u.notnil(e.more) and (k == ast.E_BUILTIN) {
+        for i in 0..e.more.bargs.len {
+            ex(e.more.bargs.at_mut(i).e);
+        }
+        return;
+    }
+    if u.notnil(e.more) and (k == ast.E_STRUCT_LIT) {
+        for i in 0..e.more.inits.len {
+            ex(e.more.inits.at_mut(i).value);
+        }
+        return;
+    }
+    if (k == ast.E_CATCH) or (k == ast.E_ORELSE) {
+        ex(ast.handler_expr(e));
+        stmt(ast.handler_block(e));
+        return;
+    }
+    let b = ast.b_of(e);
+    if (b != e.a) and (u.isnil(e.a) or (b != e.a.a)) {
+        ex(b);
+    }
+    if k != ast.E_CALL {
+        ex(ast.c_of(e));
+    }
+    for a in ast.args_of(e).items() {
+        ex(a);
+    }
+}
+
+fn stmt(s: *mut ast.Stmt) void {
+    if u.isnil(s) {
+        return;
+    }
+    if s.kind == ast.S_ASSIGN {
+        let mut path: []u8 = "";
+        let d = place(s.e, &mut path);
+        if u.notnil(d) {
+            mark(number(d), SET);
+        }
+        if u.isnil(d) or (path.len > 0) or (s.op != lx.TK_EQ) {
+            ex(s.e);
+        }
+    } else {
+        ex(s.e);
+    }
+    ex(s.e2);
+    stmt(s.body);
+    stmt(s.els);
+    for x in s.stmts.items() {
+        stmt(x);
+    }
+    if (s.kind == ast.S_MATCH) and u.notnil(s.more) {
+        for i in 0..s.more.arms.len {
+            if not s.more.arms.at(i).alt {
+                stmt(s.more.arms.at_mut(i).body);
+            }
+        }
+    }
+}
+
+fn take(n: usize, from: usize) void {
+    if n == from {
+        return;
+    }
+    let o = g_bits.get(from);
+    let b = g_bits.at_mut(n);
+    while b.len < o.len {
+        b.push(0);
+    }
+    for i in 0..o.len {
+        b.set(i, b.get(i) | o.get(i));
+    }
+}
+
+/// Before the first of_call, after org.check_program.
+pub fn start() void {
+    g_ready = false;
+}
+
+fn build() void {
+    g_ready = true;
+    g_bits.len = 0;
+    for n in 0..org.node_count() {
+        g_bits.push(u.List.[u64].empty());
+        let d = org.node_fn(n);
+        if u.notnil(d) {
+            g_cur = n;
+            stmt(d.body);
+        }
+    }
+    // (callees first; those that call each other together)
+    let order = org.node_order();
+    let mut i: usize = 0;
+    while i < order.len {
+        let mut j = i;
+        while order.get(j) != 0 {
+            j += 1;
+        }
+        let one = @as(usize, order.get(i));
+        for k in i..j {
+            let n = @as(usize, order.get(k));
+            for c in org.node_calls(n).items() {
+                if u.notnil(org.node_fn(@as(usize, c))) {
+                    take(one, @as(usize, c));
+                }
+            }
+            take(one, n);
+        }
+        for k in i + 1..j {
+            take(@as(usize, order.get(k)), one);
+        }
+        i = j + 1;
+    }
+}
+
+/// What f does with globals.
+pub struct Effects {
+    b: u.List.[u64],
+
+    pub fn reads(self: *Effects, d: *mut ast.Decl) bool {
+        return (d.effect_id != 0) and has(&self.b, @as(usize, d.effect_id) - 1, READ);
+    }
+
+    pub fn sets(self: *Effects, d: *mut ast.Decl) bool {
+        return (d.effect_id != 0) and has(&self.b, @as(usize, d.effect_id) - 1, SET);
+    }
+
+    /// The globals it sets.
+    pub fn all_set(self: *Effects) u.List.[*mut ast.Decl] {
+        let mut r = u.List.[*mut ast.Decl].empty();
+        for i in 0..g_decls.len {
+            if has(&self.b, i, SET) {
+                r.push(g_decls.get(i));
+            }
+        }
+        return r;
+    }
+
+    /// What of the global d it may free or move.
+    pub fn freed(self: *Effects, d: *mut ast.Decl) u.List.[Freed] {
+        let mut r = u.List.[Freed].empty();
+        for i in 0..g_freed.len {
+            if (g_freed.at(i).d == d) and has(&self.b, i, FREE) {
+                r.push(g_freed.get(i));
+            }
+        }
+        return r;
+    }
+}
+
+/// The effects of f, and of what it calls.
+pub fn of_fn(f: *mut ast.Decl) Effects {
+    if not g_ready {
+        build();
+    }
+    let n = @int_cast(usize, @max(f.org_node, 0));
+    if n >= g_bits.len {
+        return Effects.{ b: u.List.[u64].empty() };
+    }
+    return Effects.{ b: g_bits.get(n) };
+}
