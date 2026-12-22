@@ -23,7 +23,9 @@
 - Using a local slice or pointer after the memory it points into was freed, or may have
   moved, is now an error (`E0711`), where the last release warned (`W0711`). It is seen
   through functions that free or move memory for the caller, through a second local for the
-  same memory (`let b = a; mem.free(a); b[0]`), and across the iterations of a
+  same memory (`let b = a; mem.free(a); b[0]`), for a field
+  (`mem.free(b.bytes); b.bytes[0]`), for a value returned past the `defer` that frees it
+  (`defer mem.free(a); return a;`), and across the iterations of a
   loop, so `for x in v.items() { v.push(x)!; }` is an error. To update, take the slice again
   after the change, or, where nothing moves, write `unsafe(...)` around the use or the
   value it is taken from (spec §12.1).

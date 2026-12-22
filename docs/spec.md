@@ -1959,13 +1959,16 @@ The compiler holds a program to both as far as it can tell:
   xs = v.items(); v.push(x)!; xs[0]`), in a loop's earlier iteration too. What the functions
   called do is worked out as for `E0710`. A function that only may do it counts, so there
   are errors where nothing moved: `unsafe` around the use, or around the value where the
-  pointer is taken, allows them.
+  pointer is taken, allows them. A field of a local is followed as a local is, until
+  something may have written it (`mem.free(b.bytes); b.bytes[0]`). What a `defer`
+  does counts at the end of its scope and at each `return`: `defer mem.free(a); return a;` is
+  the error.
 - A pointer to a union's payload, from `match &mut v` or `if let`, used after `v` was
   assigned to, or given to a function as `*mut`, is that error too: the payload could now be
   another type's.
 
-The second rule isn't fully checked. The compiler follows local variables, not a pointer
-kept in a field, a global, a container or another thread, and doesn't follow a `defer`.
+The second rule isn't fully checked. The compiler follows local variables and their fields,
+not a pointer kept in a global, a container or another thread, nor a second copy of a field.
 Those breaks are the program's to avoid, and the sanitizer's to find. Code in C (§14.5.5)
 can break either. What happens when a rule is broken depends on the target:
 
