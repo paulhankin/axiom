@@ -784,7 +784,17 @@ pointers (`*T`, `*mut T`) and slices (`[]T`, `[]mut T`) are always copyable.
 - Copying a `nocopy` value from any other place (including `let b = a;`, `dst = a;`,
   by-value call arguments `f(a)`, `for x in s`, `match u`, `[e; N]` with `N > 1`, or
   `return s.f` / `return p.*`) is `E0708` (use pointers `*T`/`*mut T`, `for &x`/`for &mut x`,
-  `match &u`, `.clone()`, or `@swap(&mut a, &mut b)`).
+  `match &u`, `.clone()`, or `@swap(&mut a, &mut b)`). So is `@mem_copy` between slices of a
+  `nocopy` type, and `@mem_set` with a value of one.
+- A generic body is checked once, for every type its parameters may stand for (§10.5), so a copy in
+  it of a value that holds a `T` is no error there. Using the function with a `nocopy` type for
+  that `T` is: `v.get(0)` on a `Vec.[String]` is `E0708`, where `v.get_ptr(0)`,
+  `v.items()[0].len()` and `v.pop()` are not. The function copies `T` if it copies such a value
+  from a place, uses a local of such a type again after giving it away, or uses a function that
+  copies with it. Giving a local away once is no copy.
+- `unsafe(...)` (§12.9) around such a copy in a generic body, a `@mem_copy`, or the use of a
+  copying function says that it is a move: the place it was read from is not used as the value's
+  owner again.
 
 ### 5.10 Tagged unions
 
@@ -2372,7 +2382,8 @@ function is unsafe, so taking the value is what needs `unsafe`, and calling it d
 
 `unsafe` also allows what the compiler can't tell is safe about how long a pointer is
 used: a pointer to a local that gets out through a call (§12.2), and one used after memory
-may have moved (§12.1). It changes nothing else: everything that is checked elsewhere
+may have moved (§12.1). And it allows a generic function, or `@mem_copy`, to move `nocopy`
+values out of a place (§5.9). It changes nothing else: everything that is checked elsewhere
 (types, bounds, overflow, `nocopy`) is checked in it.
 
 - One of these operations outside `unsafe` is an error (`E0712`).

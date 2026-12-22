@@ -1,0 +1,167 @@
+// =============================================================================
+// sema_copies.ax - generic functions that copy a type parameter's values
+// (spec §5.9), part of sema.ax.
+//
+// A generic body is checked once, for every type its parameters may stand for,
+// so a copy in it of a value that holds a T is no error by itself. It is noted
+// on the function (Decl.copies), unless it is in `unsafe`, and so is each use of
+// a generic function with types that matter. Once every body is checked,
+// check_copies follows the notes through generic callers and reports each use
+// (E0708) that gives a `nocopy` type to a parameter that is copied.
+// =============================================================================
+import "ast.ax" as ast;
+import "diag.ax" as dg;
+import "types.ax" as ty;
+import "util.ax" as u;
+
+// A use at span of the generic function f, in fnd (nil: in no function).
+struct GenericUse {
+    fnd: *mut ast.Decl,
+    f: *mut ast.Decl,
+    gargs: []*mut ast.Type,
+    span: u.Span,
+}
+
+threadlocal let mut g_generic_uses: u.List.[GenericUse] =
+    u.List.[GenericUse].{ data: unsafe(@ptr_from_int(*mut GenericUse, 0)), len: 0, cap: 0 };
+
+fn copy_mark(f: *mut ast.Decl, p: *mut ast.Type) *mut ast.CopyMark {
+    let mut m = f.copies;
+    while u.notnil(m) and (m.param != p) {
+        m = m.next;
+    }
+    return m;
+}
+
+// `unsafe` at sp, in fnd, says that the copy of a value of the type `name` is a
+// move: for `axiom audit`, once for each place.
+fn trusted_move(fnd: *mut ast.Decl, sp: u.Span, name: []u8) void {
+    if not g_unsafe_sites_wanted {
+        return;
+    }
+    for i in 0..g_unsafe_sites.len {
+        let s = g_unsafe_sites.at(i);
+        if (s.kind == UnsafeKind.MOVE) and span_eq(s.span, sp) {
+            return;
+        }
+    }
+    let mut m = u.nil.[ast.Module]();
+    if u.notnil(fnd) {
+        m = fnd.module;
+    }
+    g_unsafe_sites.push(UnsafeSite.{ kind: UnsafeKind.MOVE, span: sp, name: name, marked: true, module: m, fnd: fnd });
+}
+
+// fnd copies a value of t at sp: notes the parameters of its that t holds by
+// value. Whether one was new.
+fn note_copy_in(fnd: *mut ast.Decl, t: *mut ast.Type, sp: u.Span, depth: i32) bool {
+    if u.isnil(t) or not t.has_params or (depth >= 8) {
+        return false;
+    }
+    let k = t.kind;
+    if k == ast.TY_PARAM {
+        if t.is_const or t.is_error_param or (t.constraint != 0) or u.notnil(copy_mark(fnd, t)) {
+            return false;
+        }
+        if in_unsafe(sp) {
+            trusted_move(fnd, sp, tstr(t));
+            return false;
+        }
+        let m = u.new.[ast.CopyMark]();
+        m.param = t;
+        m.span = sp;
+        m.next = fnd.copies;
+        fnd.copies = m;
+        return true;
+    }
+    if (k == ast.TY_OPT) or (k == ast.TY_ERRUNION) or (k == ast.TY_ARRAY) {
+        return note_copy_in(fnd, t.elem, sp, depth + 1);
+    }
+    let mut any = false;
+    if (k == ast.TY_STRUCT) and u.notnil(t.decl) {
+        for i in 0..t.decl.fields.len {
+            if u.notnil(t.decl.fields.at(i).ty) and note_copy_in(fnd, ty.type_field(t, i), sp, depth + 1) {
+                any = true;
+            }
+        }
+    } else if (k == ast.TY_UNION) and u.notnil(t.decl) {
+        for i in 0..t.decl.variants.len {
+            if u.notnil(t.decl.variants.at(i).ty) and note_copy_in(fnd, ty.type_variant(t, i), sp, depth + 1) {
+                any = true;
+            }
+        }
+    }
+    return any;
+}
+
+// The function being checked copies a value of type t, not `nocopy`, at sp.
+fn note_copy(t: *mut ast.Type, sp: u.Span) void {
+    if u.notnil(t) and t.has_params and u.notnil(C.fnd) and not C.flow_dead {
+        _ = note_copy_in(C.fnd, t, sp, 0);
+    }
+}
+
+// The same for the expression e, by value: a local whose type holds a
+// parameter moves the first time.
+fn note_copy_of(e: *mut ast.Expr) void {
+    if not e.ty.has_params or C.flow_dead or not is_place(e) {
+        return;
+    }
+    if (e.kind == ast.E_IDENT) and u.notnil(ast.local_of(e)) {
+        let l = ast.local_of(e);
+        if not l.moved {
+            l.moved = true;
+            l.moved_span = e.span;
+        }
+        return;  // (a second use: resolve_ident)
+    }
+    note_copy(e.ty, e.span);
+}
+
+// f is used at sp with the generic arguments gargs.
+fn use_generic(f: *mut ast.Decl, gargs: []*mut ast.Type, sp: u.Span) void {
+    for t in gargs {
+        if u.notnil(t) and (t.has_params or type_is_nocopy(t)) {
+            g_generic_uses.push(GenericUse.{ fnd: C.fnd, f: f, gargs: gargs, span: sp });
+            return;
+        }
+    }
+}
+
+// E0708 for the uses of generic functions that would copy a `nocopy` value.
+fn check_copies() void {
+    let mut again = true;
+    while again {
+        again = false;
+        for i in 0..g_generic_uses.len {
+            let g = g_generic_uses.get(i);
+            if u.isnil(g.fnd) {
+                continue;
+            }
+            for j in 0..@min(g.gargs.len, g.f.all_gparams.len) {
+                if u.notnil(copy_mark(g.f, g.f.all_gparams[j])) and not type_is_nocopy(g.gargs[j]) and
+                   note_copy_in(g.fnd, g.gargs[j], g.span, 0) {
+                    again = true;
+                }
+            }
+        }
+    }
+    for i in 0..g_generic_uses.len {
+        let g = g_generic_uses.get(i);
+        for j in 0..@min(g.gargs.len, g.f.all_gparams.len) {
+            let m = copy_mark(g.f, g.f.all_gparams[j]);
+            if u.isnil(m) or not type_is_nocopy(g.gargs[j]) {
+                continue;
+            }
+            if in_unsafe(g.span) {
+                trusted_move(g.fnd, g.span, tstr(g.gargs[j]));
+                continue;
+            }
+            let d = dg.err(g.span, "E0708", u.f2("'%s' copies values of the nocopy type %s", g.f.name,
+                                                 tstr(g.gargs[j])));
+            dg.note(d, m.span, "copied here");
+            break;
+        }
+    }
+    g_generic_uses.len = 0;
+}
