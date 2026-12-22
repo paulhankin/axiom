@@ -39,6 +39,26 @@ struct Derived {
     payload: bool,  // rather, into the payload of the union root.path is
 }
 
+// A local of a group that points into the same memory: each was copied, or
+// cut, from another of them. A local is in one group at most.
+struct Same {
+    l: *mut ast.Local,
+    group: u32,
+}
+
+let mut g_same: u.List.[Same] = u.List.[Same].{ data: @ptr_from_int(*mut Same, 0), len: 0, cap: 0 };
+let mut g_groups: u32 = 0;
+
+// l's group (0: none).
+fn group_of(l: *mut ast.Local) u32 {
+    for i in 0..g_same.len {
+        if g_same.at(i).l == l {
+            return g_same.at(i).group;
+        }
+    }
+    return 0;
+}
+
 let mut g_stale: u.List.[Stale] = u.List.[Stale].{ data: @ptr_from_int(*mut Stale, 0), len: 0, cap: 0 };
 let mut g_derived: u.List.[Derived] = u.List.[Derived].{ data: @ptr_from_int(*mut Derived, 0), len: 0, cap: 0 };
 /// Whether origins.ax's summaries of functions are there to follow calls with.
@@ -79,6 +99,42 @@ fn make_stale(s: Stale) void {
     if find_stale(s.l) < 0 {
         g_stale.push(s);
     }
+    if not s.freed {
+        return;
+    }
+    // (and what points into the same memory)
+    let group = group_of(s.l);
+    if group == 0 {
+        return;
+    }
+    for i in 0..g_same.len {
+        let o = g_same.get(i);
+        if (o.group == group) and (find_stale(o.l) < 0) {
+            let mut t = s;
+            t.l = o.l;
+            g_stale.push(t);
+        }
+    }
+}
+
+// l points into the memory of src from here on.
+fn same_memory(l: *mut ast.Local, src: *mut ast.Local) void {
+    if u.isnil(src) or (l == src) or not is_ref(src.ty) {
+        return;
+    }
+    let mut group = group_of(src);
+    if group == 0 {
+        g_groups += 1;
+        group = g_groups;
+        g_same.push(Same.{ l: src, group: group });
+    }
+    g_same.push(Same.{ l: l, group: group });
+    let k = find_stale(src);
+    if k >= 0 {
+        let mut s = g_stale.get(@int_cast(usize, k));
+        s.l = l;
+        g_stale.push(s);
+    }
 }
 
 // l holds memory again (a new value): neither stale nor derived.
@@ -99,6 +155,15 @@ fn renew(l: *mut ast.Local) void {
         }
     }
     g_derived.len = n;
+    n = 0;
+    for i in 0..g_same.len {
+        let p = g_same.get(i);
+        if p.l != l {
+            g_same.set(n, p);
+            n += 1;
+        }
+    }
+    g_same.len = n;
 }
 
 // The union of two states (what may be stale after either).
@@ -217,6 +282,15 @@ fn derive(l: *mut ast.Local, init: *mut ast.Expr) void {
     let mut root = u.nil.[ast.Local]();
     let mut fields: u64 = org.ALLF;
     let mut payload = false;
+    if not sema.in_unsafe(e.span) {
+        let mut from = e;
+        while (from.kind == ast.E_SLICE) and (ast.index_kind_of(from) != ast.IDX_ARRAY) {
+            from = strip(from.a);
+        }
+        if from.kind == ast.E_IDENT {
+            same_memory(l, ast.local_of(from));
+        }
+    }
     if e.kind == ast.E_IDENT {
         // a copy of one that came from a container comes from it too
         let src = ast.local_of(e);
@@ -809,6 +883,8 @@ fn check_fn(d: *mut ast.Decl) void {
     }
     g_stale = u.List.[Stale].empty();
     g_derived = u.List.[Derived].empty();
+    g_same = u.List.[Same].empty();
+    g_groups = 0;
     stmt(d.body);
 }
 

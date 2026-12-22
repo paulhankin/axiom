@@ -1952,13 +1952,14 @@ The compiler holds a program to both as far as it can tell:
 - What can break the first needs `unsafe` (§12.9), so a program without it keeps that rule.
 - A pointer to a local that outlives its function is an error (`E0710`, §12.2).
 - A local slice or pointer used after the memory it points into was freed, or may have
-  moved, is an error (`E0711`). It was given to a function that frees it (`mem.free`, or
-  one that calls it), or it came from a container that has since been given to a function
-  that frees or moves the memory of the same field (`let xs = v.items(); v.push(x)!;
-  xs[0]`), in a loop's earlier iteration too. What the functions called do is worked out
-  as for `E0710`. A function that only may do it counts, so there are errors where nothing
-  moved: `unsafe` around the use, or around the value where the pointer is taken, allows
-  them.
+  moved, is an error (`E0711`). It was given to a function that frees it (`mem.free`, or one
+  that calls it), or another local was, that it was copied or sliced from or that was copied
+  or sliced from it (`let b = a[1..]; mem.free(a); b[0]`), or it came from a container that
+  has since been given to a function that frees or moves the memory of the same field (`let
+  xs = v.items(); v.push(x)!; xs[0]`), in a loop's earlier iteration too. What the functions
+  called do is worked out as for `E0710`. A function that only may do it counts, so there
+  are errors where nothing moved: `unsafe` around the use, or around the value where the
+  pointer is taken, allows them.
 - A pointer to a union's payload, from `match &mut v` or `if let`, used after `v` was
   assigned to, or given to a function as `*mut`, is that error too: the payload could now be
   another type's.
