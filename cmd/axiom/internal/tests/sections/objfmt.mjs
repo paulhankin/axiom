@@ -6,7 +6,7 @@ import { spawnAsync } from '../harness.mjs';
 import { checkMachO } from '../macho.mjs';
 import { checkPEFile } from '../pe.mjs';
 
-export default async function objfmtSection({ root, compiler, tmp, skipPlatform, native, compileTimeout, extraFlags, section }) {
+export default async function objfmtSection({ root, compiler, tmp, skipPlatform, native, buildOnly, compileTimeout, runTimeout, extraFlags, section }) {
   if (skipPlatform || native) return;
   const objfmtDir = path.join(root, 'cmd/axiom/internal/tests/c/objfmt');
   const objfmtDirs = fs.existsSync(objfmtDir) ? fs.readdirSync(objfmtDir).filter((n) => fs.statSync(path.join(objfmtDir, n)).isDirectory()).sort().map((n) => path.join(objfmtDir, n)) : [];

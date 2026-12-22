@@ -3367,7 +3367,7 @@ const platformC = (n) => {
 // macos, windows, objfmt, packages, axiom lsp, host: sections/*.mjs
 await macosSection({ root, compiler, tmp, skipPlatform, platformC, section });
 await windowsSection({ root, compiler, tmp, skipPlatform, platformC, section, peLayout });
-await objfmtSection({ root, compiler, tmp, skipPlatform, native, compileTimeout, extraFlags, section });
+await objfmtSection({ root, compiler, tmp, skipPlatform, native, buildOnly, compileTimeout, runTimeout, extraFlags, section });
 await packagesSection({ root, compiler, tmp, native, nativeTarget, extraFlags, runNative, runWasm, section });
 await lspSection({ compiler, tmp, jobs, section });
 await hostSection({ native, section });

@@ -1,7 +1,9 @@
 // The windows cross-build section of the suite (see run.mjs).
 import { spawnSync } from 'child_process';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
+import zlib from 'zlib';
 import { checkPDB } from '../pdb.mjs';
 import { checkPE, checkPEFile } from '../pe.mjs';
 
