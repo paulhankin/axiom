@@ -1995,24 +1995,32 @@ The compiler holds a program to both as far as it can tell:
 - A pointer that was stored is followed to where it is: a field of a local, a container
   that a function put it in (`v.push(b)!; unsafe(mem.free(b)); v.get(0)[0]`), an object that a call
   made of it (`let n = mem.create(Node.{ view: b })!`), or a global. The error is where it is read again, or where the container is
-  given to a function that reads through what it holds. Freeing one element that was taken
-  out of a container says nothing about the others, and a function that may change a
-  container without adding to it ends what is known of its elements.
+  given to a function that reads through what it holds. A copy of a field is stale once a
+  function frees or moves that field's memory (`let d = b.data; b.grow()!; d[0]`).
+- Elements that were freed, all of them by a loop (`for x in v.items() { unsafe(mem.free(x)); }`)
+  or one at a number or a local index (`unsafe(mem.free(xs[i]))`), are the error where one is read
+  through or freed again (`xs[i][0]`). Freeing one says nothing about the others, and an
+  assignment to an element, or a function that may change the container, ends what is known
+  of them.
 - Globals are followed from one function to another by what each function does with them,
   itself or through those it calls. A slice of a global container is stale after a call of a
   function that frees or moves that container's memory (`let s = G.items(); grow_g()!; s[0]`).
   A pointer that a function stored in a global, itself or through a call (`set_view(b)`),
   and that is stale when a function that reads the global is called, or when the function
-  that stored it ends, is the error there.
+  that stored it ends, is the error there. If some function leaves a global pointing into
+  another (`g_line = g_text.items()`), one that frees the second's memory and then reads the
+  first is the error too, whichever function ran before.
+- A call of a function value may do what any function of its type that the program uses as
+  a value does.
 - A pointer given to a function beside what it points into (`f(&mut v, v.get_ptr(0))`) is
   the error if that function may use it after it frees or moves the memory.
 - A pointer to a union's payload, from `match &mut v` or `if let`, used after `v` was
   assigned to, or given to a function as `*mut`, is that error too: the payload could now be
   another type's.
 
-The second rule isn't fully checked. The compiler doesn't follow a pointer that was in a
-global before the function that frees its memory was called, nor one through a call of a
-function value, nor one in another thread, nor which elements of a container were freed.
+The second rule isn't fully checked. The compiler doesn't follow a pointer in another
+thread, nor elements that were freed under a condition or at an index that is computed, nor
+every pointer that is kept in linked structures.
 Those breaks are the program's to avoid, and the sanitizer's to find. Code in C (§14.5.5)
 can break either. What happens when a rule is broken depends on the target:
 
@@ -2196,7 +2204,7 @@ This section defines shared-memory concurrency. The design follows from three fa
   synchronization (std/sync), or as integers updated with atomics.
 - **Races the compiler reports.** In a program that starts threads, a mutable global that
   two of them, or a thread and the code that runs until something waits for it, may use at
-  the same time, where one use is a write and one holds no lock, is an error (`E0715`) if
+  the same time, where one use is a write and they hold no lock in common, is an error (`E0715`) if
   what is used can hold a pointer, a slice or a union, and a warning (`W0715`) if it is
   plain data. So is what `lib/net/http`'s handlers do with the context they are given, as
   the server runs them on several threads. Threads are those of `std/thread` and
@@ -2204,9 +2212,13 @@ This section defines shared-memory concurrency. The design follows from three fa
   `Channel.recv` and the like, or in a loop that reads an atomic. To repair one, hold a
   `Mutex` for both uses, use atomics, or make the global `threadlocal`. `unsafe` around a use
   says that something else keeps them apart, as does making the thread's function an
-  `unsafe fn` for all it uses. Not every race is found: any lock is taken to be the right
-  one, elements of a global array are taken to be shared out among the threads, and what is
-  reached through a pointer given to `thread.spawn`, which needs `unsafe`, isn't looked at.
+  `unsafe fn` for all it uses. The uses must hold the same lock: two that each hold another
+  are a race. Elements of an array race if both uses are of the same constant index, or one
+  is of all the elements, by a loop or as a whole; at other indices they are taken to be
+  shared out among the threads. What is reached through a pointer given to `thread.spawn` or
+  `Pool.run`, itself or in a struct, is looked at in the same way, always as the warning: the
+  `unsafe` that such a call needs has said that it is kept apart. Not every race is found: a
+  lock that the compiler can't tell apart from the right one is taken to be it.
 - **Implementation obligation.** A conforming implementation MUST NOT perform
   optimizations that are sound only if the program has no races, such as rematerializing
   a single read into two separate loads or inventing speculative stores. Coalescing
@@ -3320,7 +3332,7 @@ it does (and that each is asserted by a test):
 | E0710 | Returning or storing into a global or caller-reachable place a pointer or slice derived from a local variable (§12.2) |
 | E0711 | A slice or pointer used after the memory it points into was freed, or may have moved (§12.1) |
 | E0712 | An operation that needs `unsafe` outside it: a raw-pointer builtin, a C function or variable, an `unsafe fn`, uninitialized memory for a type that may hold pointers, or a thread given pointers (§12.9) |
-| E0715 | A global that can hold a pointer or union, or such a part of an HTTP handler's context, that threads use at the same time with no lock, one of them writing it (§12.8.2) |
+| E0715 | A global that can hold a pointer or union, or such a part of an HTTP handler's context, that threads use at the same time without the same lock, one of them writing it (§12.8.2) |
 | E0801 | Type not allowed at the export or import boundary |
 | E0802 | Export name used more than once |
 | E0810 | Comparing vectors with `==` or `<` (use `@lanes_eq`, …) |
@@ -3353,7 +3365,7 @@ it does (and that each is asserted by a test):
 | W0712 | `E0712` where `--allow-unmarked` allows it (§12.9). Off by default: `--warn=W0712` turns it on, for the modules whose tests would run (§17.2) |
 | W0713 | An `unsafe` that holds nothing that needs one (§12.9), in the modules whose tests would run (§17.2) |
 | W0714 | A local that owns something (§5.9) and that some path of its function neither releases nor moves on, or a call's owning result that is dropped, in the program's own modules. `--no-warn=W0714` turns it off |
-| W0715 | As `E0715` for plain data, whose races lose updates but break no memory (§12.8.2), and in place of it in modules of `std` and `lib` and with `--allow-unmarked`. `--no-warn=W0715` turns it off |
+| W0715 | As `E0715` for plain data, whose races lose updates but break no memory (§12.8.2), and for what a pointer given to a thread reaches, and in place of it in modules of `std` and `lib` and with `--allow-unmarked`. `--no-warn=W0715` turns it off |
 
 ### 16.4 Runtime trap reporting and stack traces
 

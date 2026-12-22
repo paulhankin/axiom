@@ -13,6 +13,9 @@
       app.hits += 1;      // W0715: another thread may use it
   ```
 
+- The uses must hold the same lock, elements of a global array at the same constant index (or
+  all of them) race as other globals do, and data that threads reach through a pointer given
+  to `thread.spawn` or `Pool.run` is checked too, as a warning (`W0715`).
 - To update a program, hold a `sync.Mutex` for every use, use atomics (`sync.Atomic`), or make
   the global `threadlocal`. If something else keeps the uses apart, write `unsafe(...)` around
   one, or make the thread's function an `unsafe fn` (spec §12.8.2).

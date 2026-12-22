@@ -11,10 +11,16 @@
 // the functions called do (without it, a *mut Self method is taken to move
 // memory). A pointer that is stored is followed to its place (g_held): a field,
 // a container, a new object, a global (effects.ax says what the functions called
-// do with those). For a call given a pointer beside
-// what it points into, the function called is walked with its parameters taken
-// so (g_overlaps). It misses what a function finds in a global already, and
-// what another thread does.
+// do with those). For a call given a pointer beside what it points into, the
+// function called is walked with its parameters taken so (g_overlaps).
+//
+// Elements of a container whose own memory was freed, one of them or all in a
+// loop, are in g_gone until something may have changed the container. Where a
+// function leaves a global pointing into another (g_links), those that free the
+// one and read the other are walked again with it pointing there from the start.
+//
+// It misses what another thread does, elements freed under a condition or
+// by an index that is computed, and what summaries are too coarse to tell.
 // =============================================================================
 import "ast.ax" as ast;
 import "diag.ax" as dg;
@@ -40,6 +46,7 @@ struct Stale {
 
 // A local slice or pointer that came from the container root.path.
 struct Derived {
+    copy: bool,    // a plain copy of the field
     stored: bool,  // it was kept in a place, or loaded from one
     l: *mut ast.Local,
     root: *mut ast.Local,
@@ -63,7 +70,8 @@ struct Held {
     deep: bool,
     what: *mut ast.Local,  // stands for the pointer: it is stale when the pointer is
     at: u.Span,
-    was: bool,  // it was there before: this function only read it
+    was: bool,   // it was there before: this function only read it
+    link: bool,  // another function put it there (g_links)
 }
 
 // A local that is `let p = &mut root.path`.
@@ -80,22 +88,76 @@ struct Global {
 }
 
 // What is known at a point of a function.
+// Elements of the container l.path whose own memory was freed: all of them, or
+// that at one index, a number or what the local by holds.
+struct Gone {
+    l: *mut ast.Local,
+    path: []u8,
+    index: i64,  // -1: all, -2: by's
+    by: *mut ast.Local,
+    at: u.Span,
+    what: []u8,
+}
+
+// A container (or index, or if nil any) whose elements a loop renews: taken to
+// be renewed after it too, though it may not run.
+struct Renewed {
+    l: *mut ast.Local,
+    path: []u8,
+}
+
+// A loop around: over the elements of l.path, or (l nil) over numbers.
+struct Loop {
+    x: *mut ast.Local,
+    l: *mut ast.Local,
+    path: []u8,
+    body: *mut ast.Stmt,
+    whole: bool,  // it has no break or continue
+}
+
+// The global `to` holds, after `maker`, a pointer into the memory of from.path.
+struct Link {
+    to: *mut ast.Decl,
+    path: []u8,
+    deep: bool,
+    from: *mut ast.Decl,
+    fpath: []u8,
+    fields: u64,
+    maker: *mut ast.Decl,
+    at: u.Span,
+}
+
 struct State {
     stale: u.List.[Stale],
     held: u.List.[Held],
+    gone: u.List.[Gone],
 }
+
+let mut g_gone: u.List.[Gone] = u.List.[Gone].{ data: unsafe(@ptr_from_int(*mut Gone, 0)), len: 0, cap: 0 };
+let mut g_going: u.List.[Gone] = u.List.[Gone].{ data: unsafe(@ptr_from_int(*mut Gone, 0)), len: 0, cap: 0 };  // once the loops around end
+let mut g_loops: u.List.[Loop] = u.List.[Loop].{ data: unsafe(@ptr_from_int(*mut Loop, 0)), len: 0, cap: 0 };
+let mut g_renewed: u.List.[Renewed] = u.List.[Renewed].{ data: unsafe(@ptr_from_int(*mut Renewed, 0)), len: 0, cap: 0 };
+let mut g_loops_in: i32 = 0;
+let mut g_block: *mut ast.Stmt = unsafe(@ptr_from_int(*mut ast.Stmt, 0));  // the innermost block
+
+let mut g_links: u.List.[Link] = u.List.[Link].{ data: unsafe(@ptr_from_int(*mut Link, 0)), len: 0, cap: 0 };
+let mut g_linked: u.List.[*mut ast.Local] = u.List.[*mut ast.Local].{
+    data: unsafe(@ptr_from_int(*mut *mut ast.Local, 0)), len: 0, cap: 0 };  // stand for pointers of g_links
+let mut g_second: bool = false;  // the walk for what is wrong with those alone
+let mut g_this: *mut ast.Decl = unsafe(@ptr_from_int(*mut ast.Decl, 0));
 
 let mut g_held: u.List.[Held] = u.List.[Held].{ data: unsafe(@ptr_from_int(*mut Held, 0)), len: 0, cap: 0 };
 let mut g_alias: u.List.[Alias] = u.List.[Alias].{ data: unsafe(@ptr_from_int(*mut Alias, 0)), len: 0, cap: 0 };
 let mut g_globals: u.List.[Global] = u.List.[Global].{ data: unsafe(@ptr_from_int(*mut Global, 0)), len: 0, cap: 0 };
 
 fn now() State {
-    return State.{ stale: g_stale.copy(), held: g_held.copy() };
+    return State.{ stale: g_stale.copy(), held: g_held.copy(), gone: g_gone.copy() };
 }
 
 fn back(s: *State) void {
     g_stale = s.stale.copy();
     g_held = s.held.copy();
+    g_gone = s.gone.copy();
 }
 
 let mut g_same: u.List.[Same] = u.List.[Same].{ data: unsafe(@ptr_from_int(*mut Same, 0)), len: 0, cap: 0 };
@@ -264,6 +326,7 @@ fn same_memory(l: *mut ast.Local, src: *mut ast.Local) void {
 fn renew(l: *mut ast.Local) void {
     let mut n: usize = 0;
     drop_held(l, "", true);
+    elements_renewed(l, "");
     for i in 0..g_stale.len {
         if g_stale.at(i).l != l {
             g_stale.set(n, g_stale.get(i));
@@ -294,7 +357,17 @@ fn merge(a: *State, b: *State) State {
     let mut held = u.List.[Held].empty();
     add_held(&mut held, a, b);
     add_held(&mut held, b, a);
-    return State.{ stale: merge_stale(a.stale, b.stale), held: held };
+    let mut gone = a.gone.copy();
+    for g in b.gone.items() {
+        let mut have = false;
+        for i in 0..gone.len {
+            have = have or same_gone(gone.at(i), &g);
+        }
+        if not have {
+            gone.push(g);
+        }
+    }
+    return State.{ stale: merge_stale(a.stale, b.stale), held: held, gone: gone };
 }
 
 fn add_held(out: *mut u.List.[Held], a: *State, b: *State) void {
@@ -395,41 +468,407 @@ fn global_local(d: *mut ast.Decl) *mut ast.Local {
     return l;
 }
 
-// What the call e of f does to globals, and to what came from them.
-fn globals_after(e: *mut ast.Expr, f: *mut ast.Decl) void {
-    if g_globals.len == 0 {
+fn global_of_local(l: *mut ast.Local) *mut ast.Decl {
+    for i in 0..g_globals.len {
+        if g_globals.at(i).l == l {
+            return g_globals.at_mut(i).d;
+        }
+    }
+    return u.nil.[ast.Decl]();
+}
+
+// -- elements whose memory was freed
+
+fn same_gone(a: *Gone, b: *Gone) bool {
+    return (a.l == b.l) and (a.index == b.index) and (a.by == b.by) and u.str_eq(a.path, b.path);
+}
+
+fn in_collections(f: *mut ast.Decl) bool {
+    return u.notnil(f) and u.notnil(f.module) and u.notnil(f.owner) and
+           u.starts(u.file_of(f.module.file.id).display, "std/collections/");
+}
+
+// The container that e is, or is all the elements of.
+fn container_of(e0: *mut ast.Expr, path: *mut []u8) *mut ast.Local {
+    let e = converted(e0);
+    if u.isnil(e) {
+        return u.nil.[ast.Local]();
+    }
+    if e.kind == ast.E_CALL {
+        let f = callee(e);
+        if in_collections(f) and (u.str_eq(f.name, "items") or u.str_eq(f.name, "items_mut")) {
+            return path_of(receiver(e), path);
+        }
+        return u.nil.[ast.Local]();
+    }
+    return path_of(e, path);
+}
+
+// If e is an element of a container: which.
+fn element_of(e0: *mut ast.Expr) ?Gone {
+    let e = converted(e0);
+    if u.isnil(e) or not is_ref(e.ty) {
+        return .none;
+    }
+    let mut path: []u8 = "";
+    let mut l = u.nil.[ast.Local]();
+    let mut i = u.nil.[ast.Expr]();
+    if e.kind == ast.E_INDEX {
+        l = container_of(e.a, &mut path);
+        i = ast.b_of(e);
+    } else if (e.kind == ast.E_CALL) and in_collections(callee(e)) and u.str_eq(callee(e).name, "get") and
+              (ast.args_of(e).len == 1) {
+        l = path_of(receiver(e), &mut path);
+        i = ast.args_of(e).get(0);
+    }
+    if u.isnil(l) {
+        return .none;
+    }
+    let mut g = Gone.{ l: l, path: path, index: -3, by: u.nil.[ast.Local](), at: e.span, what: "" };
+    let c = converted(i);
+    if u.notnil(c) and (c.kind == ast.E_INT) {
+        g.index = @bit_cast(i64, ast.ival_of(c) & 0x7FFF_FFFF);
+    } else if u.notnil(c) and (c.kind == ast.E_IDENT) and u.notnil(ast.local_of(c)) {
+        g.index = -2;
+        g.by = ast.local_of(c);
+    }
+    return .some(g);
+}
+
+// The memory that a points at is freed: if a is an element, or the variable of
+// a loop over them.
+fn element_freed(a: *mut ast.Expr, at: u.Span, what: []u8) void {
+    if not g_origins {
+        return;
+    }
+    let mut by = u.nil.[ast.Local]();
+    let mut g = Gone.{ l: by, path: "", index: -1, by: by, at: at, what: what };
+    if let .some(x) = element_of(a) {
+        g.l = x.l;
+        g.path = x.path;
+        by = x.by;
+        if x.index != -3 {
+            let mut one = x;
+            one.at = at;
+            one.what = what;
+            g_gone.push(one);
+        }
+    } else {
+        by = ref_local(a);
+    }
+    if u.isnil(by) {
+        return;
+    }
+    for i in 0..g_loops.len {
+        let o = g_loops.at_mut(i);
+        if (o.x != by) or not o.whole or (o.body != g_block) {
+            continue;
+        }
+        if u.notnil(o.l) {
+            g.l = o.l;
+            g.path = o.path;
+        }
+        if u.notnil(g.l) {
+            g_going.push(g);
+        }
+    }
+}
+
+// The elements of the container l.path, or of one it is in, may be others now;
+// or those at the index l.
+fn elements_renewed(l: *mut ast.Local, path: []u8) void {
+    if g_loops_in > 0 {
+        g_renewed.push(Renewed.{ l: l, path: path });
+        // (freed and then replaced, in the same loop)
+        let mut n: usize = 0;
+        for i in 0..g_going.len {
+            let g = g_going.get(i);
+            if u.isnil(l) or ((g.l == l) and (within(g.path, path) or within(path, g.path))) {
+                continue;
+            }
+            g_going.set(n, g);
+            n += 1;
+        }
+        g_going.len = n;
+    }
+    drop_gone(l, path);
+}
+
+fn is_index(l: *mut ast.Local) bool {
+    return u.notnil(l.ty) and (l.ty.kind == ast.TY_INT);
+}
+
+fn drop_gone(l: *mut ast.Local, path: []u8) void {
+    let mut n: usize = 0;
+    for i in 0..g_gone.len {
+        let g = g_gone.get(i);
+        if u.isnil(l) or ((g.l == l) and (within(g.path, path) or within(path, g.path))) or (g.by == l) {
+            continue;
+        }
+        g_gone.set(n, g);
+        n += 1;
+    }
+    g_gone.len = n;
+}
+
+fn is_gone(x: *Gone) ?Gone {
+    for i in 0..g_gone.len {
+        let g = g_gone.get(i);
+        if (g.l == x.l) and u.str_eq(g.path, x.path) and
+           ((g.index == -1) or ((g.index == x.index) and (g.by == x.by) and (x.index != -3))) {
+            return .some(g);
+        }
+    }
+    return .none;
+}
+
+// The memory that e, if it is an element, points at is used.
+fn use_element(e: *mut ast.Expr) void {
+    if g_gone.len == 0 {
+        return;
+    }
+    let x = element_of(e) ?? return;
+    let g = is_gone(&x) ?? return;
+    if sema.in_unsafe_use(e.span) or g_second {
+        return;
+    }
+    let s = Stale.{ l: g.l, path: g.path, at: g.at, freed: true, what: g.what, whose: "", payload: false };
+    if reported(&s) {
+        return;
+    }
+    g_reported.push(s);
+    let d = report(e.span, u.f1("this element of '%s' points into memory that was freed", u.cat2(g.l.name, g.path)));
+    dg.note(d, g.at, u.f1("freed here (%s)", g.what));
+}
+
+// l now holds the element e of a container, or if all each of e in turn.
+fn element_taken(l: *mut ast.Local, e: *mut ast.Expr, all: bool) void {
+    if (g_gone.len == 0) or u.isnil(l) or u.isnil(e) or not is_ref(l.ty) or sema.in_unsafe(e.span) {
+        return;
+    }
+    let mut x = Gone.{ l: u.nil.[ast.Local](), path: "", index: -3, by: u.nil.[ast.Local](), at: e.span, what: "" };
+    if all {
+        x.l = container_of(e, &mut x.path);
+    } else {
+        x = element_of(e) ?? return;
+    }
+    if u.isnil(x.l) {
+        return;
+    }
+    let g = is_gone(&x) ?? return;
+    make_stale(Stale.{ l: l, path: "", at: g.at, freed: true, what: g.what, whose: "", payload: false });
+}
+
+// What a call may do to the elements of containers.
+fn elements_after(e: *mut ast.Expr, f: *mut ast.Decl) void {
+    if g_gone.len == 0 {
+        return;
+    }
+    for i in 0..nparams(e) {
+        let a = arg_at(e, i);
+        if u.isnil(a) or (i >= f.param_types.len) or u.isnil(f.param_types[i]) {
+            continue;
+        }
+        let t = f.param_types[i];
+        if is_ref(t) and t.is_mut and not (in_collections(f) and returns_ref(f)) {
+            let mut path: []u8 = "";
+            let mut b = a;
+            if (a.kind == ast.E_UNARY) and (ast.op_of(a) == lx.TK_AMP) {
+                b = a.a;
+            }
+            let l = container_of(b, &mut path);
+            if u.notnil(l) {
+                elements_renewed(l, path);
+            }
+        }
+    }
+    let does = fx.of_call(e);
+    for i in 0..g_globals.len {
+        if does.sets(g_globals.at_mut(i).d) {
+            elements_renewed(g_globals.at_mut(i).l, "");
+        }
+    }
+}
+
+// Whether s has a break or continue of its own loop, or a return.
+fn jumps(s: *mut ast.Stmt) bool {
+    if u.isnil(s) {
+        return false;
+    }
+    if (s.kind == ast.S_BREAK) or (s.kind == ast.S_CONTINUE) or (s.kind == ast.S_RETURN) {
+        return true;
+    }
+    for x in s.stmts.items() {
+        if jumps(x) {
+            return true;
+        }
+    }
+    if u.notnil(s.more) and (s.kind == ast.S_MATCH) {
+        for i in 0..s.more.arms.len {
+            if jumps(s.more.arms.at_mut(i).body) {
+                return true;
+            }
+        }
+    }
+    return jumps(s.body) or jumps(s.els);
+}
+
+// -- pointers from one global into another
+
+fn is_linked(l: *ast.Local) bool {
+    for i in 0..g_linked.len {
+        if g_linked.get(i) == l {
+            return true;
+        }
+    }
+    return false;
+}
+
+// At an end of the function: which globals it leaves pointing into others.
+fn links_made() void {
+    if g_second or g_probing {
+        return;
+    }
+    for i in 0..g_held.len {
+        let h = g_held.get(i);
+        if h.was or not is_global(h.l) {
+            continue;
+        }
+        for j in 0..g_derived.len {
+            let d = g_derived.get(j);
+            if (d.l != h.what) or d.payload or not is_global(d.root) or (d.root == h.l) {
+                continue;
+            }
+            let k = Link.{ to: global_of_local(h.l), path: h.path, deep: h.deep, from: global_of_local(d.root),
+                           fpath: d.path, fields: d.fields, maker: g_this, at: h.at };
+            let mut have = false;
+            for q in 0..g_links.len {
+                let o = g_links.at(q);
+                have = have or
+                       ((o.to == k.to) and (o.from == k.from) and (o.maker == k.maker) and u.str_eq(o.path, k.path) and
+                        u.str_eq(o.fpath, k.fpath));
+            }
+            if not have {
+                g_links.push(k);
+            }
+        }
+    }
+}
+
+fn link(k: *mut Link) void {
+    let what = u.new.[ast.Local]();
+    what.name = "the pointer stored";
+    what.ty = k.to.ty;
+    what.span = k.at;
+    g_linked.push(what);
+    g_derived.push(Derived.{ copy: false, stored: true, l: what, root: global_local(k.from), path: k.fpath,
+                             fields: k.fields, payload: false });
+    g_held.push(Held.{ l: global_local(k.to), path: k.path, deep: k.deep, what: what, at: k.at, was: true,
+                       link: true });
+}
+
+// Whether what node n of origins.ax calls, or itself, is f.
+fn calls(n: usize, f: *mut ast.Decl, seen: *mut u.List.[usize]) bool {
+    if org.node_fn(n) == f {
+        return true;
+    }
+    for i in 0..seen.len {
+        if seen.get(i) == n {
+            return false;
+        }
+    }
+    seen.push(n);
+    for c in org.node_calls(n).items() {
+        if calls(@as(usize, c), f, seen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn relink(e: *mut ast.Expr, d: *mut ast.Decl) void {
+    if not g_second {
+        return;
+    }
+    for i in 0..g_links.len {
+        let k = g_links.at_mut(i);
+        let mut seen = u.List.[usize].empty();
+        if (k.to == d) and calls(org.call_node(e), k.maker, &mut seen) {
+            link(k);
+        }
+    }
+}
+
+// The functions that free or move memory which another global may point into,
+// and may use that global: walked again with it pointing there from the start.
+fn check_links(f: *mut ast.Decl) void {
+    if (f.kind != ast.D_FN) or u.isnil(f.body) or (g_links.len == 0) {
         return;
     }
     let does = fx.of_fn(f);
+    let mut any = false;
+    for i in 0..g_links.len {
+        let k = g_links.at_mut(i);
+        any = any or (does.reads(k.to) and (does.freed(k.from).len > 0));
+    }
+    if not any {
+        return;
+    }
+    start();
+    g_this = f;
+    g_second = true;
+    g_linked.len = 0;
+    // (the program starts with nothing in them)
+    if not u.str_eq(f.name, "main") {
+        for i in 0..g_links.len {
+            link(g_links.at_mut(i));
+        }
+    }
+    stmt(f.body);
+    g_second = false;
+}
+
+// What the call e does to globals, and to what came from them.
+fn globals_after(e: *mut ast.Expr, name: []u8) void {
+    if g_globals.len == 0 {
+        return;
+    }
+    let does = fx.of_call(e);
     for i in 0..g_globals.len {
         let d = g_globals.at_mut(i).d;
         let l = g_globals.at_mut(i).l;
         if does.reads(d) {
             for j in 0..g_held.len {
                 let h = g_held.at_mut(j);
-                if (h.l == l) and not h.was and
-                   left_stale(h, e.span, u.cat3("'", f.name,
+                if (h.l == l) and (not h.was or h.link) and
+                   left_stale(h, e.span, u.cat3("'", name,
                                                 "', which is called here, may use '%s', which holds a pointer ")) {
                     break;
                 }
             }
         }
+    }
+    // (after what it reads: the order of the two in it is for its own walk)
+    for i in 0..g_globals.len {
+        let d = g_globals.at_mut(i).d;
+        let l = g_globals.at_mut(i).l;
         for x in does.freed(d).items() {
             if x.whole {
                 for j in 0..g_held.len {
                     let h = g_held.get(j);
                     if (h.l == l) and not h.deep and u.str_eq(h.path, x.path) {
-                        make_stale(Stale.{ l: h.what, path: "", at: e.span, freed: true, what: f.name, whose: "",
+                        make_stale(Stale.{ l: h.what, path: "", at: e.span, freed: true, what: name, whose: "",
                                            payload: false });
                     }
                 }
             } else {
                 changed(l, x.path, x.fields, x.direct, e, u.f3("%s may free or move the memory of the global '%s%s'",
-                                                               f.name, d.name, x.path));
+                                                               name, d.name, x.path));
             }
         }
         if does.sets(d) {
             drop_held(l, "", true);
+            relink(e, d);
         }
     }
 }
@@ -452,6 +891,7 @@ fn globals_given(e: *mut ast.Expr, f: *mut ast.Decl) void {
 
 // The function ends at sp: what it stored in a global is still there.
 fn globals_left(sp: u.Span) void {
+    links_made();
     for i in 0..g_held.len {
         let h = g_held.at_mut(i);
         if is_global(h.l) and not h.was {
@@ -575,7 +1015,7 @@ fn drop_held(l: *mut ast.Local, path: []u8, deep: bool) void {
 }
 
 fn holds(l: *mut ast.Local, path: []u8, deep: bool, what: *mut ast.Local, at: u.Span) void {
-    g_held.push(Held.{ l: l, path: path, deep: deep, what: what, at: at, was: false });
+    g_held.push(Held.{ l: l, path: path, deep: deep, what: what, at: at, was: false, link: false });
 }
 
 // The value of e is stored in the place l.path (deep: in memory that owns).
@@ -702,6 +1142,16 @@ fn assigned(e: *mut ast.Expr, e2: *mut ast.Expr) void {
     let mut path: []u8 = "";
     let mut deep = false;
     let l = held_place(e, &mut path, &mut deep);
+    if g_gone.len > 0 {
+        let mut p: []u8 = "";
+        let mut c = path_of(e, &mut p);
+        if u.isnil(c) and (e.kind == ast.E_INDEX) {
+            c = container_of(e.a, &mut p);
+        }
+        if u.notnil(c) {
+            elements_renewed(c, p);
+        }
+    }
     if u.isnil(l) {
         return;
     }
@@ -741,6 +1191,9 @@ fn loaded(l: *mut ast.Local, e: *mut ast.Expr) void {
         }
         for j in 0..g_derived.len {
             if g_derived.at(j).l == h.what {
+                if is_linked(h.what) {
+                    g_linked.push(l);
+                }
                 let mut d = g_derived.get(j);
                 d.l = l;
                 d.stored = true;
@@ -1027,6 +1480,7 @@ fn derive(l: *mut ast.Local, init: *mut ast.Expr) void {
     let mut root = u.nil.[ast.Local]();
     let mut fields: u64 = org.ALLF;
     let mut payload = false;
+    let mut copy = false;  // of a field: it changes when the field's own memory does
     if not sema.in_unsafe(e.span) {
         let mut from = converted(init);
         while u.notnil(from) and (from.kind == ast.E_SLICE) and (ast.index_kind_of(from) != ast.IDX_ARRAY) {
@@ -1035,8 +1489,19 @@ fn derive(l: *mut ast.Local, init: *mut ast.Expr) void {
         if u.notnil(from) and (from.kind == ast.E_IDENT) {
             same_memory(l, ast.local_of(from));
         }
+        if g_origins and u.notnil(from) and (from.kind == ast.E_FIELD) and is_ref(from.ty) {
+            root = path_of(from, &mut path);
+            copy = u.notnil(root) and (path.len > 0) and not is_element(path) and
+                   ((from.ty.kind == ast.TY_SLICE) or not is_global(root));  // (a global's graph is too vague)
+            if not copy {
+                root = u.nil.[ast.Local]();
+                path = "";
+            }
+        }
     }
-    if e.kind == ast.E_IDENT {
+    if copy {
+        // (nothing more to find)
+    } else if e.kind == ast.E_IDENT {
         // a copy of one that came from a container comes from it too
         let src = ast.local_of(e);
         for i in 0..g_derived.len {
@@ -1118,7 +1583,8 @@ fn derive(l: *mut ast.Local, init: *mut ast.Expr) void {
     }
     // (one taken in unsafe is the program's to answer for)
     if u.notnil(root) and (root != l) and not sema.in_unsafe(e.span) {
-        g_derived.push(Derived.{ stored: false, l: l, root: root, path: path, fields: fields, payload: payload });
+        g_derived.push(Derived.{ copy: copy, stored: copy, l: l, root: root, path: path, fields: fields,
+                                 payload: payload });
     }
 }
 
@@ -1179,6 +1645,9 @@ fn changed(root: *mut ast.Local, path: []u8, all: u64, direct: u64, e: *mut ast.
         if d.stored {
             fields = direct;
         }
+        if d.copy and (fields == org.ALLF) {
+            continue;  // (something that it reaches: too vague to tell)
+        }
         let mut both = d.fields & fields;
         if d.path.len > path.len {
             both = fields & fields_of(root, path, d.path);
@@ -1234,7 +1703,7 @@ fn bind(l: *mut ast.Local, e0: *mut ast.Expr) void {
         root = place_of(e, &mut path);
     }
     if u.notnil(root) {
-        g_derived.push(Derived.{ stored: false, l: l, root: root, path: path, fields: 0, payload: true });
+        g_derived.push(Derived.{ copy: false, stored: false, l: l, root: root, path: path, fields: 0, payload: true });
     }
 }
 
@@ -1348,7 +1817,8 @@ fn check_overlaps() void {
         g_probing = true;
         g_hit = false;
         start();
-        g_derived.push(Derived.{ stored: false, l: o.l, root: o.root, path: o.path, fields: o.fields, payload: false });
+        g_derived.push(Derived.{ copy: false, stored: false, l: o.l, root: o.root, path: o.path, fields: o.fields,
+                                 payload: false });
         stmt(o.f.body);
         g_probing = false;
         g_reported.len = n;
@@ -1357,9 +1827,50 @@ fn check_overlaps() void {
 }
 
 // After a call's operands: what it frees or changes.
+// The call e of a function value.
+fn value_called(e: *mut ast.Expr) void {
+    if not g_origins or u.isnil(e.a) or u.isnil(e.a.ty) or (e.a.ty.kind != ast.TY_FN) or
+       (ast.call_kind_of(e) == ast.CALLK_VARIANT) {
+        return;
+    }
+    let mut name: []u8 = "the function called";
+    if (e.a.kind == ast.E_IDENT) or (e.a.kind == ast.E_FIELD) {
+        name = e.a.name;
+        if u.notnil(ast.local_of(e.a)) {
+            name = ast.local_of(e.a).name;
+        }
+    }
+    globals_after(e, name);
+    let args = ast.args_of(e);
+    for i in 0..args.len {
+        let a = args.get(i);
+        let x = org.arg_use(e, i);
+        let mut path: []u8 = "";
+        if (a.kind == ast.E_UNARY) and (ast.op_of(a) == lx.TK_AMP) {
+            if x.freed != 0 {
+                let root = path_of(a.a, &mut path);
+                changed(root, path, x.freed, x.direct, e,
+                        u.f3("given to %s as &%s%s, which may free or move its memory", name, root_name(root), path));
+            }
+            continue;
+        }
+        let l = ref_local(a);
+        if u.isnil(l) {
+            continue;
+        }
+        if x.freed != 0 {
+            let root = path_of(a, &mut path);
+            changed(root, path, x.freed, x.direct, e,
+                    u.f2("given to %s, which may free or move the memory of what '%s' points at", name, l.name));
+        }
+    }
+    elements_renewed(u.nil.[ast.Local](), "");
+}
+
 fn call_done(e: *mut ast.Expr) void {
     let f = callee(e);
     if u.isnil(f) {
+        value_called(e);
         return;
     }
     let args = ast.args_of(e);
@@ -1371,6 +1882,8 @@ fn call_done(e: *mut ast.Expr) void {
                                    payload: false });
             }
             if g_origins {
+                use_element(args.get(0));
+                element_freed(args.get(0), e.span, u.cat2("mem.", f.name));
                 field_freed(args.get(0), e.span, u.cat2("mem.", f.name));
             }
         }
@@ -1381,7 +1894,8 @@ fn call_done(e: *mut ast.Expr) void {
     }
     if g_origins {
         call_reads(e, f);
-        globals_after(e, f);
+        globals_after(e, f.name);
+        elements_after(e, f);
         overlaps(e, f);
         let mut i: usize = 0;
         if org.has_receiver(e) {
@@ -1420,6 +1934,12 @@ fn call_done(e: *mut ast.Expr) void {
                 }
             } else {
                 let l = ref_local(a);
+                if x.is_free or (x.reads[0] != 0) {
+                    use_element(a);
+                }
+                if x.is_free {
+                    element_freed(a, e.span, f.name);
+                }
                 if u.isnil(l) {
                     if x.is_free {
                         field_freed(a, e.span, f.name);
@@ -1465,6 +1985,9 @@ fn root_name(l: *mut ast.Local) []u8 {
 }
 
 fn reported(s: *Stale) bool {
+    if g_second and not is_linked(s.l) {
+        return true;
+    }
     for i in 0..g_reported.len {
         let r = g_reported.at(i);
         if (r.l == s.l) and same_span(r.at, s.at) {
@@ -1580,6 +2103,9 @@ fn ex(e: *mut ast.Expr) void {
                 use_place(e);
             }
         }
+        if (fk == ast.FK_STRUCT) and (ast.self_mode_of(e) == ast.SELF_DEREF) {
+            use_element(e.a);
+        }
         ex(e.a);
         return;
     }
@@ -1658,6 +2184,7 @@ fn ex(e: *mut ast.Expr) void {
         return;
     }
     if ((k == ast.E_INDEX) and (ast.index_kind_of(e) != ast.IDX_ARRAY)) or (k == ast.E_DEREF) {
+        use_element(e.a);
         use_place(e);
     }
     ex(e.a);
@@ -1678,6 +2205,9 @@ fn branch(s: *mut ast.Stmt, bound: *mut ast.Local, of: *mut ast.Expr, before: *S
     if u.notnil(bound) {
         renew(bound);  // (what the statement binds for s: a new value each time)
         bind(bound, of);
+        if (g_loops.len > 0) and (g_loops.at(g_loops.len - 1).body == s) and u.notnil(g_loops.at(g_loops.len - 1).l) {
+            element_taken(bound, of, true);
+        }
     }
     stmt(s);
     if s.diverges {
@@ -1745,6 +2275,8 @@ fn stmt(s: *mut ast.Stmt) void {
     }
     let k = s.kind;
     if k == ast.S_BLOCK {
+        let block = g_block;
+        g_block = s;
         let first = g_defers.len;
         let mut leaves = false;
         for st in s.stmts.items() {
@@ -1758,6 +2290,7 @@ fn stmt(s: *mut ast.Stmt) void {
             run_defers(first);
         }
         g_defers.len = first;
+        g_block = block;
         return;
     }
     if k == ast.S_DEFER {
@@ -1793,9 +2326,14 @@ fn stmt(s: *mut ast.Stmt) void {
             derive(s.local, s.e);
             if g_origins {
                 let_holds(s.local, s.e);
+                element_taken(s.local, s.e, false);
             }
         }
         return;
+    }
+    if (k == ast.S_ASSIGN) and (s.op != lx.TK_EQ) and u.notnil(s.e) and (s.e.kind == ast.E_IDENT) and
+       u.notnil(ast.local_of(s.e)) {
+        elements_renewed(ast.local_of(s.e), "");  // (an index: i += 1)
     }
     if (k == ast.S_ASSIGN) and (s.op == lx.TK_EQ) and u.notnil(s.e) and (s.e.kind == ast.E_IDENT) and
        u.notnil(ast.local_of(s.e)) {
@@ -1810,6 +2348,7 @@ fn stmt(s: *mut ast.Stmt) void {
         }
         derive(ast.local_of(s.e), s.e2);
         loaded(ast.local_of(s.e), s.e2);
+        element_taken(ast.local_of(s.e), s.e2, false);
         return;
     }
     if (k == ast.S_ASSIGN) and (s.op == lx.TK_EQ) {
@@ -1853,7 +2392,7 @@ fn stmt(s: *mut ast.Stmt) void {
             }
         }
         if u.isnil(s.more) or (s.more.arms.len == 0) {
-            acc = .some(State.{ stale: before.stale.copy(), held: before.held.copy() });
+            acc = .some(State.{ stale: before.stale.copy(), held: before.held.copy(), gone: before.gone.copy() });
         }
         settle(acc);
         return;
@@ -1872,10 +2411,40 @@ fn stmt(s: *mut ast.Stmt) void {
             over.span = s.e.span;
             derive(over, s.e);
         }
-        let mut acc: ?State = .some(State.{ stale: before.stale.copy(), held: before.held.copy() });
+        let mut acc: ?State = .some(State.{ stale: before.stale.copy(), held: before.held.copy(),
+                                            gone: before.gone.copy() });
+        let going = g_going.len;
+        if g_origins and (k == ast.S_FOR) and u.notnil(s.local) {
+            let mut o = Loop.{ x: s.local, l: u.nil.[ast.Local](), path: "", body: s.body, whole: not jumps(s.body) };
+            if u.notnil(s.e) and u.notnil(s.e.ty) and is_ref(s.e.ty) {
+                o.l = container_of(s.e, &mut o.path);
+            }
+            g_loops.push(o);
+        }
+        let loops = g_loops.len;
+        let renewed = g_renewed.len;
+        g_loops_in += 1;
         let once = branch(s.body, s.local, s.e, &before);
+        g_loops_in -= 1;
         join(&mut acc, once);
         settle(acc);
+        for i in renewed..g_renewed.len {
+            let x = g_renewed.get(i);
+            // (the index is another on each turn, but not all of them)
+            if u.isnil(x.l) or (x.path.len > 0) or not is_index(x.l) {
+                drop_gone(x.l, x.path);
+            }
+        }
+        if g_loops_in == 0 {
+            g_renewed.len = 0;
+        }
+        if g_origins and (k == ast.S_FOR) and u.notnil(s.local) {
+            g_loops.len = loops - 1;
+        }
+        for i in going..g_going.len {
+            g_gone.push(g_going.get(i));
+        }
+        g_going.len = going;
         if not g_origins or g_again {
             return;  // (without origins.ax too much would seem to change)
         }
@@ -1885,7 +2454,7 @@ fn stmt(s: *mut ast.Stmt) void {
             }
             let again = now();
             if (o.stale.len > 0) and (again.stale.len > before.stale.len) {
-                acc = .some(State.{ stale: again.stale.copy(), held: again.held.copy() });
+                acc = .some(State.{ stale: again.stale.copy(), held: again.held.copy(), gone: again.gone.copy() });
                 // (a loop inside had its second walk in this one's first:
                 // another in each would be exponential in their depth)
                 g_again = true;
@@ -1914,6 +2483,11 @@ fn start() void {
     g_held.len = 0;
     g_alias.len = 0;
     g_globals.len = 0;
+    g_gone.len = 0;
+    g_going.len = 0;
+    g_loops.len = 0;
+    g_renewed.len = 0;
+    g_loops_in = 0;
 }
 
 fn check_fn(d: *mut ast.Decl) void {
@@ -1921,6 +2495,7 @@ fn check_fn(d: *mut ast.Decl) void {
         return;
     }
     start();
+    g_this = d;
     stmt(d.body);
     if not d.body.diverges {
         globals_left(u.Span.{ file: d.body.span.file, start: d.body.span.end - 1, end: d.body.span.end });
@@ -1942,5 +2517,20 @@ pub fn check_lifetimes(warn: bool) void {
             }
         }
         check_overlaps();
+    }
+    if not g_origins or (g_links.len == 0) {
+        return;
+    }
+    for m in modl.g_prog.modules.items() {
+        g_errors = not sema.g_allow_unmarked and not modl.is_library_module(m);
+        if not modl.own_module(m) or (not g_errors and not warn) {
+            continue;
+        }
+        for d in m.decls.items() {
+            check_links(d);
+            for md in d.methods.items() {
+                check_links(md);
+            }
+        }
     }
 }

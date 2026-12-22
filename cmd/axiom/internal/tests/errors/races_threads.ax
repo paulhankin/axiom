@@ -1,0 +1,191 @@
+// W0715 (spec §12.8.2): what threads reach through a struct that has a pointer,
+// through functions they call, and in a pool.
+// expect: 1
+import "../lib/io.ax" as io;
+import "std/mem" as mem;
+import "std/sync" as sync;
+import "std/thread" as thread;
+import "std/thread/pool" as pool;
+struct S {
+    mu: sync.Mutex,
+    other: sync.Mutex,
+    n: i64,
+    m: i64,
+}
+struct Args {
+    s: *mut S,
+    id: i64,
+}
+fn by_args(a: Args) void {
+    a.s.n += 1;  // expect-warning: W0715
+}
+fn in_args() !void {
+    let mut s = S.{ mu: sync.Mutex.init(), other: sync.Mutex.init(), n: 0, m: 0 };
+    let mut t = unsafe(thread.spawn(by_args, Args.{ s: &mut s, id: 1 }))!;
+    let mut v = unsafe(thread.spawn(by_args, Args.{ s: &mut s, id: 2 })) catch |e| {
+        t.join();
+        return e;
+    };
+    t.join();
+    v.join();
+}
+fn lock_a(s: *mut S) void {
+    s.mu.lock();
+    defer s.mu.unlock();
+    s.n += 1;
+}
+fn lock_b(s: *mut S) void {
+    s.other.lock();
+    defer s.other.unlock();
+    s.n += 1;  // expect-warning: W0715
+}
+fn locks() !void {
+    let mut s = S.{ mu: sync.Mutex.init(), other: sync.Mutex.init(), n: 0, m: 0 };
+    let mut t = unsafe(thread.spawn(lock_a, &mut s))!;
+    let mut v = unsafe(thread.spawn(lock_b, &mut s)) catch |e| {
+        t.join();
+        return e;
+    };
+    t.join();
+    v.join();
+}
+fn add(s: *mut S) void {
+    s.m += 1;  // expect-warning: W0715
+}
+fn work(s: *mut S) void {
+    add(s);
+}
+fn heap() !void {
+    let s = unsafe(mem.create(S.{ mu: sync.Mutex.init(), other: sync.Mutex.init(), n: 0, m: 0 }))!;
+    defer unsafe(mem.destroy(s));
+    let p = pool.Pool.create(2)!;
+    defer p.deinit();
+    for i in @as(i64, 0)..4 {
+        unsafe(p.run(work, s))!;
+        _ = i;
+    }
+    p.wait();
+}
+let mut g_all: [4]i64 = [0; 4];
+fn every(_x: i64) void {
+    for i in @as(usize, 0)..4 {
+        g_all[i] += 1;  // expect-warning: W0715
+    }
+}
+fn all_of() !void {
+    let mut t = thread.spawn(every, @as(i64, 0))!;
+    let mut v = thread.spawn(every, @as(i64, 0)) catch |e| {
+        t.join();
+        return e;
+    };
+    t.join();
+    v.join();
+}
+// ok
+fn take(s: *mut S) void {
+    s.mu.lock();
+}
+fn drop(s: *mut S) void {
+    s.mu.unlock();
+}
+fn helpers(s: *mut S) void {
+    take(s);
+    s.n += 1;
+    drop(s);
+}
+fn ok1() !void {
+    let mut s = S.{ mu: sync.Mutex.init(), other: sync.Mutex.init(), n: 0, m: 0 };
+    let mut t = unsafe(thread.spawn(helpers, &mut s))!;
+    let mut v = unsafe(thread.spawn(lock_a, &mut s)) catch |e| {
+        t.join();
+        return e;
+    };
+    t.join();
+    v.join();
+}
+fn ok2() !void {
+    let p = pool.Pool.create(2)!;
+    defer p.deinit();
+    for i in @as(i64, 0)..4 {
+        let s = unsafe(mem.create(S.{ mu: sync.Mutex.init(), other: sync.Mutex.init(), n: 0, m: i }))!;
+        unsafe(p.run(work, s))!;
+    }
+    p.wait();
+}
+let mut g_mine: [4]i64 = [0; 4];
+fn some(x: i64) void {
+    for i in @as(usize, 0)..4 {
+        if (i % 2) == @int_cast(usize, x) {
+            g_mine[i] += 1;
+        }
+    }
+}
+fn ok3() !void {
+    let mut t = thread.spawn(some, @as(i64, 0))!;
+    let mut v = thread.spawn(some, @as(i64, 1)) catch |e| {
+        t.join();
+        return e;
+    };
+    t.join();
+    v.join();
+}
+fn halves(xs: *mut [4]i64, lo: usize, hi: usize) void {
+    for i in lo..hi {
+        xs[i] = 1;
+    }
+}
+fn ok4() !void {
+    let mut xs: [4]i64 = [0; 4];
+    unsafe(thread.parallel_for(4, 2, halves, &mut xs))!;
+}
+fn two(a: *mut S) void {
+    a.n = 1;
+}
+fn two_m(a: *mut S) void {
+    a.m = 1;
+}
+fn ok5() !void {
+    let mut s = S.{ mu: sync.Mutex.init(), other: sync.Mutex.init(), n: 0, m: 0 };
+    let mut t = unsafe(thread.spawn(two, &mut s))!;
+    let mut v = unsafe(thread.spawn(two_m, &mut s)) catch |e| {
+        t.join();
+        return e;
+    };
+    t.join();
+    v.join();
+}
+
+struct Work {
+    mu: sync.Mutex,
+    total: i64,
+}
+fn piece(w: *mut Work) void {
+    w.mu.lock();
+    w.total += 1;
+    w.mu.unlock();
+}
+fn in_optionals() !i64 {
+    let mut w = Work.{ mu: sync.Mutex.init(), total: 0 };
+    let mut ts: [2]?thread.Thread.[*mut Work] = [.none, .none];
+    for &mut t in ts {
+        t.* = .some(unsafe(thread.spawn(piece, &mut w))!);
+    }
+    for &mut t in ts {
+        if let .some(h) = t {
+            h.join();
+        }
+    }
+    return w.total;
+}
+export fn run() void {
+    in_args() catch {};
+    locks() catch {};
+    heap() catch {};
+    all_of() catch {};
+    ok1() catch {};
+    ok2() catch {};
+    ok3() catch {};
+    ok4() catch {};
+    ok5() catch {};
+    io.int((in_optionals() catch 0) - 1);
+}

@@ -5,10 +5,12 @@
 // once it has no errors, and knows what each function does with its arguments.
 //
 // An origin is the storage of a local (STOR), what a parameter's own pointers
-// point at (DIR), what is loaded through those (DEEP, DEEP2), or memory reached
-// from a local that is no local's or parameter's (VIA: the heap). Each local
-// has one set, of every pointer its storage may hold, by top-level field and
-// wherever in the function, and one for its VIA memory. A function's summary
+// point at (DIR), what is loaded through those (DEEP, DEEP2), memory reached
+// from a local that is no local's or parameter's (VIA: the heap), or a new
+// object that a call made to hold a parameter's pointer (HELD): to free that is
+// not to free what the pointer is of. Each local has one set, of every pointer
+// its storage may hold, by top-level field and wherever in the function, and one
+// for its VIA memory. A function's summary
 // says which parameters its result may come from, which it may store through
 // which, and which it may keep in a global. Summaries are inferred, callees
 // first; functions that call each other are repeated until theirs are stable.
@@ -32,6 +34,7 @@ const DIR: u32 = 1;
 const DEEP: u32 = 2;
 const DEEP2: u32 = 3;  // loaded through two pointers or more
 const VIA: u32 = 4;    // memory reached from the local that is no local's or parameter's (the heap)
+const HELD: u32 = 5;   // memory that a call made, which holds a pointer that is DIR
 
 const ANY: i32 = -1;    // a field of the value that is not known
 const WHOLE: i32 = -2;  // all of it
@@ -70,6 +73,7 @@ struct Sum {
     n: usize,
     own: bool,    // st is this copy's own, to free
     ret: [3]u64,  // by level (DIR, DEEP, DEEP2): the parameters the result may come from
+    is: u64,      // those that it may be itself: of the others in ret[0], it is memory that holds them
     esc: [3]u64,  // those kept in a global
     frd: u64,     // the parameters whose own memory is freed, for sure if anything is
     fl: [3]u64,   // by level: the parameters whose memory may be freed or moved
@@ -454,7 +458,10 @@ fn contents_one(x: u32, f0: i32, flat0: bool, out: *mut Set) void {
         } else {
             put_heap(v, out);
         }
-    } else if k == DIR {
+    } else if (k == DIR) or (k == HELD) {
+        if k == HELD {
+            put(out, org_of(DIR, x >> 9, ANY));
+        }
         put(out, org_of(DEEP, @int_cast(u32, sub(local_of(x), f)), ANY));
     } else {
         put(out, org_of(DEEP2, x >> 9, ANY));
@@ -560,7 +567,7 @@ fn free_args(args: *mut u.List.[Set]) void {
 }
 
 fn kidx(k: u32) usize {
-    if k == DIR {
+    if (k == DIR) or (k == HELD) {
         return 0;
     }
     if k == DEEP {
@@ -667,7 +674,7 @@ fn root_global(e0: *mut ast.Expr) bool {
 }
 
 fn sum_new(n: usize) Sum {
-    let mut s = Sum.{ n: n, own: true, ret: [0, 0, 0], esc: [0, 0, 0], frd: 0, fl: [0, 0, 0], rd: [0, 0, 0],
+    let mut s = Sum.{ n: n, own: true, ret: [0, 0, 0], is: 0, esc: [0, 0, 0], frd: 0, fl: [0, 0, 0], rd: [0, 0, 0],
                       st: u.List.[u64].empty() };
     for i in 0..n * 9 {
         _ = i;
@@ -687,6 +694,7 @@ fn outside(pt: []mut *mut ast.Type, ret: *mut ast.Type) Sum {
                 s.ret[0] = s.ret[0] | bit(@int_cast(i32, i));
             }
         }
+        s.is = s.ret[0];
         s.ret[1] = s.ret[0];
         s.ret[2] = s.ret[0];
         for i in 0..pt.len {
@@ -973,6 +981,9 @@ fn org(e: *mut ast.Expr, out: *mut Set) void {
         defer free_args(&mut args);
         let s = call_args(e, &mut args);
         defer sum_free(&s);
+        // (what only holds them; added last, as level goes on from what is there)
+        let mut held = set();
+        defer held.v.deinit();
         let mut r = set();
         defer r.v.deinit();
         for i in 0..args.len {
@@ -984,6 +995,15 @@ fn org(e: *mut ast.Expr, out: *mut Set) void {
                 if (s.ret[kk] & b) != 0 {
                     if kk == 1 {
                         level_fields(args.at(i), rf(&s, i), &mut r);
+                    } else if (kk == 0) and ((s.is & b) == 0) {
+                        for j in 0..args.at(i).v.len {
+                            let x = args.at(i).v.get(j);
+                            if kind_of(x) == DIR {
+                                held.v.push(org_of(HELD, x >> 9, ANY));
+                            } else {
+                                put(&mut r, x);
+                            }
+                        }
                     } else {
                         level(args.at(i), kk, &mut r);
                     }
@@ -993,6 +1013,7 @@ fn org(e: *mut ast.Expr, out: *mut Set) void {
         let mut ra = set();
         defer ra.v.deinit();
         retag(&r, ANY, &mut ra);
+        put_all(&mut ra, &held);
         put_all(out, &ra);
         // (the arguments' calls may have taken the slot)
         let mi = memo_slot(e);
@@ -1109,7 +1130,7 @@ fn store_set(t: *Set, o: *Set, sp: u.Span, by: []u8) void {
             continue;
         }
         let mut tl: usize = 1;
-        if kind_of(x) == DIR {
+        if (kind_of(x) == DIR) or (kind_of(x) == HELD) {
             tl = 0;
         }
         for kk in @as(usize, 0)..3 {
@@ -1165,6 +1186,13 @@ fn returned(e: *mut ast.Expr) void {
     let me = g_sums.at_mut(g_cur);
     for kk in @as(usize, 0)..3 {
         me.ret[kk] = me.ret[kk] | m[kk];
+    }
+    for i in 0..o.v.len {
+        let x = o.v.get(i);
+        let p = pidx(local_of(x));
+        if (kind_of(x) == DIR) and (p >= 0) {
+            me.is = me.is | bit(p);
+        }
     }
     for i in 0..r.v.len {
         let x = r.v.get(i);
@@ -1261,7 +1289,7 @@ fn call_done(e: *mut ast.Expr) void {
             }
             for j in 0..c.v.len {
                 let x = c.v.get(j);
-                if (kind_of(x) == STOR) or (kind_of(x) == VIA) {
+                if (kind_of(x) == STOR) or (kind_of(x) == VIA) or ((kind_of(x) == HELD) and (kk == 0)) {
                     continue;
                 }
                 let v = local_of(x);
@@ -1537,7 +1565,7 @@ fn same_sum(a: *Sum, st: *u.List.[u64], b: *Sum) bool {
             return false;
         }
     }
-    if (a.frd != b.frd) or (a.fl[0] != b.fl[0]) or (a.fl[1] != b.fl[1]) or (a.fl[2] != b.fl[2]) {
+    if (a.is != b.is) or (a.frd != b.frd) or (a.fl[0] != b.fl[0]) or (a.fl[1] != b.fl[1]) or (a.fl[2] != b.fl[2]) {
         return false;
     }
     if (a.rd[0] != b.rd[0]) or (a.rd[1] != b.rd[1]) or (a.rd[2] != b.rd[2]) {
@@ -1581,6 +1609,7 @@ fn check_fn(n: usize, last: bool) bool {
         // (what the coarse pass added to the summary is taken back)
         let s = g_sums.at_mut(n);
         s.ret = before.ret;
+        s.is = before.is;
         s.esc = before.esc;
         s.fl = before.fl;
         s.frd = before.frd;
@@ -1761,6 +1790,7 @@ fn join(s: *mut Sum, o: *Sum) void {
         s.ret[kk] = s.ret[kk] | o.ret[kk];
         s.esc[kk] = s.esc[kk] | o.esc[kk];
     }
+    s.is = s.is | o.is;
     s.frd = s.frd | o.frd;
     for kk in @as(usize, 0)..3 {
         s.fl[kk] = s.fl[kk] | o.fl[kk];
@@ -1905,6 +1935,19 @@ pub fn node_count() usize {
 /// The function of node n; nil for calls through a function value.
 pub fn node_fn(n: usize) *mut ast.Decl {
     return g_nodes.at_mut(n).d;
+}
+
+/// The node of what the call e calls (for a function value, of all that it may
+/// be), or 0.
+pub fn call_node(e: *mut ast.Expr) usize {
+    let f = callee(e);
+    let mut n: i32 = 0;
+    if u.notnil(f) {
+        n = f.org_node;
+    } else if u.notnil(e.a) and u.notnil(e.a.ty) and (e.a.ty.kind == ast.TY_FN) {
+        n = called_type(e.a).org_node;
+    }
+    return @int_cast(usize, @max(n, 0));
 }
 
 pub fn node_calls(n: usize) *u.List.[u32] {

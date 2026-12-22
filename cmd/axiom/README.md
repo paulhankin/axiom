@@ -453,7 +453,7 @@ types share a module.
 | `doc.ax` | | `axiom doc`: signatures and documentation of modules and items from the parsed tree (no checking; signatures as `ide.ax` prints them), and the warning `W0320` |
 | `lifetime.ax` | | `E0711`, and `W0711` in `std` and `lib`: a slice or pointer used after the memory it points into was freed or may have moved, over the checked tree; `effects.ax` tells it what functions do with globals |
 | `leaks.ax` | | the warning `W0714`: a local that owns something, and a path that does not release it |
-| `races.ax` | | `E0715` and `W0715`: globals, and the HTTP handlers' context, that threads use at the same time with no lock |
+| `races.ax` | | `E0715` and `W0715`: globals, the HTTP handlers' context, and what a pointer given to a thread reaches, that threads use at the same time without the same lock |
 | `ide.ax` | | `axiom ide`: answers an editor's questions (diagnostics, hover, definitions, references, rename, completion, signatures, outline, formatting) from the checked tree, with unsaved buffers on stdin |
 | `lsp.ax` | | `axiom lsp`: the Language Server Protocol over stdio, answered in-process on a thread per request, with std/ and the files not being edited kept checked for the session (VS Code client in [`tools/editors/vscode`](../../tools/editors/vscode/README.md)) |
 | `c/` | | the C front end, `axiom build file.c`: preprocessor, parser, semantic analysis and IR generation for C89 to C23, in the compiler only ([`docs/c.md`](../../docs/c.md), design in [`docs/c-frontend.md`](../../docs/c-frontend.md)) |

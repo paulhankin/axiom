@@ -10,11 +10,13 @@
 // other threads, and itself if it is started again (in a loop, by
 // thread.parallel_for or by the HTTP server).
 //
-// It takes any lock to be the right one, and leaves out what two threads do to
-// elements of an array (they may each have their own), what std and lib do
-// inside, calls through function values, and what is reached through a pointer
-// given to thread.spawn, which takes `unsafe`. An `unsafe fn` given to a thread
-// answers for itself.
+// Two uses are apart if one lock is held at both: the same global, or part of
+// what the threads were given, as far as that can be told. Elements of an array
+// at indices that aren't constants may be each thread's own, and are left out,
+// as is what std and lib do inside, and calls through function values. What a
+// pointer given to a thread points at is followed to the variable that it is
+// the address of, or the local that holds the pointer. An `unsafe fn` given to a
+// thread answers for itself.
 // =============================================================================
 import "ast.ax" as ast;
 import "diag.ax" as dg;
@@ -24,14 +26,12 @@ import "origins.ax" as org;
 import "sema.ax" as sema;
 import "util.ax" as u;
 
-// A use of the global d's part path, or of that of what parameter param (from
-// 0) points at.
+// A use of a place.
 struct Acc {
-    d: *mut ast.Decl,
-    param: i32,
-    path: []u8,
+    at: Place,
     write: bool,
-    locked: bool,
+    locked: bool,           // by a lock that isn't known, or a Once
+    locks: u.List.[Place],  // and by these
     ty: *mut ast.Type,
     sp: u.Span,
 }
@@ -40,6 +40,19 @@ struct Acc {
 struct Entry {
     f: *mut ast.Decl,
     at: u.Span,
+    arg: Arg,
+}
+
+// What is given for a parameter: a pointer to whole, or a struct with pointers
+// to parts.
+struct Arg {
+    whole: Place,
+    parts: u.List.[Part],
+}
+
+struct Part {
+    name: []u8,  // the field: ".name"
+    at: Place,
 }
 
 // What a function does. all: with what it uses, for one that a thread runs or
@@ -49,9 +62,10 @@ struct Sum {
     all: bool,
     done: bool,
     acc: u.List.[Acc],
-    have: u.U64Map,        // the keys of acc
-    lock: i32,             // the locks it takes and leaves held
-    live: u.List.[Entry],  // the threads it leaves running
+    have: u.U64Map,           // the keys of acc
+    locks: u.List.[Place],    // the locks it takes and leaves held
+    unlocks: u.List.[Place],  // those it releases that it did not take
+    live: u.List.[Entry],     // the threads it leaves running
 }
 
 // A local pointer to a place.
@@ -60,9 +74,13 @@ struct Alias {
     at: Place,
 }
 
+// A part of the global d, of what parameter param (from 0; -1: none) of the
+// function being walked points at, or of the local l or what it points at. In
+// path an index is [3], [*] for each in turn, or [] if it isn't known.
 struct Place {
     d: *mut ast.Decl,
-    param: i32,  // -1: none
+    param: i32,
+    l: *mut ast.Local,
     path: []u8,
 }
 
@@ -79,13 +97,17 @@ let mut g_starting: u.List.[bool] = u.List.[bool].{ data: unsafe(@ptr_from_int(*
 // The function being walked.
 let mut g_fn: *mut ast.Decl = unsafe(@ptr_from_int(*mut ast.Decl, 0));
 let mut g_cur: usize = 0;
-let mut g_lock: i32 = 0;
+let mut g_locks: u.List.[Place] = u.List.[Place].{ data: unsafe(@ptr_from_int(*mut Place, 0)), len: 0, cap: 0 };    // held
+let mut g_unlocks: u.List.[Place] = u.List.[Place].{ data: unsafe(@ptr_from_int(*mut Place, 0)), len: 0, cap: 0 };  // released, that it did not take
 let mut g_live: u.List.[Entry] = u.List.[Entry].{ data: unsafe(@ptr_from_int(*mut Entry, 0)), len: 0, cap: 0 };
 let mut g_alias: u.List.[Alias] = u.List.[Alias].{ data: unsafe(@ptr_from_int(*mut Alias, 0)), len: 0, cap: 0 };
 let mut g_defers: u.List.[*mut ast.Stmt] = u.List.[*mut ast.Stmt].{ data: unsafe(@ptr_from_int(*mut *mut ast.Stmt, 0)),
                                                                     len: 0, cap: 0 };
-let mut g_ends: usize = 0;      // the ends of the function met
-let mut g_end_lock: i32 = 0;    // the fewest locks held at one
+let mut g_ends: usize = 0;  // the ends of the function met
+let mut g_end_locks: u.List.[Place] = u.List.[Place].{ data: unsafe(@ptr_from_int(*mut Place, 0)), len: 0, cap: 0 };  // the fewest locks held at one
+// The variables of the loops around that count through all of an array.
+let mut g_every: u.List.[*mut ast.Local] = u.List.[*mut ast.Local].{
+    data: unsafe(@ptr_from_int(*mut *mut ast.Local, 0)), len: 0, cap: 0 };
 let mut g_polls: bool = false;  // an atomic was read
 let mut g_again: bool = false;  // in a loop's second walk
 
@@ -128,11 +150,61 @@ fn is_sync(t0: *mut ast.Type) bool {
 }
 
 fn nowhere() Place {
-    return Place.{ d: u.nil.[ast.Decl](), param: -1, path: "" };
+    return Place.{ d: u.nil.[ast.Decl](), param: -1, l: u.nil.[ast.Local](), path: "" };
 }
 
 fn found(p: *Place) bool {
-    return u.notnil(p.d) or (p.param >= 0);
+    return u.notnil(p.d) or (p.param >= 0) or u.notnil(p.l);
+}
+
+fn same_root(a: *Place, b: *Place) bool {
+    return (a.d == b.d) and (a.param == b.param) and (a.l == b.l);
+}
+
+fn same_place(a: *Place, b: *Place) bool {
+    return same_root(a, b) and u.str_eq(a.path, b.path);
+}
+
+fn add(p: *Place, path: []u8) Place {
+    let mut r = p.*;
+    r.path = u.cat2(p.path, path);
+    return r;
+}
+
+// The number of the parameter l of the function being walked, or -1.
+fn param_of(l: *mut ast.Local) i32 {
+    for i in 0..g_fn.params.len {
+        if g_fn.params.at_mut(i).local == l {
+            return @int_cast(i32, i);
+        }
+    }
+    return -1;
+}
+
+fn index_path(e0: *mut ast.Expr) []u8 {
+    let mut e = strip(e0);
+    while u.notnil(e) and (e.kind == ast.E_BUILTIN) and (ast.builtin_of(e) == ast.BI_AS) and u.notnil(e.more) and
+          (e.more.bargs.len > 0) {
+        e = strip(e.more.bargs.at_mut(e.more.bargs.len - 1).e);
+    }
+    if u.isnil(e) {
+        return "[]";
+    }
+    if e.kind == ast.E_INT {
+        return u.f1("[%s]", u.dec(@bit_cast(i64, ast.ival_of(e))));
+    }
+    if e.kind == ast.E_IDENT {
+        let l = ast.local_of(e);
+        for i in 0..g_every.len {
+            if u.notnil(l) and (g_every.get(i) == l) {
+                if g_again {
+                    return "[]";  // (the threads of earlier rounds have others)
+                }
+                return "[*]";
+            }
+        }
+    }
+    return "[]";
 }
 
 fn strip(e0: *mut ast.Expr) *mut ast.Expr {
@@ -143,7 +215,7 @@ fn strip(e0: *mut ast.Expr) *mut ast.Expr {
     return e;
 }
 
-// The global, or what a parameter points at, that e is a part of or points to.
+// The place that e is a part of or points to.
 fn place(e0: *mut ast.Expr) Place {
     let e = strip(e0);
     if u.isnil(e) {
@@ -158,13 +230,13 @@ fn place(e0: *mut ast.Expr) Place {
                     return g_alias.at(i).at;
                 }
             }
-            return nowhere();
+            return Place.{ d: u.nil.[ast.Decl](), param: -1, l: l, path: "" };
         }
     }
     if (k == ast.E_IDENT) or ((k == ast.E_FIELD) and (u.isnil(e.a) or (e.a.cat != ast.CAT_VALUE))) {
         let d = ast.decl_of(e);
         if u.notnil(d) and (d.kind == ast.D_GLOBAL) and d.is_mut and not d.is_tls and not d.extern_c {
-            return Place.{ d: d, param: -1, path: "" };
+            return Place.{ d: d, param: -1, l: u.nil.[ast.Local](), path: "" };
         }
         return nowhere();
     }
@@ -172,13 +244,22 @@ fn place(e0: *mut ast.Expr) Place {
         return place(e.a);
     }
     if (k == ast.E_INDEX) or (k == ast.E_SLICE) {
-        let mut p = place(e.a);
-        p.path = u.cat2(p.path, "[]");
-        return p;
+        let p = place(e.a);
+        if k == ast.E_INDEX {
+            return add(&p, index_path(ast.b_of(e)));
+        }
+        return add(&p, "[]");
     }
     if k == ast.E_FIELD {
         let mut p = place(e.a);
         if found(&p) {
+            if u.notnil(p.l) and (p.path.len == 0) and is_pointer(e.ty) and not is_pointer(p.l.ty) {
+                let n = param_of(p.l);
+                if n >= 0 {  // (what a struct given to the function points at)
+                    p.l = u.nil.[ast.Local]();
+                    p.param = n;
+                }
+            }
             p.path = u.f2("%s.%s", p.path, e.name);
         }
         return p;
@@ -192,29 +273,38 @@ fn place(e0: *mut ast.Expr) Place {
     return nowhere();
 }
 
-fn uses(p: *mut Place, write: bool, locked: bool, t: *mut ast.Type, sp: u.Span) void {
-    if not found(p) or is_sync(t) {
+fn uses(p: *mut Place, write: bool, t: *mut ast.Type, sp: u.Span) void {
+    let none = u.List.[Place].empty();
+    used(p, write, false, &none, t, sp);
+}
+
+fn used(p: *mut Place, write: bool, locked: bool, locks: *u.List.[Place], t: *mut ast.Type, sp: u.Span) void {
+    if not found(p) or is_sync(t) or (u.notnil(p.l) and (g_live.len == 0)) {
         return;
     }
-    let a = Acc.{ d: p.d, param: p.param, path: p.path, write: write, locked: locked or (g_lock > 0), ty: t, sp: sp };
-    if u.notnil(p.d) {
-        for i in 0..g_live.len {
-            let e = g_live.get(i);
-            let n = sum_of(e.f, true);
-            against(&a, n, e.at, false);
-        }
+    let mut a = Acc.{ at: p.*, write: write, locked: locked, locks: g_locks.copy(), ty: t, sp: sp };
+    for x in locks.items() {
+        a.locks.push(x);
+    }
+    for i in 0..g_live.len {
+        let mut e = g_live.get(i);
+        against(&a, &mut e, false);
     }
     let me = g_sums.at_mut(g_cur);
-    if not me.all {
+    if not me.all or u.notnil(p.l) {
         return;
     }
-    let mut h = u.hash_fnv(a.path) ^ (@as(u64, @int_from_ptr(a.d)) *% 0x9E37_79B9_7F4A_7C15);
-    h = (h *% 0x1000_0000_01B3) +% (@as(u64, @bit_cast(u32, a.param)) << 2);
-    if a.write {
+    let mut h = u.hash_fnv(p.path) ^ (@as(u64, @int_from_ptr(p.d)) *% 0x9E37_79B9_7F4A_7C15);
+    h = (h *% 0x1000_0000_01B3) +% (@as(u64, @bit_cast(u32, p.param)) << 2);
+    if write {
         h +%= 1;
     }
-    if a.locked {
+    if locked {
         h +%= 2;
+    }
+    for x in a.locks.items() {
+        h = (h *% 0x1000_0000_01B3) ^ u.hash_fnv(x.path) ^ @as(u64, @int_from_ptr(x.d)) ^ (
+            @as(u64, @bit_cast(u32, x.param)) << 32);
     }
     h |= 1;
     if me.have.get(h) == 0 {
@@ -223,23 +313,101 @@ fn uses(p: *mut Place, write: bool, locked: bool, t: *mut ast.Type, sp: u.Span) 
     }
 }
 
-// What f does, as a part of the function being walked: with these arguments
-// for its parameters.
-fn does(n: usize, e: *mut ast.Expr, locked: bool) void {
+// The path of one element of those that p goes through.
+fn one_of(p: []u8) []u8 {
+    let mut r: []u8 = "";
+    let mut from: usize = 0;
+    for i in 0..p.len {
+        if p[i] == '*' {
+            r = u.cat2(r, p[from..i]);
+            from = i + 1;
+        }
+    }
+    return u.cat2(r, p[from..]);
+}
+
+// What the argument x gives.
+fn arg_of(x: *mut ast.Expr) Arg {
+    let mut r = Arg.{ whole: nowhere(), parts: u.List.[Part].empty() };
+    let e = strip(x);
+    if u.isnil(e) {
+        return r;
+    }
+    if (e.kind == ast.E_STRUCT_LIT) and u.notnil(e.more) {
+        for i in 0..e.more.inits.len {
+            let v = e.more.inits.at_mut(i);
+            if u.notnil(v.value) and is_pointer(v.value.ty) {
+                r.parts.push(Part.{ name: u.cat2(".", v.name), at: place(v.value) });
+            }
+        }
+        return r;
+    }
+    r.whole = place(e);
+    r.whole.path = one_of(r.whole.path);
+    if not is_pointer(e.ty) and u.notnil(r.whole.l) {
+        r.whole = nowhere();  // (a copy)
+    }
+    return r;
+}
+
+// The part path of what a gives.
+fn given(a: *Arg, path: []u8) Place {
+    if found(&a.whole) {
+        return add(&a.whole, path);
+    }
+    for i in 0..a.parts.len {
+        let p = a.parts.at(i);
+        if u.starts(path, p.name) and
+           ((path.len == p.name.len) or (path[p.name.len] == '.') or (path[p.name.len] == '[')) and found(&p.at) {
+            return add(&p.at, path[p.name.len..]);
+        }
+    }
+    return nowhere();
+}
+
+// The place p of a function's summary, for a call or thread of it that is given
+// args.
+fn placed(p: *Place, args: *u.List.[Arg]) Place {
+    if p.param < 0 {
+        return p.*;
+    }
+    if @int_cast(usize, p.param) >= args.len {
+        return nowhere();
+    }
+    return given(args.at(@int_cast(usize, p.param)), p.path);
+}
+
+fn all_placed(ps: *u.List.[Place], args: *u.List.[Arg]) u.List.[Place] {
+    let mut r = u.List.[Place].empty();
+    for i in 0..ps.len {
+        r.push(placed(ps.at(i), args));
+    }
+    return r;
+}
+
+fn args_of(e: *mut ast.Expr, n: usize) u.List.[Arg] {
+    let mut r = u.List.[Arg].empty();
+    for i in 0..n {
+        r.push(arg_of(arg_at(e, i)));
+    }
+    return r;
+}
+
+fn one_arg(a: Arg) u.List.[Arg] {
+    let mut r = u.List.[Arg].empty();
+    r.push(a);
+    return r;
+}
+
+// What the function of summary n does, as a part of the function being walked.
+fn does(n: usize, args: *u.List.[Arg]) void {
     let mut i: usize = 0;
     while i < g_sums.at(n).acc.len {
         let a = g_sums.at(n).acc.get(i);
         i += 1;
-        let mut p = Place.{ d: a.d, param: -1, path: a.path };
-        if a.param >= 0 {
-            let x = arg_at(e, @int_cast(usize, a.param));
-            if u.isnil(x) {
-                continue;
-            }
-            p = place(x);
-            p.path = u.cat2(p.path, a.path);
-        }
-        uses(&mut p, a.write, locked or a.locked, a.ty, a.sp);
+        let mut p = placed(&a.at, args);
+        let locks = all_placed(&a.locks, args);
+        used(&mut p, a.write, a.locked, &locks, a.ty, a.sp);
     }
 }
 
@@ -258,40 +426,96 @@ fn arg_at(e: *mut ast.Expr, i: usize) *mut ast.Expr {
     return args.get(i - first);
 }
 
-// Whether the parts a and b of one thing overlap.
-fn overlap(a: []u8, b: []u8) bool {
-    let n = @min(a.len, b.len);
-    if not u.str_eq(a[..n], b[..n]) {
-        return false;
+const APART: i32 = 0;
+const SAME: i32 = 1;
+const EACH: i32 = 2;  // elements that may be each thread's own
+
+// How the parts a and b of one thing overlap.
+fn overlap(a: []u8, b: []u8) i32 {
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    let mut r = SAME;
+    while (i < a.len) and (j < b.len) {
+        let mut x = i + 1;
+        while (x < a.len) and (a[x] != '.') and (a[x] != '[') {
+            x += 1;
+        }
+        let mut y = j + 1;
+        while (y < b.len) and (b[y] != '.') and (b[y] != '[') {
+            y += 1;
+        }
+        let p = a[i..x];
+        let q = b[j..y];
+        i = x;
+        j = y;
+        if (p[0] == '[') and (q[0] == '[') {
+            if u.str_eq(p, "[*]") or u.str_eq(q, "[*]") {
+                continue;
+            }
+            if u.str_eq(p, "[]") or u.str_eq(q, "[]") {
+                r = EACH;
+                continue;
+            }
+        }
+        if not u.str_eq(p, q) {
+            return APART;
+        }
     }
-    if a.len == b.len {
-        return true;
-    }
-    let mut c: u8 = 0;
-    if a.len > n {
-        c = a[n];
-    } else {
-        c = b[n];
-    }
-    return (c == '.') or (c == '[');
+    return r;
 }
 
-// a, against what the function of summary n does at the same time.
-fn against(a: *Acc, n: usize, at: u.Span, handler: bool) void {
+fn is_locked(a: *Acc) bool {
+    return a.locked or (a.locks.len > 0);
+}
+
+fn exact(p: *Place) bool {
+    return found(p) and not u.contains(p.path, "[]") and not u.contains(p.path, "[*]");
+}
+
+// Whether a lock is held at both a and b, or may be.
+fn share_lock(a: *Acc, b: *Acc) bool {
+    if not is_locked(a) or not is_locked(b) {
+        return false;
+    }
+    if a.locked or b.locked {
+        return true;
+    }
+    for i in 0..a.locks.len {
+        for j in 0..b.locks.len {
+            let x = a.locks.at(i);
+            let y = b.locks.at(j);
+            if not exact(x) or not exact(y) or same_place(x, y) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// a, against what the thread or handler o does at the same time.
+fn against(a: *Acc, o: *mut Entry, handler: bool) void {
+    let args = one_arg(o.arg);
+    let n = sum_of(o.f, true);
     let mut i: usize = 0;
     while i < g_sums.at(n).acc.len {
-        let b = g_sums.at(n).acc.get(i);
+        let mut b = g_sums.at(n).acc.get(i);
         i += 1;
-        if (a.d != b.d) or (not a.write and not b.write) or (a.locked and b.locked) or not overlap(a.path, b.path) {
+        if (not a.write and not b.write) or (a.at.d != b.at.d) {
             continue;
         }
-        if u.isnil(a.d) and (not handler or (a.param != 0) or (b.param != 0)) {
+        b.at = placed(&b.at, &args);
+        if not found(&b.at) or not same_root(&a.at, &b.at) {
             continue;
         }
-        if not handler and u.contains(a.path, "[]") and u.contains(b.path, "[]") {
-            continue;  // (each thread may have its own elements)
+        let how = overlap(a.at.path, b.at.path);
+        if (how == APART) or ((how == EACH) and not handler) {
+            continue;
         }
-        race(a, &b, at, handler);
+        b.locks = all_placed(&b.locks, &args);
+        if share_lock(a, &b) {
+            continue;
+        }
+        race(a, &b, o.at, handler);
         return;
     }
 }
@@ -300,13 +524,14 @@ fn race(a: *Acc, b: *Acc, at: u.Span, handler: bool) void {
     // the one to report: not under a lock, a write if it can be
     let mut x = a.*;
     let mut y = b.*;
-    if x.locked or (not x.write and y.write and not y.locked) {
+    if (is_locked(&x) and not is_locked(&y)) or (not x.write and y.write and (is_locked(&x) or not is_locked(&y))) {
         x = b.*;
         y = a.*;
     }
     for i in 0..g_reported.len {
         let r = g_reported.at(i);
-        if (r.d == x.d) and (u.notnil(x.d) or (r.sp.file == x.sp.file)) and overlap(r.path, x.path) {
+        if same_root(&r.at, &x.at) and (u.notnil(x.at.d) or (r.sp.file == x.sp.file)) and
+           (overlap(r.at.path, x.at.path) != APART) {
             return;
         }
     }
@@ -314,19 +539,28 @@ fn race(a: *Acc, b: *Acc, at: u.Span, handler: bool) void {
         return;
     }
     g_reported.push(x);
-    let mut what = u.f1("the handlers' context%s", x.path);
-    if u.notnil(x.d) {
-        what = u.f2("the global '%s%s'", x.d.name, x.path);
+    let mut what = u.f1("the handlers' context%s", x.at.path);
+    if u.notnil(x.at.d) {
+        what = u.f2("the global '%s%s'", x.at.d.name, x.at.path);
+    } else if u.notnil(x.at.l) {
+        what = u.f2("'%s%s'", x.at.l.name, x.at.path);
+    } else if not handler {
+        what = u.f2("'%s%s'", g_fn.params.at(@int_cast(usize, x.at.param)).name, x.at.path);
     }
     let mut verb: []u8 = "read";
     if x.write {
         verb = "written";
     }
-    let msg = u.f2("%s is %s here with no lock held, while another thread may use it", what, verb);
+    let mut msg = u.f2("%s is %s here with no lock held, while another thread may use it", what, verb);
+    let other = is_locked(&x);  // (then both are)
+    if other {
+        msg = u.f2("%s is %s here, while another thread may use it with another lock held", what, verb);
+    }
     let mut d = u.nil.[dg.Diag]();
-    // (a torn number is a number; a torn slice reaches anywhere)
-    if (sema.holds_pointer(x.ty, 0) or sema.holds_pointer(y.ty, 0)) and not sema.g_allow_unmarked and
-       not modl.is_library_module(g_fn.module) {
+    // (a torn number is a number; a torn slice reaches anywhere. What a thread
+    // was given a pointer to took `unsafe`, so that is a warning)
+    if (u.notnil(x.at.d) or handler) and (sema.holds_pointer(x.ty, 0) or sema.holds_pointer(y.ty, 0)) and
+       not sema.g_allow_unmarked and not modl.is_library_module(g_fn.module) {
         d = dg.err(x.sp, "E0715", msg);
     } else if g_warn {
         d = dg.warning(x.sp, "W0715", msg);
@@ -345,46 +579,101 @@ fn race(a: *Acc, b: *Acc, at: u.Span, handler: bool) void {
     } else {
         dg.note(d, at, "the thread is started here");
     }
+    if other {
+        dg.note(d, x.sp, "hold one Mutex that is the same for both; `unsafe(...)` if something else keeps them apart");
+        return;
+    }
     dg.note(d, x.sp,
             "hold a std/sync Mutex for both, use atomics (std/sync Atomic), or make it `threadlocal`; `unsafe(...)` if something else keeps them apart");
 }
 
 let mut g_warn: bool = false;
 
-// A thread that runs e's function starts at sp.
-fn starts(f: *mut ast.Decl, sp: u.Span, twice: bool) void {
+// What the function of o does, each held against what `with` does.
+fn both(o: *mut Entry, with: *mut Entry, handler: bool) void {
+    let args = one_arg(o.arg);
+    let n = sum_of(o.f, true);
+    let mut i: usize = 0;
+    while i < g_sums.at(n).acc.len {
+        let mut a = g_sums.at(n).acc.get(i);
+        i += 1;
+        a.at = placed(&a.at, &args);
+        if found(&a.at) {
+            a.locks = all_placed(&a.locks, &args);
+            against(&a, with, handler);
+        }
+    }
+}
+
+// A thread that runs f, given arg, starts at sp.
+fn starts(f: *mut ast.Decl, arg: *mut ast.Expr, sp: u.Span, twice: bool) void {
     if not mine(f) or f.is_unsafe {
         return;
     }
-    let n = sum_of(f, true);
-    let mut i: usize = 0;
+    let mut me = Entry.{ f: f, at: sp, arg: arg_of(arg) };
     if twice {
-        while i < g_sums.at(n).acc.len {
-            let a = g_sums.at(n).acc.get(i);
-            i += 1;
-            against(&a, n, sp, false);
-        }
-        return;  // (parallel_for: they are done when it returns)
+        both(&mut me, &mut me, false);  // (parallel_for: they are done when it returns)
+        return;
     }
-    for j in 0..g_live.len {
-        let m = sum_of(g_live.at_mut(j).f, true);
-        i = 0;
-        while i < g_sums.at(n).acc.len {
-            let a = g_sums.at(n).acc.get(i);
-            i += 1;
-            against(&a, m, sp, false);
+    let mut i: usize = 0;
+    while i < g_live.len {
+        let mut o = g_live.get(i);
+        both(&mut me, &mut o, false);
+        i += 1;
+    }
+    running(me);
+}
+
+fn same_arg(a: *Arg, b: *Arg) bool {
+    if not same_place(&a.whole, &b.whole) or (a.parts.len != b.parts.len) {
+        return false;
+    }
+    for i in 0..a.parts.len {
+        if not same_place(&a.parts.at(i).at, &b.parts.at(i).at) {
+            return false;
         }
     }
-    running(Entry.{ f: f, at: sp });
+    return true;
 }
 
 fn running(e: Entry) void {
     for j in 0..g_live.len {
-        if g_live.at(j).f == e.f {
+        if (g_live.at(j).f == e.f) and same_arg(&g_live.at(j).arg, &e.arg) {
             return;
         }
     }
     g_live.push(e);
+}
+
+// The local l has another value: what the threads have been given is no longer
+// what it names.
+fn forget(l: *mut ast.Local) void {
+    if u.isnil(l) {
+        return;
+    }
+    for i in 0..g_live.len {
+        let mut e = g_live.get(i);
+        if e.arg.whole.l == l {
+            e.arg.whole = nowhere();
+        }
+        let mut parts = u.List.[Part].empty();
+        for p in e.arg.parts.items() {
+            if p.at.l != l {
+                parts.push(p);
+            }
+        }
+        e.arg.parts = parts;
+        g_live.set(i, e);
+    }
+    let mut n: usize = 0;
+    for i in 0..g_alias.len {
+        let a = g_alias.get(i);
+        if (a.l != l) and (a.at.l != l) {
+            g_alias.set(n, a);
+            n += 1;
+        }
+    }
+    g_alias.len = n;
 }
 
 fn handles(f: *mut ast.Decl, sp: u.Span) void {
@@ -396,20 +685,17 @@ fn handles(f: *mut ast.Decl, sp: u.Span) void {
             return;
         }
     }
-    g_handlers.push(Entry.{ f: f, at: sp });
-    let n = sum_of(f, true);
+    // (the context, which is the first parameter of each)
+    let context = Place.{ d: u.nil.[ast.Decl](), param: 0, l: u.nil.[ast.Local](), path: "" };
+    let mut me = Entry.{ f: f, at: sp, arg: Arg.{ whole: context, parts: u.List.[Part].empty() } };
+    g_handlers.push(me);
     for j in 0..g_handlers.len {
-        let o = g_handlers.get(j);
-        let same = (o.f.param_types.len > 0) and (f.param_types.len > 0) and (o.f.param_types[0] == f.param_types[0]);
-        let m = sum_of(o.f, true);
-        let mut i: usize = 0;
-        while i < g_sums.at(n).acc.len {
-            let a = g_sums.at(n).acc.get(i);
-            i += 1;
-            if u.notnil(a.d) or same {
-                against(&a, m, sp, true);
-            }
+        let mut o = g_handlers.get(j);
+        o.at = sp;
+        if (o.f.param_types.len == 0) or (f.param_types.len == 0) or (o.f.param_types[0] != f.param_types[0]) {
+            o.arg.whole = nowhere();
         }
+        both(&mut me, &mut o, true);
     }
 }
 
@@ -432,7 +718,9 @@ fn is_pointer(t: *mut ast.Type) bool {
 
 fn call(e: *mut ast.Expr) void {
     let f = org.callee(e);
-    let own = mine(f);
+    // (what starts and holds threads is known, in its own module's tests too)
+    let own = mine(f) and not in_file(f, "/sync.ax") and not in_file(f, "/thread.ax") and
+              not in_file(f, "/thread/pool.ax");
     let args = ast.args_of(e);
     let mut n = args.len;
     if org.has_receiver(e) {
@@ -461,7 +749,10 @@ fn call(e: *mut ast.Expr) void {
         if is_pointer(t) {
             t = t.elem;
         }
-        uses(&mut p, pt.is_mut, false, t, a.span);
+        if u.notnil(f) and (in_file(f, "/thread.ax") or in_file(f, "/thread/pool.ax")) {
+            continue;
+        }
+        uses(&mut p, pt.is_mut, t, a.span);
     }
     if u.isnil(f) {
         return;
@@ -475,21 +766,33 @@ fn call(e: *mut ast.Expr) void {
         if not g_sums.at(s).done {
             return;  // (it calls itself)
         }
-        does(s, e, false);
-        g_lock += g_sums.at(s).lock;
-        for x in g_sums.at(s).live.items() {
+        let given_args = args_of(e, n);
+        does(s, &given_args);
+        for x in all_placed(&g_sums.at(s).unlocks, &given_args).items() {
+            unlock(x);
+        }
+        for x in all_placed(&g_sums.at(s).locks, &given_args).items() {
+            g_locks.push(x);
+        }
+        for x0 in g_sums.at(s).live.items() {
+            let mut x = x0;
+            x.arg.whole = left(&x0.arg.whole, &given_args);
+            x.arg.parts = u.List.[Part].empty();
+            for p in x0.arg.parts.items() {
+                x.arg.parts.push(Part.{ name: p.name, at: left(&p.at, &given_args) });
+            }
             running(x);
         }
         return;
     }
     if in_file(f, "/sync.ax") {
-        synchronizes(f, args);
+        synchronizes(f, e, args);
         return;
     }
     if in_file(f, "/thread.ax") {
         if u.str_eq(f.name, "spawn") or u.str_eq(f.name, "parallel_for") {
             for a in args.items() {
-                starts(fn_value(a), e.span, f.name.len > 5);
+                starts(fn_value(a), args.get(args.len - 1), e.span, f.name.len > 5);
             }
         } else if u.str_eq(f.name, "join") or u.str_eq(f.name, "wait_all") {
             g_live.len = 0;
@@ -501,7 +804,7 @@ fn call(e: *mut ast.Expr) void {
     if in_file(f, "/thread/pool.ax") {
         if u.str_eq(f.name, "submit") or u.str_eq(f.name, "run") {
             for a in args.items() {
-                starts(fn_value(a), e.span, false);
+                starts(fn_value(a), args.get(args.len - 1), e.span, false);
             }
         } else if u.str_eq(f.name, "done") {
             g_polls = true;
@@ -517,13 +820,40 @@ fn call(e: *mut ast.Expr) void {
     }
 }
 
-// A call of a function of std/sync.
-fn synchronizes(f: *mut ast.Decl, args: u.List.[*mut ast.Expr]) void {
+// The place p of a thread that a function left running, in its caller.
+fn left(p: *Place, args: *u.List.[Arg]) Place {
+    if u.notnil(p.l) {
+        return nowhere();
+    }
+    return placed(p, args);
+}
+
+fn unlock(p: Place) void {
+    let mut i = g_locks.len;
+    while i > 0 {
+        i -= 1;
+        if same_place(g_locks.at(i), &p) or ((i == 0) and not exact(&p)) {
+            for j in i + 1..g_locks.len {
+                g_locks.set(j - 1, g_locks.get(j));
+            }
+            g_locks.len -= 1;
+            return;
+        }
+    }
+    g_unlocks.push(p);
+}
+
+// The call e of the function f of std/sync.
+fn synchronizes(f: *mut ast.Decl, e: *mut ast.Expr, args: u.List.[*mut ast.Expr]) void {
     let n = f.name;
+    let mut of = nowhere();
+    if org.has_receiver(e) {
+        of = place(org.receiver(e));
+    }
     if u.ends(n, "unlock") {
-        g_lock -= 1;
+        unlock(of);
     } else if u.ends(n, "lock") {
-        g_lock += 1;
+        g_locks.push(of);
     } else if u.str_eq(n, "call") {
         // (Once: what it did is done, and seen, after it)
         for a in args.items() {
@@ -534,14 +864,15 @@ fn synchronizes(f: *mut ast.Decl, args: u.List.[*mut ast.Expr]) void {
                 while i < g_sums.at(s).acc.len {
                     let x = g_sums.at(s).acc.get(i);
                     i += 1;
-                    if u.notnil(x.d) {
-                        let mut p = Place.{ d: x.d, param: -1, path: x.path };
-                        uses(&mut p, x.write, true, x.ty, x.sp);
+                    if u.notnil(x.at.d) {
+                        let mut p = x.at;
+                        let none = u.List.[Place].empty();
+                        used(&mut p, x.write, true, &none, x.ty, x.sp);
                     }
                 }
             }
         }
-        g_lock += 1;
+        g_locks.push(nowhere());
     } else if u.str_eq(n, "load") {
         g_polls = true;
     } else if (u.starts(n, "wait") or u.str_eq(n, "recv") or u.str_eq(n, "acquire")) and u.notnil(f.owner) and
@@ -587,8 +918,8 @@ fn ex(e: *mut ast.Expr) void {
         if found(&p) {
             inner(e);
             // (a pointer that stands for the place isn't a use of it)
-            if (k != ast.E_IDENT) or u.isnil(ast.local_of(e)) {
-                uses(&mut p, false, false, e.ty, e.span);
+            if (k != ast.E_IDENT) or u.isnil(ast.local_of(e)) or not is_pointer(ast.local_of(e).ty) {
+                uses(&mut p, false, e.ty, e.span);
             }
             return;
         }
@@ -674,37 +1005,65 @@ fn run_defers(first: usize) void {
 
 // The function may end here.
 fn ends() void {
-    let lock = g_lock;
+    let locks = g_locks.copy();
+    let unlocks = g_unlocks.copy();
     let live = g_live.copy();
     run_defers(0);
-    if (g_ends == 0) or (g_lock < g_end_lock) {
-        g_end_lock = g_lock;
+    if (g_ends == 0) or (g_locks.len < g_end_locks.len) {
+        g_end_locks = g_locks.copy();
     }
+    g_sums.at_mut(g_cur).unlocks = g_unlocks.copy();
     g_ends += 1;
     g_sums.at_mut(g_cur).live = g_live.copy();  // (the last end: those before are mostly failures)
-    g_lock = lock;
+    g_locks = locks;
+    g_unlocks = unlocks;
     g_live = live;
 }
 
 struct State {
     some: bool,
-    lock: i32,
+    locks: u.List.[Place],
+    unlocks: u.List.[Place],
     live: u.List.[Entry],
+}
+
+let mut g_waited: bool = false;  // a branch of the statement waited for the threads
+
+// After the branches of s. One on an optional that waits for the thread in it
+// leaves none: where it has none, there is none.
+fn waited_for(s: *mut ast.Stmt) void {
+    if not g_waited or u.isnil(s.e) or u.isnil(s.e.ty) {
+        return;
+    }
+    let mut t = s.e.ty;
+    if t.kind == ast.TY_PTR {
+        t = t.elem;
+    }
+    if t.kind == ast.TY_OPT {
+        g_live.len = 0;
+    }
 }
 
 // The body of a branch, from the state before: joined to acc if it goes on.
 fn branch(acc: *mut State, before: *State, s: *mut ast.Stmt) void {
-    g_lock = before.lock;
+    g_locks = before.locks.copy();
+    g_unlocks = before.unlocks.copy();
     g_live = before.live.copy();
+    let every = g_every;
+    g_every = u.List.[*mut ast.Local].empty();  // (it may choose some of them)
     stmt(s);
+    g_waited = g_waited or (g_live.len < before.live.len);
     if u.notnil(s) and s.diverges {
         return;
     }
+    g_every = every;
     if not acc.some {
-        acc.* = State.{ some: true, lock: g_lock, live: g_live.copy() };
+        acc.* = now(true);
         return;
     }
-    acc.lock = @min(acc.lock, g_lock);
+    if g_locks.len < acc.locks.len {
+        acc.locks = g_locks.copy();
+    }
     if g_live.len > acc.live.len {
         acc.live = g_live.copy();
     }
@@ -712,13 +1071,43 @@ fn branch(acc: *mut State, before: *State, s: *mut ast.Stmt) void {
 
 fn settle(acc: *State) void {
     if acc.some {
-        g_lock = acc.lock;
+        g_locks = acc.locks.copy();
+        g_unlocks = acc.unlocks.copy();
         g_live = acc.live.copy();
     }
 }
 
 fn now(some: bool) State {
-    return State.{ some: some, lock: g_lock, live: g_live.copy() };
+    return State.{ some: some, locks: g_locks.copy(), unlocks: g_unlocks.copy(), live: g_live.copy() };
+}
+
+// Whether e is a number that is the same for every thread.
+fn is_fixed(e0: *mut ast.Expr) bool {
+    let mut e = strip(e0);
+    if u.notnil(e) and (e.kind == ast.E_BUILTIN) and (ast.builtin_of(e) == ast.BI_AS) and u.notnil(e.more) and
+       (e.more.bargs.len > 0) {
+        e = strip(e.more.bargs.at_mut(e.more.bargs.len - 1).e);
+    }
+    if u.isnil(e) {
+        return false;
+    }
+    if e.kind == ast.E_INT {
+        return true;
+    }
+    if e.kind == ast.E_IDENT {
+        let d = ast.decl_of(e);
+        return u.isnil(ast.local_of(e)) and u.notnil(d) and (d.kind == ast.D_CONST);
+    }
+    if (e.kind == ast.E_FIELD) and u.str_eq(e.name, "len") {
+        let p = place(e.a);
+        return u.notnil(p.d);
+    }
+    return false;
+}
+
+// Whether the loop s counts from a number to one, not of the thread's choice.
+fn counts_all(s: *mut ast.Stmt) bool {
+    return u.notnil(s.e2) and is_fixed(s.e) and is_fixed(s.e2);
 }
 
 fn stmt(s: *mut ast.Stmt) void {
@@ -754,6 +1143,7 @@ fn stmt(s: *mut ast.Stmt) void {
         return;
     }
     if k == ast.S_LET {
+        forget(s.local);
         if u.notnil(s.local) and is_pointer(s.local.ty) {
             let mut p = place(s.e);
             if found(&p) {
@@ -768,27 +1158,37 @@ fn stmt(s: *mut ast.Stmt) void {
     if k == ast.S_ASSIGN {
         let mut p = place(s.e);
         ex(s.e2);
-        if found(&p) and ((s.e.kind != ast.E_IDENT) or u.isnil(ast.local_of(s.e))) {
+        let l = ast.local_of(strip(s.e));
+        if (s.e.kind == ast.E_IDENT) and u.notnil(l) and is_pointer(l.ty) {
+            forget(l);
+        } else if found(&p) {
             inner(s.e);
-            uses(&mut p, true, false, s.e.ty, s.e.span);
+            uses(&mut p, true, s.e.ty, s.e.span);
         } else {
             ex(s.e);
         }
         return;
     }
+    forget(s.local);  // (it is bound anew)
     if k == ast.S_IF {
         ex(s.e);
         let before = now(true);
         let mut acc = now(false);
+        let waited = g_waited;
+        g_waited = false;
         branch(&mut acc, &before, s.body);
         branch(&mut acc, &before, s.els);
         settle(&acc);
+        waited_for(s);
+        g_waited = waited;
         return;
     }
     if k == ast.S_MATCH {
         ex(s.e);
         let before = now(true);
         let mut acc = now(false);
+        let waited = g_waited;
+        g_waited = false;
         if u.notnil(s.more) {
             for i in 0..s.more.arms.len {
                 if not s.more.arms.at(i).alt {
@@ -797,6 +1197,8 @@ fn stmt(s: *mut ast.Stmt) void {
             }
         }
         settle(&acc);
+        waited_for(s);
+        g_waited = waited;
         return;
     }
     if (k == ast.S_WHILE) or (k == ast.S_LOOP) or (k == ast.S_FOR) {
@@ -805,15 +1207,22 @@ fn stmt(s: *mut ast.Stmt) void {
         ex(s.e);
         ex(s.e2);
         let before = now(true);
+        let every = g_every.copy();
+        if (k == ast.S_FOR) and u.notnil(s.local) and counts_all(s) {
+            g_every.push(s.local);
+        }
         stmt(s.body);
         // (a thread started in it runs beside its next round)
         if (g_live.len > before.live.len) and not g_again {
             g_again = true;
-            g_lock = before.lock;
+            g_locks = before.locks.copy();
+            forget(s.local);
             stmt(s.body);
             g_again = false;
         }
-        g_lock = before.lock;
+        g_every = every;
+        g_locks = before.locks.copy();
+        g_unlocks = before.unlocks.copy();
         if g_polls {
             g_live.len = 0;  // (it waited for them)
         }
@@ -841,32 +1250,37 @@ fn sum_of(f: *mut ast.Decl, all: bool) usize {
     }
     let n = g_sums.len;
     g_sum_at.put(key, @as(u64, n) + 1);
-    g_sums.push(Sum.{ f: f, all: all, done: false, acc: u.List.[Acc].empty(), have: u.U64Map.empty(), lock: 0,
-                      live: u.List.[Entry].empty() });
+    g_sums.push(Sum.{ f: f, all: all, done: false, acc: u.List.[Acc].empty(), have: u.U64Map.empty(),
+                      locks: u.List.[Place].empty(), unlocks: u.List.[Place].empty(), live: u.List.[Entry].empty() });
     let was_fn = g_fn;
     let was_cur = g_cur;
-    let was_lock = g_lock;
+    let was_locks = g_locks;
+    let was_unlocks = g_unlocks;
+    let was_every = g_every;
     let was_live = g_live;
     let was_alias = g_alias;
     let was_defers = g_defers;
     let was_ends = g_ends;
-    let was_end_lock = g_end_lock;
+    let was_end_locks = g_end_locks;
     let was_polls = g_polls;
     let was_again = g_again;
     g_fn = f;
     g_cur = n;
-    g_lock = 0;
+    g_locks = u.List.[Place].empty();
+    g_unlocks = u.List.[Place].empty();
+    g_every = u.List.[*mut ast.Local].empty();
     g_live = u.List.[Entry].empty();
     g_alias = u.List.[Alias].empty();
     g_defers = u.List.[*mut ast.Stmt].empty();
     g_ends = 0;
-    g_end_lock = 0;
+    g_end_locks = u.List.[Place].empty();
     g_polls = false;
     g_again = false;
     for i in 0..f.params.len {
         let l = f.params.at_mut(i).local;
         if u.notnil(l) and is_pointer(l.ty) {
-            g_alias.push(Alias.{ l: l, at: Place.{ d: u.nil.[ast.Decl](), param: @int_cast(i32, i), path: "" } });
+            g_alias.push(Alias.{ l: l, at: Place.{ d: u.nil.[ast.Decl](), param: @int_cast(i32, i),
+                                                   l: u.nil.[ast.Local](), path: "" } });
         }
     }
     stmt(f.body);
@@ -874,16 +1288,18 @@ fn sum_of(f: *mut ast.Decl, all: bool) usize {
         ends();
     }
     let s = g_sums.at_mut(n);
-    s.lock = g_end_lock;
+    s.locks = g_end_locks;
     s.done = true;
     g_fn = was_fn;
     g_cur = was_cur;
-    g_lock = was_lock;
+    g_locks = was_locks;
+    g_unlocks = was_unlocks;
+    g_every = was_every;
     g_live = was_live;
     g_alias = was_alias;
     g_defers = was_defers;
     g_ends = was_ends;
-    g_end_lock = was_end_lock;
+    g_end_locks = was_end_locks;
     g_polls = was_polls;
     g_again = was_again;
     return n;

@@ -15,6 +15,14 @@
 - A pointer given to a function beside what it points into, as in `f(&mut v, v.get_ptr(0))`,
   is that error if `f` may use it after it moves the memory. `s.push_str(s.bytes())` and
   `v.extend(v.items())` are still right: they allow for it.
+- Elements of a container whose own memory was freed are followed, all of them
+  (`for x in v.items() { unsafe(mem.free(x)); } v.get(0)[0]`) or one
+  (`unsafe(mem.free(xs[i])); xs[i][0]`). So are a copy of a field
+  (`let d = b.data; b.grow()!; d[0]`), calls of function values, and a global that another
+  function left pointing into a global whose memory is then freed.
+- Fixed: a function that makes an object of a pointer it is given and frees the object, as
+  `Pool.run` does when it fails, was taken to free what the pointer is of, so that a later use
+  was wrongly `E0711`.
 - To update a program, take the pointer again after the change or stop using it. Where the
   memory is still there, write `unsafe(...)` around the use or the value stored.
 - `E0710` and `E0711` now see through calls of a function given as a generic argument
