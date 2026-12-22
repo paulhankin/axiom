@@ -2260,7 +2260,7 @@ await section('axiom test', {
     if (where(true) !== at('// marked')) return `marked: ${where(true)}, expected ${at('// marked')}`;
     if (mine.unsafe_functions !== 1) return `${mine.unsafe_functions} unsafe functions`;
     const kinds = [...new Set(mine.sites.map((s) => s.kind))].sort().join(' ');
-    if (kinds !== 'builtin extern thread uninit unsafe-fn') return `kinds: ${kinds}`;
+    if (kinds !== 'builtin extern move thread uninit unsafe-fn') return `kinds: ${kinds}`;
     const all = JSON.parse(audit(['--format=agent-json', '--all']).stdout).packages.find((p) => p.name === 'std');
     if (all.sites.length !== all.marked + all.unmarked) return `--all lists ${all.sites.length} of std's`;
     const h = audit([]);
@@ -2848,7 +2848,7 @@ await section('', {
       '    let b = mem.alloc.[u8](100) catch return 1;',
       '    b[99] = 7;',
       '    let v = b[99];',
-      '    mem.free(b);',
+      '    unsafe(mem.free(b));',
       '    return @as(i32, v) - 7;',
       '}', ''].join('\n'));
     const out = path.join(tmp, 'stdcopy-prog' + (native ? '' : '.wasm'));

@@ -338,7 +338,7 @@ export fn main() i32 {
     // Memory comes from the one global allocator, by an explicit call, and
     // goes back with mem.free; `defer` runs that call when the block ends.
     let buf = mem.alloc.[f64](4) catch return 1;
-    defer mem.free(buf);
+    defer unsafe(mem.free(buf));
     for i in 0..buf.len {
         buf[i] = @float_from_int(f64, i) / 2.0;
     }
@@ -364,7 +364,7 @@ export fn main() i32 {
 ```
 
 No construct allocates. Memory comes from `std/mem`, the one global allocator, through
-calls you can see, and goes back with `mem.free`; `defer mem.free(buf)` is the idiom.
+calls you can see, and goes back with `mem.free`; `defer unsafe(mem.free(buf))` is the idiom.
 The collections (`std/collections`: `vec`, `map`, `set`, `deque`, …) are built on it
 and own what they allocate until `deinit`. A `Map` takes its hash and equality
 functions as generic arguments, because the language has no traits to find them by.

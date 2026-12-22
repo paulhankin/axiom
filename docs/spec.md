@@ -1423,7 +1423,7 @@ function fails partway:
 ```axiom
 fn make() !*Pair {
     let p = mem.alloc.[Pair](1)!;
-    errdefer mem.free(p);          // only if the next line fails
+    errdefer unsafe(mem.free(p));          // only if the next line fails
     p[0].buf = mem.alloc.[u8](64)!;
     return &p[0];
 }
@@ -1964,17 +1964,18 @@ The compiler holds a program to both as far as it can tell:
 - A local slice or pointer used after the memory it points into was freed, or may have
   moved, is an error (`E0711`). It was given to a function that frees it (`mem.free`, or one
   that calls it), or another local was, that it was copied or sliced from or that was copied
-  or sliced from it (`let b = a[1..]; mem.free(a); b[0]`), or it came from a container that
+  or sliced from it (`let b = a[1..]; unsafe(mem.free(a)); b[0]`), or it came from a container that
   has since been given to a function that frees or moves the memory of the same field (`let
   xs = v.items(); v.push(x)!; xs[0]`), in a loop's earlier iteration too. What the functions
   called do is worked out as for `E0710`. A function that only may do it counts, so there
   are errors where nothing moved: `unsafe` around the use, or around the value where the
-  pointer is taken, allows them. A field of a local is followed as a local is, until
-  something may have written it (`mem.free(b.bytes); b.bytes[0]`). What a `defer`
-  does counts at the end of its scope and at each `return`: `defer mem.free(a); return a;` is
+  pointer is taken, allows them. The `unsafe` in `unsafe(mem.free(p))` is for the release
+  alone: that `p` was freed already is still the error there. A field of a local is followed as a local is, until
+  something may have written it (`unsafe(mem.free(b.bytes)); b.bytes[0]`). What a `defer`
+  does counts at the end of its scope and at each `return`: `defer unsafe(mem.free(a)); return a;` is
   the error.
 - A pointer that was stored is followed to where it is: a field of a local, a container
-  that a function put it in (`v.push(b)!; mem.free(b); v.get(0)[0]`), or a global, within the
+  that a function put it in (`v.push(b)!; unsafe(mem.free(b)); v.get(0)[0]`), or a global, within the
   function that stored it. The error is where it is read again, or where the container is
   given to a function that reads through what it holds. Freeing one element that was taken
   out of a container says nothing about the others, and a function that may change a
@@ -2086,7 +2087,7 @@ ordinary call:
 
 ```axiom
 let buf = mem.alloc.[u32](1024)!;   // []mut u32
-defer mem.free(buf);                 // T deduced from the argument
+defer unsafe(mem.free(buf));                 // T deduced from the argument
 ```
 
 The allocator takes memory from the system with `@memory_grow` and can give it back with
@@ -2347,7 +2348,7 @@ These operations need `unsafe`:
   such elements. Plain numbers are integers, floats and vectors, and arrays and structs of
   them; a type parameter is not known to be one;
 - `@memory_discard`, which drops the contents of memory that may be in use;
-- `mem.alloc`, `mem.alloc_aligned`, `mem.new` and `mem.realloc` for a type that is not
+- `mem.alloc`, `mem.alloc_aligned` and `mem.new` for a type that is not
   plain numbers (or `bool`s), as their memory has unspecified contents, which could be
   forged pointers. `mem.alloc_zeroed`, `mem.alloc_zeroed_aligned`, `mem.new_zeroed` and
   `mem.create` don't;
@@ -2358,7 +2359,8 @@ These operations need `unsafe`:
   a slice, and `thread.parallel_for`, as nothing checks that what is shared outlives the
   thread, or that the threads don't race for a pointer or a slice (§12.8.2). Plain values,
   copied to the thread, need no mark;
-- calling an `unsafe fn`, or taking it as a value or a generic argument.
+- calling an `unsafe fn`, or taking it as a value or a generic argument: `mem.free`,
+  `mem.realloc` and `mem.destroy`, say (§15.1).
 
 They have it in either form:
 
@@ -2846,8 +2848,8 @@ Only the parts that the language semantics depend on are specified here.
 ```axiom
 pub fn alloc[T](n: usize) ![]mut T          // contents unspecified
 pub fn alloc_zeroed[T](n: usize) ![]mut T   // every byte 0
-pub fn free[T](s: []mut T) void
-pub fn realloc[T](s: []mut T, n: usize) ![]mut T
+pub unsafe fn free[T](s: []mut T) void
+pub unsafe fn realloc[T](s: []mut T, n: usize) ![]mut T
 pub fn dup[T](s: []T) ![]mut T
 pub fn alloc_aligned[T](n: usize, align: usize) ![]mut T          // at a multiple of align
 pub fn alloc_zeroed_aligned[T](n: usize, align: usize) ![]mut T
@@ -2855,11 +2857,13 @@ pub fn dup_aligned[T](s: []T, align: usize) ![]mut T
 pub fn new[T]() !*mut T                    // one value, contents unspecified
 pub fn new_zeroed[T]() !*mut T             // one value, every byte 0
 pub fn create[T](v: T) !*mut T             // one value, initialized to v
-pub fn destroy[T](p: *mut T) void          // frees a value from new, new_zeroed or create
+pub unsafe fn destroy[T](p: *mut T) void   // frees a value from new, new_zeroed or create
 pub fn alloc_bytes(size: usize) usize        // 0 if there is no memory (or size is 0)
 pub fn alloc_aligned_bytes(size: usize, align: usize) usize
-pub fn free_bytes(p: usize, size: usize) void
-pub fn realloc_bytes(p: usize, old: usize, size: usize) usize
+pub unsafe fn free_bytes(p: usize, size: usize) void
+pub unsafe fn realloc_bytes(p: usize, old: usize, size: usize) usize
+pub nocopy struct Box[T] { ... }             // one value, freed by its deinit
+pub nocopy struct Buf[T] { ... }             // a slice, freed by its deinit
 pub fn in_use() usize                        // bytes allocated and not freed
 pub fn stats() Stats                         // counters: bytes in use, mapped, retained, ...
 pub fn enable_threads() void
@@ -2867,6 +2871,15 @@ pub fn thread_exit() void
 ```
 
 These are ordinary functions (§10), not builtins. The rules:
+
+- **Freeing is `unsafe`.** Nothing proves that no other pointer to the memory is used
+  afterwards, or that it is freed once, so `free`, `realloc`, `destroy`, `free_bytes` and
+  `realloc_bytes` need `unsafe` (§12.9): `defer unsafe(mem.free(buf));`.
+- **`Box` and `Buf`** own their memory, as `Vec` and `String` do, and need no `unsafe` to
+  free it: `mem.Box.[T].init(v)` holds one value (`ptr`, `view`), `mem.Buf.[T].init(n)` a
+  slice of zeroed ones (`items`, `items_mut`, `len`). They are `nocopy` (§5.9), and a
+  second `deinit` does nothing. `unsafe(mem.Buf.[T].own(s))` and `unsafe(mem.Box.[T].own(p))`
+  take over memory that a function returned.
 
 - **Sized free.** `free` takes the slice that `alloc` (or `realloc`) returned, so the
   allocator knows the size without storing it. Freeing memory that did not come from the
@@ -3858,9 +3871,9 @@ pub fn dot_product_simd(a: []f32, b: []f32) !f32 {
 // -----------------------------------------------------------------------------
 export fn compute(length: usize) f32 {
     let vec_a = mem.alloc.[f32](length) catch return -1.0;
-    defer mem.free(vec_a);
+    defer unsafe(mem.free(vec_a));
     let vec_b = mem.alloc.[f32](length) catch return -1.0;
-    defer mem.free(vec_b);
+    defer unsafe(mem.free(vec_b));
 
     for i in 0..length {
         vec_a[i] = 1.5;

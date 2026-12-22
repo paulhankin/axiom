@@ -2,9 +2,9 @@
 // std/mem.ax - the global allocator (spec §12.4, §15.1).
 //
 //     let xs = mem.alloc.[u32](1000)!;   // []mut u32, contents unspecified
-//     defer mem.free(xs);
+//     defer unsafe(mem.free(xs));
 //     let p = mem.create(Point.{ x: 1, y: 2 })!;   // *mut Point
-//     mem.destroy(p);
+//     unsafe(mem.destroy(p));
 //
 // Every allocation in an Axiom program comes from here. Memory is taken
 // from the system with @memory_grow (linear memory on every target) and is
@@ -314,7 +314,7 @@ fn raw_alloc(size: usize) usize {
 
 /// Frees memory from alloc_bytes; `size` must be the size it was allocated
 /// with (or resized to).
-pub fn free_bytes(p: usize, size: usize) void {
+pub unsafe fn free_bytes(p: usize, size: usize) void {
     if @sanitize_address() {
         asan_free(p, size);
         return;
@@ -377,7 +377,7 @@ fn raw_free(p: usize, size: usize) void {
 /// Resizes memory from alloc_bytes, keeping its contents (up to the smaller
 /// size); moves it if it must. 0 if memory is exhausted (the old memory is
 /// then still valid).
-pub fn realloc_bytes(p: usize, old: usize, size: usize) usize {
+pub unsafe fn realloc_bytes(p: usize, old: usize, size: usize) usize {
     if @sanitize_address() {
         return asan_realloc(p, old, size);
     }
@@ -385,7 +385,7 @@ pub fn realloc_bytes(p: usize, old: usize, size: usize) usize {
         return alloc_bytes(size);
     }
     if size == 0 {
-        free_bytes(p, old);
+        unsafe(free_bytes(p, old));
         return 0;
     }
     if (old <= SMALL_MAX) and (size <= SMALL_MAX) {
@@ -404,7 +404,7 @@ pub fn realloc_bytes(p: usize, old: usize, size: usize) usize {
     let n = @min(old, size);
     @mem_copy(unsafe(@slice_from_ptr(unsafe(@ptr_from_int(*mut u8, q)), n)),
               unsafe(@slice_from_ptr(unsafe(@ptr_from_int(*u8, p)), n)));
-    free_bytes(p, old);
+    unsafe(free_bytes(p, old));
     return q;
 }
 
@@ -476,22 +476,23 @@ pub fn alloc_zeroed[T](n: usize) AllocError![]mut T {
 }
 
 /// Frees memory from alloc (the whole slice it returned, or a slice that
-/// realloc returned).
-pub fn free[T](s: []mut T) void {
-    free_bytes(@int_from_ptr(s.ptr), s.len * @size_of(T));
+/// realloc returned). `unsafe`: nothing may use the memory afterwards, or free
+/// it again. A Buf or a Vec keeps that promise itself.
+pub unsafe fn free[T](s: []mut T) void {
+    unsafe(free_bytes(@int_from_ptr(s.ptr), s.len * @size_of(T)));
 }
 
 /// `s` resized to `n` values: the first min(s.len, n) are kept. The result
 /// may be at another address; `s` must not be used afterwards (unless this
-/// fails, and then it is unchanged).
-pub fn realloc[T](s: []mut T, n: usize) AllocError![]mut T {
+/// fails, and then it is unchanged), which is why it is `unsafe`.
+pub unsafe fn realloc[T](s: []mut T, n: usize) AllocError![]mut T {
     let bytes = @mul_checked(n, @size_of(T)) catch return error.OutOfMemory;
     let old = s.len * @size_of(T);
     if bytes == 0 {
-        free_bytes(@int_from_ptr(s.ptr), old);
+        unsafe(free_bytes(@int_from_ptr(s.ptr), old));
         return [];
     }
-    let p = realloc_bytes(@int_from_ptr(s.ptr), old, bytes);
+    let p = unsafe(realloc_bytes(@int_from_ptr(s.ptr), old, bytes));
     if p == 0 {
         return error.OutOfMemory;
     }
@@ -559,9 +560,94 @@ pub fn create[T](v: T) AllocError!*mut T {
     return p;
 }
 
-/// Frees a value from new, new_zeroed or create.
-pub fn destroy[T](p: *mut T) void {
-    free_bytes(@int_from_ptr(p), @size_of(T));
+/// Frees a value from new, new_zeroed or create. `unsafe` as free is; a Box
+/// keeps the promise itself.
+pub unsafe fn destroy[T](p: *mut T) void {
+    unsafe(free_bytes(@int_from_ptr(p), @size_of(T)));
+}
+
+/// One value of type T in memory of its own, which deinit frees. A Box
+/// can't be copied (`nocopy`), so the memory has one owner.
+///
+///     let mut b = mem.Box.[Node].init(Node.{ n: 1 })!;
+///     defer b.deinit();
+///     b.ptr().n += 1;
+pub nocopy struct Box[T] {
+    p: ?*mut T,
+
+    /// A Box that holds v.
+    pub fn init(v: T) AllocError!Self {
+        return Self.{ p: create(v)! };
+    }
+
+    /// The Box of a value from new or create, which it frees from now on.
+    /// `unsafe`: nothing else may free it.
+    pub unsafe fn own(p: *mut T) Self {
+        return Self.{ p: p };
+    }
+
+    /// Frees the memory. What the value itself owns is freed first by the
+    /// program (`b.ptr().deinit()`). The Box holds nothing afterwards, and
+    /// freeing it again does nothing.
+    pub fn deinit(self: *mut Self) void {
+        let p = self.p ?? return;
+        self.p = .none;
+        unsafe(destroy(p));
+    }
+
+    /// The value, until deinit. Traps after that.
+    pub fn ptr(self: *mut Self) *mut T {
+        return self.p ?? @trap();
+    }
+
+    /// The value, to read. Traps after deinit.
+    pub fn view(self: *Self) *T {
+        return self.p ?? @trap();
+    }
+}
+
+/// A slice in memory of its own, which deinit frees: a Vec whose length is
+/// fixed. A Buf can't be copied (`nocopy`), so the memory has one owner.
+///
+///     let mut b = mem.Buf.[u8].init(4096)!;
+///     defer b.deinit();
+///     let n = f.read(b.items_mut())!;
+pub nocopy struct Buf[T] {
+    s: []mut T,
+
+    /// `n` values, every byte zero.
+    pub fn init(n: usize) AllocError!Self {
+        return Self.{ s: alloc_zeroed.[T](n)! };
+    }
+
+    /// The Buf of a slice from alloc, dup or a function that returns memory to
+    /// be freed; the Buf frees it from now on. `unsafe`: nothing else may.
+    pub unsafe fn own(s: []mut T) Self {
+        return Self.{ s: s };
+    }
+
+    /// Frees the memory. The Buf is empty afterwards, and freeing it again does
+    /// nothing. What the values own is freed first by the program.
+    pub fn deinit(self: *mut Self) void {
+        let s = self.s;
+        self.s = [];
+        unsafe(free(s));
+    }
+
+    /// The values, until deinit.
+    pub fn items(self: *Self) []T {
+        return self.s;
+    }
+
+    /// The values, to change, until deinit.
+    pub fn items_mut(self: *mut Self) []mut T {
+        return self.s;
+    }
+
+    /// The number of values.
+    pub fn len(self: *Self) usize {
+        return self.s.len;
+    }
 }
 
 /// Bytes handed out and not yet freed (small objects count their size class;

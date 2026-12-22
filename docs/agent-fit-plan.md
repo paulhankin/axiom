@@ -498,7 +498,7 @@ for i in @as(u32, 0)..1000 {
     v.push(i) catch return 1;   // the buffer moves
 }
 let buf = mem.alloc.[u32](4) catch return 1;
-mem.free(buf);
+unsafe(mem.free(buf));
 let x = s[0] + buf[0];      // both are uses after free
 ```
 
