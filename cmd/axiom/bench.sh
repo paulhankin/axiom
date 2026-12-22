@@ -40,15 +40,15 @@ best() {
 
 echo "building the compiler with each"
 # (an older compiler does not know the option, nor need it)
-U=$("$BASE" 2>&1 | grep -o -m1 -e --allow-unmarked || true)
+U=$("$BASE" 2>&1 | grep -o -m1 -e || true)
 # shellcheck disable=SC2086
 "$BASE" build cmd/axiom/src/main.ax $U --std=std --target=native -O2 -o $T/base
-$B/axiom2 build cmd/axiom/src/main.ax --allow-unmarked --target=native -O2 -o $T/self
+$B/axiom2 build cmd/axiom/src/main.ax --target=native -O2 -o $T/self
 for job in "-O0 --units=program" "-O2"; do
     # shellcheck disable=SC2086
-    a=$(best $T/base build cmd/axiom/src/main.ax --allow-unmarked --target=native $job -o $T/x)
+    a=$(best $T/base build cmd/axiom/src/main.ax --target=native $job -o $T/x)
     # shellcheck disable=SC2086
-    b=$(best $T/self build cmd/axiom/src/main.ax --allow-unmarked --target=native $job -o $T/y)
+    b=$(best $T/self build cmd/axiom/src/main.ax --target=native $job -o $T/y)
     echo "compile the compiler $job: base-built ${a} ms, self-built ${b} ms, ratio $(ratio $a $b)"
 done
 echo "size: base-built $(wc -c < $T/base) bytes, self-built $(wc -c < $T/self) bytes"

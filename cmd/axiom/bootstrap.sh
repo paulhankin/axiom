@@ -110,9 +110,7 @@ stage() {
     std=
     # (a release looks for the standard library beside itself: this tree's
     # is the one to compile)
-    # (the sources have raw-pointer operations outside `unsafe`, which the
-    # seed does not know: sema_unsafe.ax)
-    [ "$3" = 1 ] && std=--std=std || std=--allow-unmarked
+    [ "$3" != 1 ] || std=--std=std
     # shellcheck disable=SC2086
     if ! "$1" build cmd/axiom/src/main.ax --target="$TARGET" ${4:-$OPT} $std -o "$2"; then
         [ "$3" = 1 ] &&
@@ -147,12 +145,12 @@ if [ "$CROSS" = 1 ]; then
     other=aarch64
     [ "$host" = aarch64 ] && other=x86_64
     echo "cross: stage 2 for $other"
-    $B/axiom build cmd/axiom/src/main.ax --allow-unmarked --target=$other $OPT -o $B/axiom-$other
+    $B/axiom build cmd/axiom/src/main.ax --target=$other $OPT -o $B/axiom-$other
     # (explicit targets: --target=native would use this machine's extensions)
-    $B/axiom build cmd/axiom/src/main.ax --allow-unmarked --target=$host $OPT -o $B/axiom-generic
+    $B/axiom build cmd/axiom/src/main.ax --target=$host $OPT -o $B/axiom-generic
     qemu=qemu-$other
     command -v "$qemu" >/dev/null || qemu=qemu-$other-static
-    $qemu -L /usr/$other-linux-gnu $B/axiom-$other build cmd/axiom/src/main.ax --allow-unmarked --target=$host $OPT -o $B/axiom-cross
+    $qemu -L /usr/$other-linux-gnu $B/axiom-$other build cmd/axiom/src/main.ax --target=$host $OPT -o $B/axiom-cross
     if ! cmp -s $B/axiom-generic $B/axiom-cross; then
         echo "bootstrap FAILED: the $other-hosted compiler generates different code" >&2
         exit 1
@@ -161,5 +159,5 @@ if [ "$CROSS" = 1 ]; then
 fi
 
 # The compiler's own unit tests.
-$B/axiom test cmd/axiom/internal/tests/unit/compiler.ax --allow-unmarked --target=native
+$B/axiom test cmd/axiom/internal/tests/unit/compiler.ax --target=native
 echo "built $B/axiom (--target=$TARGET)"

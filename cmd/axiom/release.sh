@@ -313,7 +313,7 @@ for t in "linux-x86_64 x86_64 axiom" "linux-aarch64 aarch64 axiom" "macos-aarch6
     d=$R/stage/$name
     mkdir -p "$d/bin"
     echo "build $name"
-    $A build cmd/axiom/src/main.ax --allow-unmarked --target="$2" -O2 --pdb=off -o "$d/bin/$3"
+    $A build cmd/axiom/src/main.ax --target="$2" -O2 --pdb=off -o "$d/bin/$3"
     git ls-files std lib | grep -v '/testdata/' | while read -r f; do
         mkdir -p "$d/$(dirname "$f")"
         cp "$f" "$d/$f"

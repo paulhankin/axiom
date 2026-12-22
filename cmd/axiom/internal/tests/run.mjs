@@ -2225,25 +2225,21 @@ await section('axiom test', {
     const after = check([]);
     return after.length ? `after the fixes: ${after.map((d) => `${d.code}:${d.span.start_line}`).join(' ')}` : null;
   },
-  // (the compiler imports the modules that have some, or links them, and its seed does not
-  // know `unsafe`: sema_unsafe.ax; with a seed that does, there should be none)
-  'std and lib mark what needs unsafe, but for modules of the compiler': () => {
+  'std, lib and the compiler mark what needs unsafe': () => {
     const unmarked = (file, target) => {
       const r = spawnSync(compiler, ['audit', file, '--all', '--format=agent-json', `--target=${target}`, `--std=${path.join(root, 'std')}`],
         { encoding: 'utf8', cwd: root, maxBuffer: 1 << 28 });
       if (r.status !== 0) return [];  // (a part file, or a module for other targets)
-      return JSON.parse(r.stdout).packages.filter((p) => p.name === 'std' || p.name === 'lib')
-        .flatMap((p) => p.sites.filter((s) => !s.unsafe && !s.file.startsWith('std/internal/runtime/')).map((s) => s.file));
+      return JSON.parse(r.stdout).packages
+        .flatMap((p) => p.sites.filter((s) => !s.unsafe).map((s) => s.file));
     };
     const targets = ['x86_64', 'aarch64-macos', 'x86_64-windows', 'wasm32'];
-    const own = new Set(targets.flatMap((t) => unmarked('cmd/axiom/src/main.ax', t)));
     const walk = (d) => fs.readdirSync(path.join(root, d), { withFileTypes: true })
       .flatMap((e) => (e.isDirectory() ? walk(`${d}/${e.name}`) : e.name.endsWith('.ax') ? [`${d}/${e.name}`] : []));
-    const bad = new Set();
+    const bad = new Set(targets.flatMap((t) => unmarked('cmd/axiom/src/main.ax', t)));
     for (const f of [...walk('std'), ...walk('lib')]) {
-      if (f.startsWith('std/internal/runtime/')) continue;  // (linked into the compiler)
       if (!/@ptr_|@slice_from_ptr|@bit_cast|@cast_slice|@memory_discard|extern "C"|import part/.test(fs.readFileSync(path.join(root, f), 'utf8'))) continue;
-      for (const t of targets) for (const s of unmarked(f, t)) if (!own.has(s)) bad.add(s);
+      for (const t of targets) for (const s of unmarked(f, t)) bad.add(s);
     }
     return bad.size ? `operations outside unsafe in: ${[...bad].join(' ')}` : null;
   },

@@ -71,6 +71,7 @@ whose seed is the bootstrap compiler, build it there, and go down the table from
 | 0.1.0 | `3056b811` | the bootstrap compiler at that commit (C, LLVM 18) |
 | 0.2.0 | `871db851` | the bootstrap compiler at that commit (C, LLVM 18) |
 | 0.3.0-seed.1 (a seed) | `4fea9e94` | the bootstrap compiler at that commit (C, LLVM 18) |
+| 0.3.0-seed.2 (a seed) | `7459d51e` | 0.3.0-seed.1 |
 
 The archives are deterministic (`docs/releasing.md`): rebuilding a release from its seed
 gives the bytes its `SHA256SUMS` records.
@@ -92,6 +93,9 @@ The SHA-256 of each release's archives, as its `SHA256SUMS` records them:
 | 0.3.0-seed.1 | `axiom-0.3.0-seed.1-linux-aarch64.tar.gz` | `d51f7ca8a5e44fef1396412891caa6e7a6920c1620cc55ebc617d236c600aae9` |
 | 0.3.0-seed.1 | `axiom-0.3.0-seed.1-linux-x86_64.tar.gz` | `4a0394e1acdbc260692617d578806122d363d0a784c0788de4e2dd474cf25176` |
 | 0.3.0-seed.1 | `axiom-0.3.0-seed.1-macos-aarch64.tar.gz` | `05953038c18c0f1ac719c9f145ccfec66c768a813ece5ee7c581fb9faf28a54e` |
+| 0.3.0-seed.2 | `axiom-0.3.0-seed.2-linux-aarch64.tar.gz` | `652b10c7b95cfb362745516bf76dbe9de2a84cc3d6b672714fbee448db7195b0` |
+| 0.3.0-seed.2 | `axiom-0.3.0-seed.2-linux-x86_64.tar.gz` | `40ed0d1447a1f9b8c444b84b06bf08a956ba0eff20acb08a8a8f329c16d4ec4f` |
+| 0.3.0-seed.2 | `axiom-0.3.0-seed.2-macos-aarch64.tar.gz` | `af4e4b3ac6d124452e62fa69da88edc0068fbc58b7430b78b1615b910831ab5e` |
 
 The seed's are the ones `cmd/axiom/seed.toml` pins. A new release adds its rows here.
 

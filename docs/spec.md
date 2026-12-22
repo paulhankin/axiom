@@ -2366,11 +2366,10 @@ may have moved (§12.1). It changes nothing else: everything that is checked els
 (types, bounds, overflow, `nocopy`) is checked in it.
 
 - One of these operations outside `unsafe` is an error (`E0712`).
-- `--allow-unmarked` makes it one only for an `unsafe fn`, and turns off `E0710` through
-  calls and `E0711`, for a program written before
-  `unsafe` that is being changed over, and `--warn=W0712` then warns of the others. The
-  modules of `std` and `lib` are always read so: a few of them, which the compiler itself
-  is built from, are not marked yet. `axiom audit --all` shows which.
+- `--allow-unmarked` makes it one only for an `unsafe fn`, for a program written before
+  `unsafe` that is being changed over, and `--warn=W0712` then warns of the others. It also
+  turns off `E0710` through calls and makes `E0711` a warning, as they are for the modules
+  of `std` and `lib` in every build.
 - An `unsafe` that holds nothing that needs one is a warning (`W0713`), as is an outer one
   when all that needs it is in an inner one.
 
