@@ -9,7 +9,8 @@ WebAssembly. Its design mandate is:
 - **every operation checked or defined, but for two rules**: arithmetic, slices, arrays and every other
   operation have a defined result or a deterministic trap, as long as the program keeps two rules itself: a raw
   pointer stays inside its object, and memory is not used after it is freed (spec §12.1). Breaking the first takes
-  code marked `unsafe`, which `axiom audit` lists; the compiler rejects the breaks of the second that it can see,
+  code marked `unsafe`, which `axiom audit` lists; the compiler rejects the breaks of the second that it can see
+  (in a module that says `@borrows;`, what it cannot follow is an error too, spec §12.10),
   and the address sanitizer (`--sanitize=address`, on in `axiom test`) catches the rest at run time
 - **first-class SIMD**: vector primitives of 128, 256 and 512 bits, with the same (WebAssembly's) semantics on every target
 - **explicit allocation**: one global allocator (`std/mem`, written in Axiom), called explicitly; no language construct allocates

@@ -1,0 +1,20 @@
+# The borrowing rules
+
+## Language
+
+- A module that starts with `@borrows;` is checked by stricter rules (spec §12.10): each function
+  must show that no pointer or slice it uses is dangling, from the signatures of what it calls.
+  What the compiler cannot follow is an error, `E0716`, unless it is in `unsafe(...)`. Other modules
+  are checked as before.
+- A signature can say where its result points, `fn before(a: []u8, b: []u8) []u8 from a`, and what it
+  stores, `fn set(t: *mut Names, s: []u8) void keeps s`. Without clauses, a result points into `self`,
+  or into any argument if there is none, and nothing is stored.
+- To change a module over, add `@borrows;`, run `axiom check` on it, and go through the errors:
+  take a view again after its owner changed, copy a field before the change, add a clause, or write
+  `unsafe` where you know better.
+
+## Standard library
+
+- 36 modules of `std` (the collections but `vec`, `hash`, `math`, `net`, `time`, `os/cli`,
+  `os/term`, `thread/pool`) and 88 of `lib` say `@borrows;`. The modules that the compiler is built from
+  can follow once it is built by a compiler that knows the clauses.

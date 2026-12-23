@@ -41,6 +41,7 @@ export function directives(src) {
     else if ((m = line.match(/\/\/ expect-warning: (W\d+)/))) d.warnings.push(`${m[1]} at line ${i + 1}`);
     else if (/\/\/ expect-trap\b/.test(line)) d.trap = true;
     else if ((m = line.match(/\/\/ expect-error: (E\d+)/))) d.errors.push(m[1]);
+    else if (/^\/\/ error-lines: exact$/.test(line)) d.errorLines = true;
     else if ((m = line.match(/\/\/ flags: (.*)$/))) d.flags.push(...m[1].trim().split(/\s+/));
     else if ((m = line.match(/\/\/ x86-64-flags: (.*)$/))) d.x64Flags.push(...m[1].trim().split(/\s+/));
     else if ((m = line.match(/\/\/ wasm-flags: (.*)$/))) d.wasmFlags.push(...m[1].trim().split(/\s+/));

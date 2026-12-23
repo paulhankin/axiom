@@ -204,6 +204,7 @@ TopDecl       ::= ImportDecl
                 | "pub"? ExternDecl
                 | "export" FnDecl
                 | "export" "let" "mut"? IDENT ":" Type "=" Expr ";"   (* §14.5.6 *)
+                | "@borrows" ";"                                      (* §12.10 *)
 
 Item          ::= StructDecl | UnionDecl | EnumDecl | FnDecl | ConstDecl | GlobalDecl
 
@@ -247,7 +248,11 @@ Member        ::= IDENT ( "=" "-"? ( INT_LIT | CHAR_LIT ) )?
 
 MethodDecl    ::= "pub"? FnDecl
 
-FnDecl        ::= "unsafe"? "inline"? "fn" IDENT GenericParams? "(" ParamList? ")" Type FnAttr? Block   (* §9.5 *)
+FnDecl        ::= "unsafe"? "inline"? "fn" IDENT GenericParams? "(" ParamList? ")" Type FromClause? KeepsClause? FnAttr? Block   (* §9.5 *)
+FromClause    ::= "from" ( "(" ")" | ClauseParam ( "," ClauseParam )* )      (* §12.10 *)
+KeepsClause   ::= "keeps" Kept ( "," Kept )*
+Kept          ::= ClauseParam ( "in" ( IDENT | "self" ) )?
+ClauseParam   ::= "*"? ( IDENT | "self" )
 FnAttr        ::= ( "@features" | "@multiversion" ) "(" STRING_LIT ( "," STRING_LIT )* ","? ")"   (* §13.4 *)
 ParamList     ::= Param ( "," Param )* ","?
 Param         ::= "noalias"? IDENT ":" Type
@@ -2445,6 +2450,67 @@ values out of a place (§5.9). It changes nothing else: everything that is check
 - An `unsafe` that holds nothing that needs one is a warning (`W0713`), as is an outer one
   when all that needs it is in an inner one.
 
+### 12.10 The borrowing rules (`@borrows;`)
+
+The checks of §12.1 and §12.2 report the mistakes they see. A module that says `@borrows;` asks for
+more: each of its functions must show that no pointer or slice it uses is dangling, and
+what the compiler cannot follow is an error, `E0716`. The rules hold for the whole module, its
+parts included. A function is checked from the signatures of what it calls, not their bodies.
+
+```axiom
+@borrows;
+import "std/str" as strs;
+
+struct Names {
+    first: []u8,
+}
+
+fn set(t: *mut Names, s: []u8) void keeps s {
+    t.first = s;
+}
+
+fn before(a: []u8, b: []u8) []u8 from a {
+    return a[..strs.index_of(a, b) ?? a.len];
+}
+```
+
+- A *view* is a pointer or slice, or a value that holds one. An *owner* is a `nocopy` struct:
+  the memory its `*mut` and `[]mut` fields point to is its own.
+- A view into an owner's memory ends when the owner may change: a `*mut` to it is passed to a
+  function, or it is assigned, swapped or moved. Take the view again after the change. A view
+  into a local ends with the local's block, and one into memory given to `mem.free`,
+  `mem.destroy` or `mem.realloc` ends there. Using a view that ended is the error.
+- In one call, an argument that may change an owner and another that is a view into it are an error.
+- A view is not stored in a global.
+- A call's result points into `self`, or in a function without one into any argument, as far as the
+  types allow. A function whose result does something else says so.
+- An argument is not stored in what another one points to, unless the signature says so, or
+  the type of what it is stored in has the argument's type parameter (`push(self: *mut Vec.[T], x: T)`).
+
+The clauses come after the return type, `from` first:
+
+- `from a, b`: the result points only into what the parameters `a` and `b` point to. `*a` is what
+  the views held there point to: the elements of a `[][]u8`. `from ()`: into none of them, as
+  memory that the function allocated.
+- `keeps s in t`: the function may store `s` in what `t` points to. Without `in`, that is the
+  first parameter that is a `*mut` or a `[]mut`. `keeps *xs` stores only what the views in `xs` point to.
+
+A name that is no parameter is `E0717`. `from` and `keeps` are ordinary names everywhere else.
+The clauses are allowed in every module, and checked in those that say `@borrows;`. Their callers
+rely on them. Of a function in another module that says neither, and of a function value, the
+rules assume that it stores and returns whatever its types allow.
+
+`unsafe(...)` (§12.9) is trusted: write it around the view or the call that the rules do not follow,
+such as the next node of a list whose nodes are freed one by one. A `mem.free` in it still ends the
+views into its argument.
+
+These are not covered:
+
+- memory shared between threads, which has its own checks (§12.8.2);
+- what an `unsafe` hides, and elements that a function frees through a slice it was given;
+- code in modules that do not say `@borrows;`, except for the assumption above. Most of `std` and
+  `lib` says it; the modules that the compiler itself is built from do not yet.
+
 ## 13. SIMD
 
 ### 13.1 Operators on vectors
@@ -3333,6 +3399,8 @@ it does (and that each is asserted by a test):
 | E0711 | A slice or pointer used after the memory it points into was freed, or may have moved (§12.1) |
 | E0712 | An operation that needs `unsafe` outside it: a raw-pointer builtin, a C function or variable, an `unsafe fn`, uninitialized memory for a type that may hold pointers, or a thread given pointers (§12.9) |
 | E0715 | A global that can hold a pointer or union, or such a part of an HTTP handler's context, that threads use at the same time without the same lock, one of them writing it (§12.8.2) |
+| E0716 | A view that may be used after what it points into is gone or changed, or that goes where the signature does not say, in a module that says `@borrows;` (§12.10) |
+| E0717 | A `from` or `keeps` clause names something that is not a parameter (§12.10) |
 | E0801 | Type not allowed at the export or import boundary |
 | E0802 | Export name used more than once |
 | E0810 | Comparing vectors with `==` or `<` (use `@lanes_eq`, …) |
@@ -3347,7 +3415,7 @@ it does (and that each is asserted by a test):
 | E0826 | `@enum_from_int` of a constant that is no member |
 | E0827 | Unknown processor extension, architecture or operating system name (§13.4) |
 | E0828 | Builtin used in code not compiled for the architecture or extensions it needs (§13.4) |
-| E0829 | Invalid function attribute (`@features`, `@multiversion`) |
+| E0829 | Invalid function attribute (`@features`, `@multiversion`) or module attribute (`@borrows`) |
 | E0830 | Invalid atomic memory order or invalid operation/order combination (§12.8.3) |
 | E9001 | Invalid invocation: unknown option, unexpected argument, missing input |
 | E9002 | Unknown target, processor or extension |

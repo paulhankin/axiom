@@ -6,6 +6,7 @@
 //   // expect-error: E0412     compilation must fail with this code (repeatable)
 //   // expect-warning: W0710   this warning on this line; with any, the file's
 //                              warnings must be exactly those declared
+//   // error-lines: exact      the errors are exactly those, each on its comment's line
 //   // flags: --overflow=trap  extra compiler flags
 //   // wasm-only               skip on the native target
 //   // native-only             skip on wasm
@@ -339,6 +340,12 @@ await section('', byFile([...files(path.join(root, 'cmd/axiom/internal/tests/run
     const codes = json ? json.diagnostics.filter(x => x.severity === 'error').map(x => x.code) : [];
     if (c.status === 0) return `expected errors ${d.errors.join(', ')}, but compilation succeeded`;
     for (const e of d.errors) if (!codes.includes(e)) return `expected ${e}, got [${codes.join(', ')}]:\n${c.stdout}${c.stderr}`;
+    if (d.errorLines) {
+      const want = src.split('\n').flatMap((l, i) => { const m = l.match(/\/\/ expect-error: (E\d+)/); return m ? [`${m[1]} at line ${i + 1}`] : []; });
+      const got = json.diagnostics.filter((x) => x.severity === 'error').map((x) => `${x.code} at line ${x.span.start_line}`);
+      const only = (a, b) => a.filter((x) => !b.includes(x)).join(', ');
+      if (only(want, got) || only(got, want)) return `errors missing: [${only(want, got)}], not expected: [${only(got, want)}]`;
+    }
     return null;
   }
   if (c.status !== 0) return `compilation failed:\n${c.stdout}${c.stderr}`;
@@ -356,6 +363,18 @@ await section('', byFile([...files(path.join(root, 'cmd/axiom/internal/tests/run
   if (!problem && want !== got) problem = `output mismatch\n--- expected\n${want}\n--- got\n${got}`;
   return { problem, stderr: r.stderr };
 }), { parallel: true, buildOnly: true, note: buildNote });
+
+// The modules of std and lib that say `@borrows;` keep the borrowing rules
+// (spec §12.10), which are checked only in the program's own modules.
+const borrowing = ['std', 'lib'].flatMap((d) => fs.readdirSync(path.join(root, d), { recursive: true }).map((f) => path.join(root, d, f)))
+  .filter((f) => f.endsWith('.ax') && /^@borrows;$/m.test(fs.readFileSync(f, 'utf8'))).sort();
+await section('', byFile(borrowing, 'borrows', async (f) => {
+  const c = await spawnAsync(compiler, ['check', f, '--format=agent-json'], { encoding: 'utf8', timeout: compileTimeout });
+  let diags = null;
+  try { diags = JSON.parse(c.stdout).diagnostics.filter((x) => x.severity === 'error'); } catch { /* reported below */ }
+  if (c.status === 0 && diags && !diags.length) return null;
+  return diags ? diags.map((x) => `${x.code} ${x.span.start_line}:${x.span.start_col} ${x.message}`).join('\n  ') : `the check failed:\n${c.stdout}${c.stderr}`;
+}), { parallel: true, supported: () => (native ? 'checked by the run without --native' : null) });
 
 // Idioms from other languages (errors/idioms/): each file is one mistake, and
 // costs exactly one error, with the code its `// expect-error:` names.

@@ -1,0 +1,1926 @@
+// =============================================================================
+// borrow.ax - the borrowing rules of modules that say `@borrows;` (spec §12.10):
+// E0716.
+//
+// Every value that holds a pointer or slice has a set of places it may point
+// into (Org). Each function is walked in order, loops until nothing changes,
+// by the signatures of what it calls. What cannot be shown is an error.
+//
+//  - An owner is a nocopy struct; its mutable pointer and slice fields are its
+//    own memory. What may change an owner ends the views through its memory.
+//  - A view cannot leave the scope of what it points into, nor go to a global.
+//  - A call's result points into self, or without one into any argument its
+//    type allows, unless a `from` clause says otherwise. An argument is stored
+//    in what the first mutable one points to only where a `keeps` clause names
+//    it, or their types share a type parameter.
+//  - unsafe(...) is trusted.
+// =============================================================================
+
+import "ast.ax" as ast;
+import "diag.ax" as dg;
+import "effects.ax" as fx;
+import "lexer.ax" as lx;
+import "modload.ax" as modl;
+import "sema.ax" as sema;
+import "types.ax" as ty;
+import "util.ax" as u;
+
+const ANY: i32 = -1;
+
+// lev: 0: the variable's own storage; 1: what a parameter points to; 2: what
+// is reached through views held there; 3: an allocation, named by the variable
+// it was first given to. own: how many owners' memories it is reached through.
+struct Org {
+    l: *mut ast.Local,
+    d: *mut ast.Decl,  // a global (lev 0)
+    lev: u8,
+    own: u8,
+    f: i32,
+    old: bool,  // (lev 3) one that the variable was given before the last
+}
+
+struct Var {
+    l: *mut ast.Local,
+    os: u.List.[Org],
+    dead: bool,
+    by: u.Span,
+    what: []u8,
+    out: bool,  // the allocation first given to it is held in what `to` names
+    to: Org,
+}
+
+// A loop: the states at the breaks and continues out of it.
+struct Loop {
+    defers: usize,
+    ends: u.List.[Var],
+    any: bool,
+    next: u.List.[Var],
+    more: bool,
+}
+
+struct Kill {
+    o: Org,
+    from: u8,
+    sp: u.Span,
+    what: []u8,
+}
+
+threadlocal let mut g_vars: u.List.[Var] = u.List.[Var].{ data: unsafe(@ptr_from_int(*mut Var, 0)), len: 0, cap: 0 };
+threadlocal let mut g_log: u.List.[Kill] = u.List.[Kill].{ data: unsafe(@ptr_from_int(*mut Kill, 0)), len: 0, cap: 0 };
+threadlocal let mut g_defers: u.List.[*mut ast.Stmt] =
+    u.List.[*mut ast.Stmt].{ data: unsafe(@ptr_from_int(*mut *mut ast.Stmt, 0)), len: 0, cap: 0 };
+threadlocal let mut g_said: u.List.[u.Span] = u.List.[u.Span].{ data: unsafe(@ptr_from_int(*mut u.Span, 0)), len: 0,
+                                                                cap: 0 };
+threadlocal let mut g_fn: *mut ast.Decl = unsafe(@ptr_from_int(*mut ast.Decl, 0));
+threadlocal let mut g_loops: u.List.[Loop] = u.List.[Loop].{ data: unsafe(@ptr_from_int(*mut Loop, 0)), len: 0,
+                                                             cap: 0 };
+threadlocal let mut g_scope: u.List.[*mut ast.Local] =
+    u.List.[*mut ast.Local].{ data: unsafe(@ptr_from_int(*mut *mut ast.Local, 0)), len: 0, cap: 0 };
+threadlocal let mut g_effects: bool = false;
+
+fn say_at(sp: u.Span, msg: []u8, by: u.Span, why: []u8) void {
+    if sema.in_unsafe(sp) {
+        return;
+    }
+    for i in 0..g_said.len {
+        if (g_said.at(i).start == sp.start) and (g_said.at(i).file == sp.file) {
+            return;
+        }
+    }
+    g_said.push(sp);
+    for d in dg.all() {
+        // (said already by the checks that every module has)
+        if (d.span.file == sp.file) and (d.span.start <= sp.start) and (d.span.end >= sp.end) and
+           (d.severity == dg.SEV_ERROR) {
+            return;
+        }
+    }
+    let d = dg.err(sp, "E0716", msg);
+    if why.len > 0 {
+        dg.note(d, by, why);
+    }
+}
+
+fn say(sp: u.Span, msg: []u8) void {
+    say_at(sp, msg, sp, "");
+}
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+fn is_ref(t: *mut ast.Type) bool {
+    return u.notnil(t) and ((t.kind == ast.TY_SLICE) or (t.kind == ast.TY_PTR));
+}
+
+fn own_field(d: *mut ast.Decl, i: usize, ft: *mut ast.Type) bool {
+    _ = i;
+    let mut t = ft;
+    if u.notnil(t) and (t.kind == ast.TY_OPT) {
+        t = t.elem;
+    }
+    return u.notnil(d) and d.is_nocopy and is_ref(t) and t.is_mut;
+}
+
+fn seen(l: *mut u.List.[*mut ast.Type], t: *mut ast.Type) bool {
+    for x in l.items() {
+        if x == t {
+            return true;
+        }
+    }
+    l.push(t);
+    return false;
+}
+
+// The views a value of t holds, into out: not an owner's own memory, but what
+// that holds in turn. deep: also those held where they point.
+fn views(t: *mut ast.Type, out: *mut u.List.[*mut ast.Type], deep: bool) void {
+    let mut was = u.List.[*mut ast.Type].empty();
+    views_in(t, out, deep, &mut was);
+}
+
+fn views_in(t: *mut ast.Type, out: *mut u.List.[*mut ast.Type], deep: bool, was: *mut u.List.[*mut ast.Type]) void {
+    if u.isnil(t) {
+        return;
+    }
+    let k = t.kind;
+    if (k == ast.TY_PARAM) and ((t.constraint != 0) or t.is_const) {
+        return;
+    }
+    if is_ref(t) or (k == ast.TY_PARAM) {
+        if not seen(was, t) {
+            out.push(t);
+            if is_ref(t) and deep {
+                views_in(t.elem, out, deep, was);
+            }
+        }
+        return;
+    }
+    if (k == ast.TY_OPT) or (k == ast.TY_ERRUNION) or (k == ast.TY_ARRAY) {
+        views_in(t.elem, out, deep, was);
+        return;
+    }
+    if (k == ast.TY_STRUCT) and u.notnil(t.decl) and not seen(was, t) {
+        for i in 0..t.decl.fields.len {
+            if u.isnil(t.decl.fields.at(i).ty) {
+                continue;
+            }
+            let ft = ty.type_field(t, i);
+            if own_field(t.decl, i, ft) {
+                let mut e = ft;
+                if e.kind == ast.TY_OPT {
+                    e = e.elem;
+                }
+                views_in(e.elem, out, deep, was);
+            } else {
+                views_in(ft, out, deep, was);
+            }
+        }
+        return;
+    }
+    if (k == ast.TY_UNION) and u.notnil(t.decl) and not seen(was, t) {
+        for i in 0..t.decl.variants.len {
+            if u.notnil(t.decl.variants.at(i).ty) {
+                views_in(ty.type_variant(t, i), out, deep, was);
+            }
+        }
+    }
+}
+
+fn holds(t: *mut ast.Type) bool {
+    if u.isnil(t) {
+        return false;
+    }
+    if t.views == 0 {
+        let mut v = u.List.[*mut ast.Type].empty();
+        views(t, &mut v, false);
+        t.views = 1;
+        if v.len > 0 {
+            t.views = 2;
+        }
+    }
+    return t.views == 2;
+}
+
+// Whether changing a value of t can end views: it has memory of its own, or a
+// payload that may change its type.
+fn owns(t: *mut ast.Type, depth: i32) bool {
+    if (depth != 0) or u.isnil(t) {
+        return owns_in(t, depth);
+    }
+    if t.owns == 0 {
+        t.owns = 1;
+        if owns_in(t, 0) {
+            t.owns = 2;
+        }
+    }
+    return t.owns == 2;
+}
+
+fn owns_in(t: *mut ast.Type, depth: i32) bool {
+    if u.isnil(t) {
+        return false;
+    }
+    let k = t.kind;
+    if k == ast.TY_PARAM {
+        return (t.constraint == 0) and not t.is_const;
+    }
+    if k == ast.TY_ARRAY {
+        return owns(t.elem, depth + 1);
+    }
+    if (k == ast.TY_OPT) or (k == ast.TY_ERRUNION) {
+        return holds(t.elem) or owns(t.elem, depth + 1);
+    }
+    if (k == ast.TY_STRUCT) and u.notnil(t.decl) {
+        for i in 0..t.decl.fields.len {
+            if u.notnil(t.decl.fields.at(i).ty) {
+                let ft = ty.type_field(t, i);
+                if own_field(t.decl, i, ft) or owns(ft, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (k == ast.TY_UNION) and u.notnil(t.decl) {
+        for i in 0..t.decl.variants.len {
+            if u.notnil(t.decl.variants.at(i).ty) and
+               (holds(ty.type_variant(t, i)) or owns(ty.type_variant(t, i), depth + 1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether a value of t gives a way to change something that owns: through its
+// mutable views (what an immutable one reaches is immutable, spec 5.4).
+fn changes(t: *mut ast.Type) bool {
+    if u.isnil(t) {
+        return false;
+    }
+    if t.changes == 0 {
+        t.changes = 1;
+        let mut was = u.List.[*mut ast.Type].empty();
+        if changes_in(t, &mut was) {
+            t.changes = 2;
+        }
+    }
+    return t.changes == 2;
+}
+
+fn changes_in(t: *mut ast.Type, was: *mut u.List.[*mut ast.Type]) bool {
+    if u.isnil(t) or seen(was, t) {
+        return false;
+    }
+    let k = t.kind;
+    if is_ref(t) {
+        return t.is_mut and (owns(t.elem, 0) or changes_in(t.elem, was));
+    }
+    if (k == ast.TY_OPT) or (k == ast.TY_ERRUNION) or (k == ast.TY_ARRAY) {
+        return changes_in(t.elem, was);
+    }
+    if (k == ast.TY_STRUCT) and u.notnil(t.decl) {
+        for i in 0..t.decl.fields.len {
+            if u.notnil(t.decl.fields.at(i).ty) {
+                let ft = ty.type_field(t, i);
+                if own_field(t.decl, i, ft) {
+                    if changes_in(ft.elem, was) {
+                        return true;
+                    }
+                } else if changes_in(ft, was) {
+                    return true;
+                }
+            }
+        }
+    }
+    if (k == ast.TY_UNION) and u.notnil(t.decl) {
+        for i in 0..t.decl.variants.len {
+            if u.notnil(t.decl.variants.at(i).ty) and changes_in(ty.type_variant(t, i), was) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn same_type(a: *mut ast.Type, b: *mut ast.Type) bool {
+    if a == b {
+        return true;
+    }
+    if u.isnil(a) or u.isnil(b) {
+        return false;
+    }
+    if (a.kind == ast.TY_VOID) or (b.kind == ast.TY_VOID) {
+        return true;
+    }
+    return a.id == b.id;
+}
+
+// Whether a view of type `give` can become one of type `take`.
+fn fits(give: *mut ast.Type, take: *mut ast.Type) bool {
+    if (take.kind == ast.TY_PARAM) or (give.kind == ast.TY_PARAM) {
+        return true;
+    }
+    if take.is_mut and not give.is_mut {
+        return false;
+    }
+    if same_type(give.elem, take.elem) {
+        return true;
+    }
+    if u.notnil(give.elem) and (give.elem.kind == ast.TY_ARRAY) and same_type(give.elem.elem, take.elem) {
+        return true;
+    }
+    return false;
+}
+
+// Whether a value of type t can hold what a view in `from` gives, whole or a
+// part of what it points to. deep: also in what t's own views point to.
+fn may_take(t: *mut ast.Type, from: *mut ast.Type, deep: bool) bool {
+    let mut a = u.List.[*mut ast.Type].empty();
+    let mut b = u.List.[*mut ast.Type].empty();
+    views(t, &mut a, deep);
+    views(from, &mut b, true);
+    for x in a.items() {
+        for y in b.items() {
+            if fits(y, x) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Where what `from` points to has a place that t's views may point to:
+// 1: outside its owners' memory, 2: in it, 3: both.
+// stated: a clause says where the result itself points, so what is stored there
+// is left to held_in; otherwise it may be a new object that holds the argument.
+fn where_in(t: *mut ast.Type, from: *mut ast.Type, stated: bool) u8 {
+    let mut a = u.List.[*mut ast.Type].empty();
+    views(t, &mut a, not stated);
+    let mut r: u8 = 0;
+    if not is_ref(from) {
+        return 1;  // (a value that holds views: as they are)
+    }
+    for x in a.items() {
+        if x.kind == ast.TY_PARAM {
+            continue;
+        }
+        if x.is_mut and not from.is_mut {
+            continue;
+        }
+        let mut was: [2]u.List.[*mut ast.Type] = [u.List.[*mut ast.Type].empty(), u.List.[*mut ast.Type].empty()];
+        r |= part_of(x.elem, from.elem, 1, &mut was);
+    }
+    return r;
+}
+
+fn part_of(x: *mut ast.Type, t: *mut ast.Type, at: u8, was: *mut [2]u.List.[*mut ast.Type]) u8 {
+    if u.isnil(t) or seen(&mut was[@as(usize, at) - 1], t) {
+        return 0;
+    }
+    let mut r: u8 = 0;
+    if same_type(x, t) {
+        r = at;
+    }
+    let k = t.kind;
+    if k == ast.TY_ARRAY {
+        return r | part_of(x, t.elem, at, was);
+    }
+    if (k == ast.TY_OPT) or (k == ast.TY_ERRUNION) {
+        return r | part_of(x, t.elem, 2, was);
+    }
+    if (k == ast.TY_STRUCT) and u.notnil(t.decl) {
+        for i in 0..t.decl.fields.len {
+            if u.isnil(t.decl.fields.at(i).ty) {
+                continue;
+            }
+            let ft = ty.type_field(t, i);
+            if own_field(t.decl, i, ft) {
+                let mut e = ft;
+                if e.kind == ast.TY_OPT {
+                    e = e.elem;
+                }
+                r |= part_of(x, e.elem, 2, was);
+            } else {
+                r |= part_of(x, ft, at, was);
+            }
+        }
+        return r;
+    }
+    if (k == ast.TY_UNION) and u.notnil(t.decl) {
+        for i in 0..t.decl.variants.len {
+            if u.notnil(t.decl.variants.at(i).ty) {
+                r |= part_of(x, ty.type_variant(t, i), 2, was);
+            }
+        }
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Sets
+// ---------------------------------------------------------------------------
+fn put(s: *mut u.List.[Org], o: Org) void {
+    for i in 0..s.len {
+        let x = s.at(i);
+        if (x.l == o.l) and (x.d == o.d) and (x.lev == o.lev) and (x.own == o.own) and (x.old == o.old) and
+           ((x.f == o.f) or (x.f == ANY)) {
+            return;
+        }
+    }
+    s.push(o);
+}
+
+fn put_all(s: *mut u.List.[Org], o: *u.List.[Org]) void {
+    for i in 0..o.len {
+        put(s, o.get(i));
+    }
+}
+
+fn no_org() Org {
+    return Org.{ l: u.nil.[ast.Local](), d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false };
+}
+
+fn var_of(l: *mut ast.Local) *mut Var {
+    for i in 0..g_vars.len {
+        if g_vars.at(i).l == l {
+            return g_vars.at_mut(i);
+        }
+    }
+    let mut os = u.List.[Org].empty();
+    if l.is_param and holds(l.ty) {
+        os.push(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 1, own: 0, f: ANY, old: false });
+    }
+    g_vars.push(Var.{ l: l, os: os, dead: false, by: l.span, what: "", out: false, to: no_org() });
+    return g_vars.at_mut(g_vars.len - 1);
+}
+
+fn deeper(s: *u.List.[Org], out: *mut u.List.[Org]) void {
+    for i in 0..s.len {
+        let mut o = s.get(i);
+        if o.own < 4 {
+            o.own += 1;
+        }
+        put(out, o);
+    }
+}
+
+// What the views held in the places s point into.
+fn held_in(s: *u.List.[Org], out: *mut u.List.[Org]) void {
+    for i in 0..s.len {
+        let o = s.get(i);
+        if (o.lev == 0) and u.notnil(o.l) {
+            let v = var_of(o.l);
+            for j in 0..v.os.len {
+                put(out, v.os.get(j));
+            }
+        } else if (o.lev == 1) or (o.lev == 2) {
+            put(out, Org.{ l: o.l, d: o.d, lev: 2, own: 0, f: ANY, old: false });
+        } else if u.notnil(o.d) {
+            put(out, Org.{ l: o.l, d: o.d, lev: 2, own: 0, f: ANY, old: false });
+        } else if (o.lev == 3) {
+            let v = var_of(o.l);
+            for j in 0..v.os.len {
+                let x = v.os.get(j);
+                if (x.lev != 3) or (x.l != o.l) {
+                    put(out, x);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ends
+// ---------------------------------------------------------------------------
+fn hit(o: *Org, k: *Org, from: u8) bool {
+    if (o.l != k.l) or (o.d != k.d) or (o.old != k.old) or (o.own < from) {
+        return false;
+    }
+    if (o.f != ANY) and (k.f != ANY) and (o.f != k.f) {
+        return false;
+    }
+    return o.lev == k.lev;  // (what is reached through views held there: held_in, by the caller)
+}
+
+// Ends the views into k reached through at least `from` owners.
+fn end(k: Org, from: u8, sp: u.Span, what: []u8) void {
+    g_log.push(Kill.{ o: k, from: from, sp: sp, what: what });
+    for i in 0..g_vars.len {
+        let v = g_vars.at_mut(i);
+        if v.dead {
+            continue;
+        }
+        for j in 0..v.os.len {
+            if hit(v.os.at(j), &k, from) {
+                v.dead = true;
+                v.by = sp;
+                v.what = what;
+                break;
+            }
+        }
+    }
+}
+
+// What is held in the places s is read.
+fn loaded(s: *u.List.[Org], sp: u.Span) void {
+    for o in s.items() {
+        if ((o.lev == 0) or (o.lev == 3)) and u.notnil(o.l) {
+            used(o.l, sp);
+        }
+    }
+}
+
+// The places s may have been changed: what is in their owners' memory ends.
+fn changed(s: *u.List.[Org], sp: u.Span, what: []u8) void {
+    for i in 0..s.len {
+        let o = s.get(i);
+        end(o, o.own + 1, sp, what);
+    }
+}
+
+// What a call may do to the memory of globals, which a signature doesn't say.
+fn globals_changed(e: *mut ast.Expr, what: []u8) void {
+    let mut ready = false;
+    let mut does = fx.Effects.none();
+    for i in 0..g_vars.len {
+        for o in g_vars.at(i).os.copy().items() {
+            if u.isnil(o.d) or (o.own == 0) or not o.d.is_mut or g_vars.at(i).dead {
+                continue;
+            }
+            if g_effects and not ready {
+                ready = true;
+                does = fx.of_call(e);
+            }
+            if not g_effects or does.sets(o.d) or (does.freed(o.d).len > 0) {
+                end(Org.{ l: u.nil.[ast.Local](), d: o.d, lev: o.lev, own: 0, f: ANY, old: false }, 1, e.span, what);
+            }
+        }
+    }
+}
+
+fn name_org(o: *Org) []u8 {
+    if u.notnil(o.d) {
+        return o.d.name;
+    }
+    if u.isnil(o.l) {
+        return "?";
+    }
+    return o.l.name;
+}
+
+fn used(l: *mut ast.Local, sp: u.Span) void {
+    let v = var_of(l);
+    if v.dead {
+        v.dead = false;
+        let by = v.by;
+        let what = v.what;
+        say_at(sp, u.f1("'%s' may point to memory that is gone", l.name), by, what);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stores
+// ---------------------------------------------------------------------------
+// Whether f's signature says that argument j may be stored in what its
+// parameter i points to: a `keeps` clause (without `in`, in the first mutable
+// one), or types that share a type parameter, as in push(self, x: T).
+fn keeps(f: *mut ast.Decl, i: usize, j: usize, deep: *mut bool) bool {
+    deep.* = false;
+    let pts = f.param_types;
+    if (i >= pts.len) or (j >= pts.len) or (i == j) or not is_ref(pts[i]) or not pts[i].is_mut {
+        return false;
+    }
+    if pts[i].has_params and pts[j].has_params {
+        return true;
+    }
+    for x in f.kept.items() {
+        if not u.str_eq(x.name, f.params.at(j).name) {
+            continue;
+        }
+        deep.* = x.deep;
+        if x.place.len > 0 {
+            if u.str_eq(x.place, f.params.at(i).name) {
+                return true;
+            }
+            continue;
+        }
+        let mut first: usize = 0;
+        while not is_ref(pts[first]) or not pts[first].is_mut {
+            first += 1;
+        }
+        if first == i {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn param_index(f: *mut ast.Decl, l: *mut ast.Local) usize {
+    for i in 0..f.params.len {
+        if f.params.at(i).local == l {
+            return i;
+        }
+    }
+    return f.params.len;
+}
+
+// Whether the signature says that what q points to may be stored in p's memory.
+fn kept_here(q: *mut ast.Local, lev: u8, p: *mut ast.Local) bool {
+    let mut deep = false;
+    return keeps(g_fn, param_index(g_fn, p), param_index(g_fn, q), &mut deep) and (not deep or (lev == 2));
+}
+
+// s, and what the allocations in it hold in turn.
+fn closed(s: *u.List.[Org]) u.List.[Org] {
+    let mut r = s.copy();
+    let mut i: usize = 0;
+    while i < r.len {
+        let o = r.get(i);
+        i += 1;
+        if (o.lev == 3) and (r.len < 200) {
+            let v = var_of(o.l);
+            for x in v.os.copy().items() {
+                put(&mut r, x);
+            }
+        }
+    }
+    return r;
+}
+
+// The allocations in s are reached through `to` from now on.
+fn hand_over(s: *u.List.[Org], to: Org) void {
+    for o in s.items() {
+        if o.lev == 3 {
+            let v = var_of(o.l);
+            if not v.out {
+                v.out = true;
+                v.to = to;
+            }
+        }
+    }
+}
+
+// Views o are stored in the places t.
+fn store(t: *u.List.[Org], o: *u.List.[Org], sp: u.Span) void {
+    if sema.in_unsafe(sp) {
+        return;
+    }
+    let all = closed(o);
+    for i in 0..t.len {
+        let mut p = t.get(i);
+        if (p.lev == 3) and var_of(p.l).out {
+            store_one(p, o);
+            p = var_of(p.l).to;
+        }
+        if u.notnil(p.d) {
+            for q in all.items() {
+                if u.isnil(q.d) and (q.lev != 3) {
+                    say(sp, u.f2("a view into '%s' is stored in the global '%s'", name_org(&q), p.d.name));
+                    break;
+                }
+            }
+            hand_over(&all, p);
+        } else if (p.lev == 0) or (p.lev == 3) {
+            if (p.lev == 0) {
+                for q in o.items() {
+                    if (q.l == p.l) and (q.lev == 0) and (q.own > 0) {
+                        say(sp, u.f1("'%s' would hold a view into itself", name_org(&p)));
+                    }
+                }
+            }
+            store_one(p, o);
+        } else {
+            for q in all.items() {
+                if (q.lev == 0) and u.notnil(q.l) {
+                    say(sp, u.f2("a view into '%s' is stored where it may outlive it, through '%s'", name_org(&q),
+                                 name_org(&p)));
+                    break;
+                }
+                if (q.lev != 3) and u.notnil(q.l) and (q.l != p.l) and not kept_here(q.l, q.lev, p.l) {
+                    say(sp,
+                        u.f2("this stores a view from '%s' in what '%s' points to, which the signature doesn't say (`keeps`)",
+                             q.l.name, p.l.name));
+                    break;
+                }
+            }
+            hand_over(&all, p);
+        }
+    }
+}
+
+fn store_one(p: Org, o: *u.List.[Org]) void {
+    if u.isnil(p.l) or (o.len == 0) {
+        return;
+    }
+    let mut keep = u.List.[Org].empty();
+    for q in o.items() {
+        if (q.l != p.l) or (q.lev != p.lev) or u.notnil(q.d) {
+            keep.push(q);
+        }
+    }
+    put_all(&mut var_of(p.l).os, &keep);
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+fn callee(e: *mut ast.Expr) *mut ast.Decl {
+    let mut f = ast.decl_of(e);
+    if u.isnil(f) and u.notnil(e.a) and ((e.a.kind == ast.E_IDENT) or (e.a.kind == ast.E_FIELD)) {
+        f = ast.decl_of(e.a);
+    }
+    if u.notnil(f) and (f.kind != ast.D_FN) and (f.kind != ast.D_HOST_FN) {
+        return u.nil.[ast.Decl]();
+    }
+    return f;
+}
+
+fn receiver(e: *mut ast.Expr) *mut ast.Expr {
+    let r = ast.b_of(e);
+    if u.notnil(r) {
+        return r;
+    }
+    if u.notnil(e.a) and (e.a.kind == ast.E_FIELD) {
+        return e.a.a;
+    }
+    return u.nil.[ast.Expr]();
+}
+
+fn from_std(f: *mut ast.Decl) bool {
+    return u.notnil(f) and u.notnil(f.module) and modl.is_library_module(f.module);
+}
+
+fn ends_with(s: []u8, t: []u8) bool {
+    return (s.len >= t.len) and u.str_eq(s[s.len - t.len..], t);
+}
+
+fn is_mem(f: *mut ast.Decl) bool {
+    return from_std(f) and ends_with(f.module.path, "std/mem.ax");
+}
+
+// The places e names.
+fn place(e: *mut ast.Expr, out: *mut u.List.[Org]) void {
+    if u.isnil(e) {
+        return;
+    }
+    let k = e.kind;
+    if k == ast.E_IDENT {
+        let l = ast.local_of(e);
+        if u.notnil(l) {
+            put(out, Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false });
+            return;
+        }
+    }
+    if (k == ast.E_IDENT) or ((k == ast.E_FIELD) and u.notnil(e.a) and (e.a.cat != ast.CAT_VALUE)) {
+        let d = ast.decl_of(e);
+        if u.notnil(d) and (d.kind == ast.D_GLOBAL) {
+            put(out, Org.{ l: u.nil.[ast.Local](), d: d, lev: 0, own: 0, f: ANY, old: false });
+        }
+        return;
+    }
+    if k == ast.E_FIELD {
+        if ast.field_kind_of(e) != ast.FK_STRUCT {
+            value(e.a, out);
+            return;
+        }
+        let mut p = u.List.[Org].empty();
+        if ast.self_mode_of(e) == ast.SELF_DEREF {
+            value(e.a, &mut p);
+        } else {
+            place(e.a, &mut p);
+        }
+        for i in 0..p.len {
+            let mut o = p.get(i);
+            if (o.f == ANY) and (o.own == 0) {
+                o.f = ast.index_of(e);
+            }
+            put(out, o);
+        }
+        return;
+    }
+    if k == ast.E_DEREF {
+        value(e.a, out);
+        return;
+    }
+    if k == ast.E_INDEX {
+        if ast.index_kind_of(e) == ast.IDX_ARRAY {
+            place(e.a, out);
+        } else {
+            value(e.a, out);
+        }
+        skim(ast.b_of(e));
+        return;
+    }
+    if k == ast.E_SLICE {
+        value(e, out);
+        return;
+    }
+    value(e, out);
+}
+
+fn skim(e: *mut ast.Expr) void {
+    let mut o = u.List.[Org].empty();
+    value(e, &mut o);
+}
+
+fn base_type(e: *mut ast.Expr) *mut ast.Type {
+    let mut t = e.a.ty;
+    if u.notnil(t) and (t.kind == ast.TY_PTR) {
+        t = t.elem;
+    }
+    return t;
+}
+
+threadlocal let mut g_inside: bool = false;
+
+// Walks e in order; what its value may point into, into out. What unsafe(...)
+// gives is trusted to point into nothing that ends.
+fn value(e: *mut ast.Expr, out: *mut u.List.[Org]) void {
+    if u.isnil(e) {
+        return;
+    }
+    if not g_inside and sema.in_unsafe(e.span) {
+        g_inside = true;
+        let mut o = u.List.[Org].empty();
+        value_of(e, &mut o);
+        g_inside = false;
+        return;
+    }
+    value_of(e, out);
+}
+
+fn value_of(e: *mut ast.Expr, out: *mut u.List.[Org]) void {
+    if u.isnil(e) {
+        return;
+    }
+    let k = e.kind;
+    let keep = u.notnil(e.ty) and holds(e.ty) and (e.cat == ast.CAT_VALUE);
+    if k == ast.E_IDENT {
+        let l = ast.local_of(e);
+        if u.isnil(l) and keep {
+            let mut p = u.List.[Org].empty();
+            place(e, &mut p);
+            held_in(&p, out);
+        }
+        if u.notnil(l) {
+            if holds(l.ty) {
+                used(l, e.span);
+                if keep {
+                    put_all(out, &var_of(l).os);
+                }
+            }
+            if sema.type_is_nocopy(l.ty) {
+                end(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false }, 1, e.span, "it was moved");
+            }
+        }
+        return;
+    }
+    if k == ast.E_CONV {
+        if u.notnil(e.ty) and (e.ty.kind == ast.TY_SLICE) and u.notnil(e.a) and u.notnil(e.a.ty) and
+           (e.a.ty.kind == ast.TY_ARRAY) {
+            place(e.a, out);
+        } else {
+            value(e.a, out);
+        }
+        return;
+    }
+    if k == ast.E_UNARY {
+        if ast.op_of(e) == lx.TK_AMP {
+            place(e.a, out);
+        } else {
+            value(e.a, out);
+        }
+        return;
+    }
+    if k == ast.E_SLICE {
+        let mut o = u.List.[Org].empty();
+        if ast.index_kind_of(e) == ast.IDX_ARRAY {
+            place(e.a, &mut o);
+        } else {
+            value(e.a, &mut o);
+        }
+        skim(ast.b_of(e));
+        skim(ast.c_of(e));
+        if keep {
+            put_all(out, &o);
+        }
+        return;
+    }
+    if (k == ast.E_FIELD) and u.notnil(e.a) and (e.a.cat == ast.CAT_VALUE) {
+        let fk = ast.field_kind_of(e);
+        if (fk == ast.FK_SLICE_LEN) or (fk == ast.FK_ARRAY_LEN) {
+            if e.a.kind != ast.E_IDENT {
+                skim(e.a);
+            }
+            return;
+        }
+        if fk == ast.FK_STRUCT {
+            let mut p = u.List.[Org].empty();
+            if e.a.kind == ast.E_CALL {
+                value(e.a, &mut p);
+                if keep and (ast.self_mode_of(e) != ast.SELF_DEREF) {
+                    put_all(out, &p);
+                    return;
+                }
+            } else {
+                if (e.a.kind == ast.E_IDENT) and u.notnil(ast.local_of(e.a)) and holds(e.ty) {
+                    used(ast.local_of(e.a), e.a.span);
+                }
+                place(e, &mut p);
+            }
+            if not keep {
+                return;
+            }
+            let bt = base_type(e);
+            if u.notnil(bt) and (bt.kind == ast.TY_STRUCT) and
+               own_field(bt.decl, @int_cast(usize, ast.index_of(e)), e.ty) {
+                deeper(&p, out);
+            } else {
+                loaded(&p, e.span);
+                held_in(&p, out);
+            }
+            return;
+        }
+        value(e.a, out);
+        return;
+    }
+    if (k == ast.E_FIELD) or (k == ast.E_DEREF) or (k == ast.E_INDEX) {
+        let mut p = u.List.[Org].empty();
+        place(e, &mut p);
+        if keep {
+            loaded(&p, e.span);
+            held_in(&p, out);
+        }
+        return;
+    }
+    if k == ast.E_STRUCT_LIT {
+        if u.notnil(e.more) {
+            for i in 0..e.more.inits.len {
+                value(e.more.inits.at_mut(i).value, out);
+            }
+        }
+        return;
+    }
+    if (k == ast.E_CATCH) or (k == ast.E_ORELSE) {
+        value(e.a, out);
+        let before = copy_vars(&g_vars);
+        let hb = ast.handler_block(e);
+        let mut leaves = false;
+        match ast.more(e).handler {
+            .Return(h) => {
+                ret(h);
+                leaves = true;
+            }
+            .Break => {
+                jump(0, true);
+                leaves = true;
+            }
+            .Continue => {
+                jump(0, false);
+                leaves = true;
+            }
+            .Value(h) => { value(h, out); }
+            .Block(b) => {
+                stmt(b);
+                leaves = hb.diverges;
+            }
+        }
+        if leaves {
+            g_vars = before;
+        } else {
+            g_vars = merged(&before, &g_vars);
+        }
+        return;
+    }
+    if k == ast.E_BUILTIN {
+        let b = ast.builtin_of(e);
+        let mut os: [2]u.List.[Org] = [u.List.[Org].empty(), u.List.[Org].empty()];
+        if u.notnil(e.more) {
+            for i in 0..e.more.bargs.len {
+                let a = e.more.bargs.at_mut(i).e;
+                let mut o = u.List.[Org].empty();
+                value(a, &mut o);
+                if keep and (b != ast.BI_INT_FROM_PTR) {
+                    if (b == ast.BI_SWAP) {
+                        held_in(&o, out);
+                    } else {
+                        put_all(out, &o);
+                    }
+                }
+                if (b == ast.BI_SWAP) and u.notnil(a) and is_ref(a.ty) and owns(a.ty.elem, 0) {
+                    changed(&o, e.span, "it was swapped");
+                }
+                if i < 2 {
+                    os[i] = o;
+                }
+            }
+        }
+        if ((b == ast.BI_SWAP) or (b == ast.BI_MEM_COPY) or (b == ast.BI_MEM_SET)) and u.notnil(e.more) and
+           (e.more.bargs.len > 1) and u.notnil(e.more.bargs.at_mut(0).e) and is_ref(e.more.bargs.at_mut(0).e.ty) and
+           holds(e.more.bargs.at_mut(0).e.ty.elem) {
+            // (each holds what the other did)
+            let mut from = u.List.[Org].empty();
+            if b == ast.BI_MEM_SET {
+                from = os[1].copy();
+            } else {
+                held_in(&os[1], &mut from);
+            }
+            let mut back = u.List.[Org].empty();
+            held_in(&os[0], &mut back);
+            store(&os[0], &from, e.span);
+            if b == ast.BI_SWAP {
+                store(&os[1], &back, e.span);
+            }
+        }
+        return;
+    }
+    if k == ast.E_TRY {
+        value(e.a, out);
+        failing();
+        return;
+    }
+    if k == ast.E_CALL {
+        call(e, keep, out);
+        return;
+    }
+    if (k == ast.E_ARRAY_LIT) {
+        for a in ast.args_of(e).items() {
+            value(a, out);
+        }
+        return;
+    }
+    value(e.a, out);
+    let mut o = u.List.[Org].empty();
+    value(ast.b_of(e), &mut o);
+    value(ast.c_of(e), &mut o);
+}
+
+struct Arg {
+    os: u.List.[Org],
+    t: *mut ast.Type,
+    sp: u.Span,
+    log: usize,
+    e: *mut ast.Expr,
+}
+
+// The caller's type for parameter i: pt is the declared one, which may name
+// type parameters.
+fn arg_type(e: *mut ast.Expr, pt: *mut ast.Type) *mut ast.Type {
+    if u.isnil(e) or u.isnil(e.ty) {
+        return pt;
+    }
+    if u.notnil(pt) and is_ref(pt) and is_ref(e.ty) and not pt.is_mut {
+        if not pt.has_params or (pt.kind != e.ty.kind) {
+            return pt;
+        }
+        if pt.kind == ast.TY_PTR {
+            return ty.type_ptr(e.ty.elem, false);
+        }
+        return ty.type_slice(e.ty.elem, false);
+    }
+    if u.notnil(pt) and pt.has_params {
+        return e.ty;
+    }
+    return pt;
+}
+
+// The methods of std's containers whose result is the memory itself, not a view
+// into the container: `from ()`, which these modules can't say while the seed
+// that compiles them doesn't know it.
+fn gives_away(f: *mut ast.Decl) bool {
+    let p = f.module.path;
+    return from_std(f) and (u.str_eq(f.name, "take") or u.str_eq(f.name, "release")) and
+           (ends_with(p, "std/mem.ax") or ends_with(p, "std/str.ax") or ends_with(p, "std/collections/vec.ax"));
+}
+
+// The methods of these modules that make a Writer or Reader of the object itself,
+// not of what it owns, which the *mut void in it doesn't tell.
+fn makes_stream(f: *mut ast.Decl) bool {
+    let p = f.module.path;
+    return (u.str_eq(f.name, "writer") or u.str_eq(f.name, "reader")) and
+           (ends_with(p, "std/str.ax") or ends_with(p, "std/io.ax") or ends_with(p, "std/os/process.ax"));
+}
+
+// The methods of std's Arena that allocate: they move and free nothing, so what
+// it gave out before stays.
+fn only_adds(f: *mut ast.Decl) bool {
+    return from_std(f) and ends_with(f.module.path, "std/collections/arena.ax") and
+           (u.str_eq(f.name, "bytes") or u.str_eq(f.name, "dup") or u.str_eq(f.name, "copy"));
+}
+
+// Whether f's signature says what it keeps and gives back: that is checked in a
+// module with the rules. Elsewhere, and of a function value, what the types
+// allow may happen.
+fn says(f: *mut ast.Decl) bool {
+    return u.notnil(f) and (f.has_from or (f.kept.len > 0) or (u.notnil(f.module) and f.module.borrows));
+}
+
+// Whether the views in a value of t are all inside values of type parameters.
+fn only_params(t: *mut ast.Type) bool {
+    let mut a = u.List.[*mut ast.Type].empty();
+    views(t, &mut a, false);
+    for x in a.items() {
+        if x.kind != ast.TY_PARAM {
+            return false;
+        }
+    }
+    return a.len > 0;
+}
+
+fn call(e: *mut ast.Expr, keep: bool, out: *mut u.List.[Org]) void {
+    let list = ast.args_of(e);
+    if ast.call_kind_of(e) == ast.CALLK_VARIANT {
+        for a in list.items() {
+            value(a, out);
+        }
+        return;
+    }
+    let f = callee(e);
+    let mut args = u.List.[Arg].empty();
+    let mut pts: []mut *mut ast.Type = [];
+    let mut first: usize = 0;
+    let what = u.f1("'%s' may change it", u.pick(u.notnil(f), f_name(f), "a function value"));
+    if u.notnil(f) {
+        pts = f.param_types;
+        if (f.self_kind != ast.SELF_NONE) and (list.len + 1 == pts.len) {
+            first = 1;
+            let r = receiver(e);
+            let mut o = u.List.[Org].empty();
+            let mut rt = pts[0];
+            if u.notnil(r) and u.notnil(r.ty) and (r.cat == ast.CAT_VALUE) {
+                let is_ptr = r.ty.kind == ast.TY_PTR;
+                let quiet = from_std(f) and (u.str_eq(f.name, "deinit") or u.str_eq(f.name, "clear"));
+                if quiet and (r.kind == ast.E_IDENT) and u.notnil(ast.local_of(r)) and not is_ptr {
+                    // (an empty container holds no view)
+                    let v = var_of(ast.local_of(r));
+                    v.dead = false;
+                    if not v.l.is_param {
+                        v.os = u.List.[Org].empty();
+                    }
+                }
+                if is_ptr or (f.self_kind == ast.SELF_VALUE) {
+                    value(r, &mut o);
+                } else {
+                    if (r.kind == ast.E_IDENT) and u.notnil(ast.local_of(r)) and holds(r.ty) {
+                        used(ast.local_of(r), r.span);
+                    }
+                    place(r, &mut o);
+                }
+                if pts[0].has_params {
+                    if is_ptr {
+                        rt = r.ty;
+                    } else if f.self_kind != ast.SELF_VALUE {
+                        rt = ty.type_ptr(r.ty, pts[0].is_mut);
+                    }
+                }
+            }
+            args.push(Arg.{ os: o, t: rt, sp: e.span, log: g_log.len, e: r });
+        }
+    } else if u.notnil(e.a) and u.notnil(e.a.ty) and (e.a.ty.kind == ast.TY_FN) {
+        skim(e.a);
+        pts = e.a.ty.params;
+    }
+    for i in 0..list.len {
+        let mut o = u.List.[Org].empty();
+        let a = list.get(i);
+        value(a, &mut o);
+        let mut t = a.ty;
+        if first + i < pts.len {
+            t = arg_type(a, pts[first + i]);
+        }
+        args.push(Arg.{ os: o, t: t, sp: a.span, log: g_log.len, e: a });
+    }
+    // a later argument ended an earlier one
+    for i in 0..args.len {
+        if sema.in_unsafe(e.span) {
+            break;
+        }
+        for j in args.at_mut(i).log..g_log.len {
+            for x in args.at_mut(i).os.items() {
+                if hit(&x, &g_log.at(j).o, g_log.at(j).from) {
+                    say(args.at_mut(i).sp, "a later argument ends what this one points to");
+                }
+            }
+        }
+    }
+    if u.notnil(f) and from_std(f) and (first == 1) and gives_away(f) {
+        changed(&args.at_mut(0).os, e.span, what);
+        return;
+    }
+    if u.notnil(f) and is_mem(f) and u.str_eq(f.name, "forget") {
+        return;
+    }
+    if u.notnil(f) and is_mem(f) and
+       (u.str_eq(f.name, "free") or u.str_eq(f.name, "destroy") or u.str_eq(f.name, "realloc")) and (args.len > 0) {
+        if (args.at_mut(0).os.len == 0) and holds(args.at_mut(0).t) {
+            say(e.span, "frees memory that this function does not show to be its own");
+        }
+        for x in args.at_mut(0).os.items() {
+            if ((x.lev == 1) or (x.lev == 2)) and (x.own == 0) {
+                say(e.span, u.f1("frees what '%s' points to, which this function does not own", x.l.name));
+            }
+            end(x, x.own, e.span, "it was freed");
+        }
+        return;
+    }
+    let trusted = sema.in_unsafe(e.span);
+    let adds = (first == 1) and only_adds(f);
+    for i in 0..args.len {
+        let t = args.at_mut(i).t;
+        if is_ref(t) and holds(t.elem) {
+            loaded(&args.at_mut(i).os, args.at_mut(i).sp);
+        }
+    }
+    // overlap: an argument that can change an owner, and another view into it
+    if not trusted {
+        for i in 0..args.len {
+            if not changes(args.at_mut(i).t) or (adds and (i == 0)) {
+                continue;
+            }
+            for j in 0..args.len {
+                if i == j {
+                    continue;
+                }
+                for x in args.at_mut(i).os.items() {
+                    for y in args.at_mut(j).os.items() {
+                        if hit(&y, &x, x.own + 1) or (hit(&y, &x, x.own) and (i < j) and changes(args.at_mut(j).t)) {
+                            say(args.at_mut(j).sp,
+                                u.f1("this and another argument reach '%s', which the call may change", name_org(&x)));
+                        }
+                    }
+                }
+            }
+        }
+        // what the arguments change
+        for i in 0..args.len {
+            if changes(args.at_mut(i).t) and not (adds and (i == 0)) {
+                changed(&args.at_mut(i).os, e.span, what);
+                let mut inner = u.List.[Org].empty();
+                held_in(&args.at_mut(i).os, &mut inner);
+                if (inner.len > 0) and is_ref(args.at_mut(i).t) and changes(args.at_mut(i).t.elem) {
+                    changed(&inner, e.span, what);
+                }
+            }
+        }
+        globals_changed(e, what);
+        // what may be stored through them
+        for i in 0..args.len {
+            let t = args.at_mut(i).t;
+            if u.isnil(t) or not is_ref(t) or not t.is_mut or not holds(t.elem) or
+               ((i < pts.len) and (pts[i].kind == ast.TY_PARAM)) {  // (a generic body cannot look into a T)
+                continue;
+            }
+            for j in 0..args.len {
+                let a = args.at_mut(j);
+                let mut deep = false;
+                if (i == j) or u.isnil(a.t) or (a.os.len == 0) or (says(f) and not keeps(f, i, j, &mut deep)) or
+                   not may_take(t.elem, a.t, true) {
+                    continue;
+                }
+                let mut o = u.List.[Org].empty();
+                if not deep {
+                    // (what the declared types say: a push(xs: []T) keeps the elements)
+                    let mut into: u8 = 1;
+                    if is_ref(a.t) {
+                        if u.notnil(f) and (i < pts.len) and (j < pts.len) and pts[i].has_params and pts[j].has_params {
+                            into = where_in(pts[i].elem, pts[j], false);
+                        } else {
+                            into = @max(where_in(t.elem, a.t, false), 1);
+                        }
+                    }
+                    if (into & 1) != 0 {
+                        put_all(&mut o, &a.os);
+                    }
+                    if (into & 2) != 0 {
+                        deeper(&a.os, &mut o);
+                    }
+                }
+                if is_ref(a.t) and holds(a.t.elem) and may_take(t.elem, a.t.elem, true) {
+                    held_in(&a.os, &mut o);
+                }
+                store(&args.at_mut(i).os, &o, a.sp);
+            }
+        }
+    }
+    if not keep or trusted {
+        return;
+    }
+    for i in 0..args.len {
+        let a = args.at_mut(i);
+        let mut whole = true;  // into what it points to, not only what is held there
+        if u.notnil(f) {
+            if f.has_from {
+                let mut named = false;
+                for x in f.froms.items() {
+                    if (i < f.params.len) and u.str_eq(f.params.at(i).name, x.name) {
+                        named = true;
+                        whole = not x.deep;
+                    }
+                }
+                if not named {
+                    continue;
+                }
+            } else if (first == 1) and (i > 0) and says(f) {
+                continue;
+            }
+        }
+        if u.isnil(a.t) or not holds(a.t) {
+            continue;
+        }
+        if u.notnil(f) and not f.has_from and (i < pts.len) and pts[i].has_params and only_params(f.ret_type) {
+            // (v.pop() is one of the values that v holds, not a view into v)
+            if is_ref(pts[i]) {
+                held_in(&a.os, out);
+            } else {
+                put_all(out, &a.os);
+            }
+            continue;
+        }
+        // Into what it points to, if the result's own views can (what those
+        // hold is found there); else the result may be a new object that holds it.
+        let stated = u.notnil(f) and f.has_from;
+        let mut into = where_in(e.ty, a.t, true);
+        let direct = into != 0;
+        if not direct and not stated {
+            into = where_in(e.ty, a.t, false);
+        }
+        if sema.type_is_nocopy(e.ty) and is_ref(a.t) and not (u.notnil(f) and f.has_from) {
+            into = 0;  // (an owner given away: only the views it holds stay)
+        }
+        if (into == 0) and u.notnil(f) and f.has_from {
+            into = 3;
+        }
+        if (into == 3) and (first == 1) and from_std(f) and makes_stream(f) {
+            into = 1;
+        }
+        if whole and ((into & 1) != 0) {
+            put_all(out, &a.os);
+        }
+        if whole and ((into & 2) != 0) {
+            deeper(&a.os, out);
+        }
+        if is_ref(a.t) and holds(a.t.elem) and may_take(e.ty, a.t.elem, not direct) {
+            held_in(&a.os, out);
+        }
+    }
+}
+
+fn f_name(f: *mut ast.Decl) []u8 {
+    if u.isnil(f) {
+        return "";
+    }
+    return f.name;
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+fn copy_vars(s: *u.List.[Var]) u.List.[Var] {
+    let mut r = u.List.[Var].empty();
+    for i in 0..s.len {
+        let mut v = s.get(i);
+        v.os = v.os.copy();
+        r.push(v);
+    }
+    return r;
+}
+
+fn same_vars(a: *u.List.[Var], b: *u.List.[Var]) bool {
+    if a.len != b.len {
+        return false;
+    }
+    for i in 0..a.len {
+        let x = a.at(i);
+        let y = b.at(i);
+        if (x.l != y.l) or (x.os.len != y.os.len) or (x.dead != y.dead) or (x.out != y.out) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn merged(a: *u.List.[Var], b: *u.List.[Var]) u.List.[Var] {
+    let mut r = copy_vars(a);
+    for i in 0..b.len {
+        let v = b.at(i);
+        let mut found = false;
+        for j in 0..r.len {
+            let w = r.at_mut(j);
+            if w.l == v.l {
+                found = true;
+                put_all(&mut w.os, &v.os);
+                if v.out and not w.out {
+                    w.out = true;
+                    w.to = v.to;
+                }
+                if v.dead and not w.dead {
+                    w.dead = true;
+                    w.by = v.by;
+                    w.what = v.what;
+                }
+            }
+        }
+        if not found {
+            let mut c = v.*;
+            c.os = c.os.copy();
+            r.push(c);
+        }
+    }
+    return r;
+}
+
+// The locals of a scope that ends: views into them do too.
+fn close_scope(first: usize, sp: u.Span) void {
+    for i in first..g_scope.len {
+        let l = g_scope.get(i);
+        end(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false }, 0, sp,
+            u.f1("'%s' ended with its block", l.name));
+    }
+}
+
+// l is given a new allocation: what points into the last one it was given
+// points into an old one now. Whether anything does.
+fn aged(l: *mut ast.Local) bool {
+    let mut any = false;
+    for i in 0..g_vars.len {
+        let v = g_vars.at_mut(i);
+        let mut has = false;
+        for j in 0..v.os.len {
+            has = has or ((v.os.at(j).lev == 3) and (v.os.at(j).l == l));
+        }
+        if has {
+            let mut n = u.List.[Org].empty();
+            for x in v.os.items() {
+                let mut y = x;
+                if (x.lev == 3) and (x.l == l) {
+                    y.old = true;
+                }
+                put(&mut n, y);
+            }
+            v.os = n;
+            any = any or (v.l != l);
+        }
+    }
+    return any;
+}
+
+fn bind(l: *mut ast.Local, o: *u.List.[Org]) void {
+    if u.isnil(l) {
+        return;
+    }
+    g_scope.push(l);
+    if not holds(l.ty) {
+        return;
+    }
+    let fresh = is_ref(l.ty) and l.ty.is_mut and (o.len == 0);
+    let kept = fresh and aged(l);
+    let v = var_of(l);
+    let before = v.os.copy();
+    v.dead = false;
+    v.os = o.copy();
+    if kept {
+        // (what the ones before it hold is found here too)
+        for x in before.items() {
+            if (x.lev != 3) or (x.l != l) {
+                v.os.push(x);
+            }
+        }
+    }
+    if fresh {
+        v.os.push(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 3, own: 0, f: ANY, old: false });
+    }
+}
+
+fn arm(s: *mut ast.Stmt, l: *mut ast.Local, o: *u.List.[Org], before: *u.List.[Var], acc: *mut u.List.[Var],
+       any: *mut bool) void {
+    g_vars = copy_vars(before);
+    let scope = g_scope.len;
+    if u.notnil(l) {
+        bind(l, o);
+    }
+    if u.notnil(s) {
+        stmt(s);
+        if s.diverges {
+            g_scope.len = scope;
+            return;
+        }
+        close_scope(scope, s.span);
+    }
+    g_scope.len = scope;
+    if any.* {
+        acc.* = merged(acc, &g_vars);
+    } else {
+        acc.* = copy_vars(&g_vars);
+        any.* = true;
+    }
+}
+
+fn run_defers(first: usize, err: bool) void {
+    let mut i = g_defers.len;
+    while i > first {
+        i -= 1;
+        let d = g_defers.get(i);
+        if err or u.isnil(d.more) or not d.more.on_error {
+            // (what it defers itself ends with it)
+            let n = g_defers.len;
+            stmt(d.body);
+            g_defers.len = n;
+        }
+    }
+}
+
+// The way out that an error takes: what is deferred runs.
+fn failing() void {
+    if g_defers.len == 0 {
+        return;
+    }
+    let before = copy_vars(&g_vars);
+    let log = g_log.len;
+    run_defers(0, true);
+    g_vars = before;
+    g_log.len = log;
+}
+
+// A break or continue out of the loop that is `depth` loops out.
+fn jump(depth: i32, ends: bool) void {
+    let d = @int_cast(usize, depth);
+    if d >= g_loops.len {
+        return;
+    }
+    let before = copy_vars(&g_vars);
+    let n = g_loops.len - 1 - d;
+    run_defers(g_loops.at(n).defers, false);
+    let l = g_loops.at_mut(n);
+    if ends {
+        l.ends = joined(&l.ends, l.any);
+        l.any = true;
+    } else {
+        l.next = joined(&l.next, l.more);
+        l.more = true;
+    }
+    g_vars = before;
+}
+
+fn joined(a: *u.List.[Var], any: bool) u.List.[Var] {
+    if any {
+        return merged(a, &g_vars);
+    }
+    return copy_vars(&g_vars);
+}
+
+// return e
+fn ret(e: *mut ast.Expr) void {
+    let mut o = u.List.[Org].empty();
+    value(e, &mut o);
+    if u.notnil(e) {
+        leave(&o, e.span);
+    }
+    let all = closed(&o);
+    let at = g_log.len;
+    run_defers(0, false);
+    if u.isnil(e) {
+        return;
+    }
+    for j in at..g_log.len {
+        for x in all.items() {
+            if hit(&x, &g_log.at(j).o, g_log.at(j).from) {
+                say_at(e.span, "a deferred statement ends what this returns a view into", g_log.at(j).sp,
+                       g_log.at(j).what);
+            }
+        }
+    }
+    let mut x = e;
+    while (x.kind == ast.E_CONV) and u.notnil(x.a) {
+        x = x.a;
+    }
+    if u.notnil(x.ty) and ((x.ty.kind == ast.TY_ERRUNION) or (x.ty.kind == ast.TY_ERROR)) {
+        failing();
+    }
+}
+
+fn leave(s: *u.List.[Org], sp: u.Span) void {
+    if sema.in_unsafe(sp) {
+        return;
+    }
+    let o = closed(s);
+    for i in 0..o.len {
+        let x = o.get(i);
+        if (x.lev == 0) and u.notnil(x.l) {
+            say(sp, u.f1("returns a view into '%s', which ends here", x.l.name));
+            return;
+        }
+        if ((x.lev != 1) and (x.lev != 2)) or u.isnil(x.l) {
+            continue;
+        }
+        let mut ok = true;
+        if g_fn.has_from {
+            ok = false;
+            for n in g_fn.froms.items() {
+                if u.str_eq(n.name, x.l.name) and ((x.lev == 2) or not n.deep) {
+                    ok = true;
+                }
+            }
+        } else if g_fn.self_kind != ast.SELF_NONE {
+            ok = x.l == g_fn.params.at(0).local;
+        }
+        if not g_fn.has_from and (x.lev == 1) and is_ref(var_of(x.l).l.ty) and sema.type_is_nocopy(g_fn.ret_type) {
+            ok = false;
+        }
+        if not ok {
+            say(sp, u.f1("returns a view from '%s': the signature has to say so", x.l.name));
+            return;
+        }
+    }
+}
+
+struct Over {
+    s: *mut ast.Stmt,
+    l: *mut ast.Local,
+}
+
+threadlocal let mut g_overs: u.List.[Over] = u.List.[Over].{ data: unsafe(@ptr_from_int(*mut Over, 0)), len: 0,
+                                                             cap: 0 };
+
+// The slice that a `for` goes over, as a variable of its own.
+fn loop_slice(s: *mut ast.Stmt) *mut ast.Local {
+    for x in g_overs.items() {
+        if x.s == s {
+            return x.l;
+        }
+    }
+    let l = u.new.[ast.Local]();
+    l.name = "the slice this loop goes over";
+    l.ty = s.e.ty;
+    l.span = s.e.span;
+    g_overs.push(Over.{ s: s, l: l });
+    return l;
+}
+
+fn stmt(s: *mut ast.Stmt) void {
+    if u.isnil(s) {
+        return;
+    }
+    let k = s.kind;
+    if k == ast.S_BLOCK {
+        let first = g_defers.len;
+        let scope = g_scope.len;
+        let mut leaves = false;
+        for st in s.stmts.items() {
+            stmt(st);
+            if st.diverges {
+                leaves = true;
+                break;
+            }
+        }
+        if not leaves {
+            run_defers(first, false);
+            close_scope(scope, s.span);
+        }
+        g_defers.len = first;
+        g_scope.len = scope;
+        return;
+    }
+    if k == ast.S_DEFER {
+        g_defers.push(s);
+        return;
+    }
+    if k == ast.S_RETURN {
+        ret(s.e);
+        return;
+    }
+    if (k == ast.S_BREAK) or (k == ast.S_CONTINUE) {
+        jump(s.jump_depth, k == ast.S_BREAK);
+        return;
+    }
+    if k == ast.S_LET {
+        let mut o = u.List.[Org].empty();
+        value(s.e, &mut o);
+        bind(s.local, &o);
+        return;
+    }
+    if k == ast.S_ASSIGN {
+        let mut o = u.List.[Org].empty();
+        value(s.e2, &mut o);
+        if s.op != lx.TK_EQ {
+            return;
+        }
+        if u.notnil(s.e) and (s.e.kind == ast.E_IDENT) and u.notnil(ast.local_of(s.e)) {
+            let l = ast.local_of(s.e);
+            if not is_ref(l.ty) and owns(l.ty, 0) {
+                end(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false }, 1, s.span,
+                    "it was assigned to");
+            }
+            let n = g_scope.len;
+            bind(l, &o);
+            g_scope.len = n;
+            return;
+        }
+        let mut p = u.List.[Org].empty();
+        place(s.e, &mut p);
+        if u.notnil(s.e) and u.notnil(s.e.ty) {
+            let bt = field_owner(s.e);
+            if u.notnil(bt) and own_field(bt.decl, @int_cast(usize, ast.index_of(s.e)), s.e.ty) {
+                changed(&p, s.span, "its memory was replaced");
+                // what was given away is reached through its owner now
+                for i in 0..g_vars.len {
+                    let v = g_vars.at_mut(i);
+                    for x in o.items() {
+                        if x.lev != 3 {
+                            continue;
+                        }
+                        for y in v.os.copy().items() {
+                            if (y.lev == 3) and (y.l == x.l) {
+                                deeper(&p, &mut v.os);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            if owns(s.e.ty, 0) {
+                changed(&p, s.span, "it was assigned to");
+            }
+            if holds(s.e.ty) {
+                store(&p, &o, s.span);
+            }
+        }
+        return;
+    }
+    if k == ast.S_IF {
+        let mut o = u.List.[Org].empty();
+        value(s.e, &mut o);
+        let before = copy_vars(&g_vars);
+        let mut acc = u.List.[Var].empty();
+        let mut any = false;
+        let c = payload(s.e, s.local, &o);
+        arm(s.body, s.local, &c, &before, &mut acc, &mut any);
+        arm(s.els, u.nil.[ast.Local](), &o, &before, &mut acc, &mut any);
+        g_vars = acc;
+        return;
+    }
+    if k == ast.S_MATCH {
+        let mut o = u.List.[Org].empty();
+        value(s.e, &mut o);
+        let before = copy_vars(&g_vars);
+        let mut acc = u.List.[Var].empty();
+        let mut any = false;
+        if u.notnil(s.more) {
+            for i in 0..s.more.arms.len {
+                let a = s.more.arms.at_mut(i);
+                if not a.alt {
+                    let c = payload(s.e, a.bind_local, &o);
+                    arm(a.body, a.bind_local, &c, &before, &mut acc, &mut any);
+                }
+            }
+        }
+        g_vars = acc;
+        return;
+    }
+    if (k == ast.S_WHILE) or (k == ast.S_LOOP) or (k == ast.S_FOR) {
+        let mut o = u.List.[Org].empty();
+        value(s.e, &mut o);
+        skim(s.e2);
+        let mut over = u.nil.[ast.Local]();
+        let mut c = u.List.[Org].empty();
+        if (k == ast.S_FOR) and u.notnil(s.e) {
+            if u.notnil(s.more) and s.more.ref_iter {
+                if is_ref(s.e.ty) {
+                    put_all(&mut c, &o);
+                } else {
+                    place(s.e, &mut c);
+                }
+            } else if is_ref(s.e.ty) {
+                held_in(&o, &mut c);
+            } else {
+                put_all(&mut c, &o);
+            }
+            if is_ref(s.e.ty) {
+                over = loop_slice(s);
+                bind(over, &o);
+            }
+        } else {
+            c = payload(s.e, s.local, &o);
+        }
+        g_loops.push(Loop.{ defers: g_defers.len, ends: u.List.[Var].empty(), any: false, next: u.List.[Var].empty(),
+                            more: false });
+        let me = g_loops.len - 1;
+        // The state at the head of the loop, until another round adds nothing.
+        // (A `while` ends there, a `loop` only by a break.)
+        let mut head = copy_vars(&g_vars);
+        let mut n: i32 = 0;
+        loop {
+            n += 1;
+            g_loops.at_mut(me).more = false;
+            let mut acc = u.List.[Var].empty();
+            let mut any = false;
+            arm(s.body, s.local, &c, &head, &mut acc, &mut any);
+            if g_loops.at(me).more {
+                g_vars = copy_vars(&g_loops.at(me).next);
+                if any {
+                    g_vars = merged(&acc, &g_vars);
+                }
+                any = true;
+            } else if any {
+                g_vars = acc;
+            }
+            if not any {
+                g_vars = copy_vars(&head);
+                break;
+            }
+            if u.notnil(over) {
+                used(over, s.e.span);
+            } else {
+                o = u.List.[Org].empty();
+                value(s.e, &mut o);
+                skim(s.e2);
+                c = payload(s.e, s.local, &o);
+            }
+            let next = merged(&head, &g_vars);
+            if (n >= 12) or same_vars(&next, &head) {
+                g_vars = next;
+                break;
+            }
+            head = next;
+        }
+        if g_loops.at(me).any {
+            if k == ast.S_LOOP {
+                g_vars = copy_vars(&g_loops.at(me).ends);
+            } else {
+                g_vars = merged(&g_vars, &g_loops.at(me).ends);
+            }
+        }
+        g_loops.len = me;
+        return;
+    }
+    skim(s.e);
+    skim(s.e2);
+    stmt(s.body);
+    stmt(s.els);
+    for st in s.stmts.items() {
+        stmt(st);
+    }
+}
+
+fn field_owner(e: *mut ast.Expr) *mut ast.Type {
+    if (e.kind != ast.E_FIELD) or (ast.field_kind_of(e) != ast.FK_STRUCT) or u.isnil(e.a) {
+        return u.nil.[ast.Type]();
+    }
+    let t = base_type(e);
+    if u.isnil(t) or (t.kind != ast.TY_STRUCT) {
+        return u.nil.[ast.Type]();
+    }
+    return t;
+}
+
+// What a pattern's variable points into, for a value e that points into o:
+// into e's payload when e is a pointer to it.
+fn payload(e: *mut ast.Expr, l: *mut ast.Local, o: *u.List.[Org]) u.List.[Org] {
+    let mut c = u.List.[Org].empty();
+    if u.isnil(e) or u.isnil(l) or u.isnil(e.ty) {
+        return c;
+    }
+    if e.ty.kind == ast.TY_PTR {
+        deeper(o, &mut c);
+        return c;
+    }
+    put_all(&mut c, o);
+    return c;
+}
+
+fn check_fn(d: *mut ast.Decl) void {
+    if (d.kind != ast.D_FN) or u.isnil(d.body) or d.is_unsafe {
+        return;
+    }
+    g_vars = u.List.[Var].empty();
+    g_log = u.List.[Kill].empty();
+    g_defers = u.List.[*mut ast.Stmt].empty();
+    g_inside = false;
+    g_overs = u.List.[Over].empty();
+    g_loops = u.List.[Loop].empty();
+    g_scope = u.List.[*mut ast.Local].empty();
+    g_fn = d;
+    stmt(d.body);
+}
+
+/// E0716 for the program's own modules that say `@borrows;`. Whether effects.ax
+/// can be asked: once origins.ax has gone over the program.
+pub fn check_program(effects: bool) void {
+    g_effects = effects;
+    let mut first = true;
+    for m in modl.g_prog.modules.items() {
+        if not modl.own_module(m) or not m.borrows {
+            continue;
+        }
+        if first and effects {
+            fx.start();
+        }
+        first = false;
+        for d in m.decls.items() {
+            check_fn(d);
+            for md in d.methods.items() {
+                check_fn(md);
+            }
+        }
+    }
+}

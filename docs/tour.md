@@ -375,10 +375,11 @@ The checks stop at two rules a program keeps itself (spec §12.1). Raw pointers 
 inside the object it came from. What could break that must be marked `unsafe`, and
 `axiom audit` lists every such place in a program and its dependencies. And memory is not
 used after it is freed: a slice of a buffer that was freed, or that a `Vec` moved when it
-grew, still reaches the old memory. The compiler rejects that where it can see it, in a
-function's local variables and through the functions it calls (`E0710`, `E0711`). A
-pointer kept in a field or a global is not followed: the address sanitizer catches those
-at run time, in `axiom test` and in other builds with `--sanitize=address`. Everything
+grew, still reaches the old memory. The compiler rejects that where it can see it, through
+the functions it calls and what is stored in fields and containers (`E0710`, `E0711`). In
+a module that says `@borrows;`, what it cannot follow is an error too (`E0716`, spec
+§12.10). The address sanitizer catches the rest at run time, in `axiom test` and in other
+builds with `--sanitize=address`. Everything
 else is checked.
 
 ## Generics
