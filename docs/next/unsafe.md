@@ -32,7 +32,8 @@
 - The same error is reported for a pointer to a union's payload (`match &mut v`) used after
   the union was overwritten, which could read a payload of another type.
 - Arguments for `noalias` parameters that overlap now trap (`T0012`) in every build, not
-  only under the address sanitizer. An `unsafe fn` is not checked.
+  only under the address sanitizer. Two that are not `mut` may overlap: nothing is written
+  through either. An `unsafe fn` is not checked.
 
 ## Library
 

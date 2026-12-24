@@ -2047,8 +2047,10 @@ can break either. What happens when a rule is broken depends on the target:
 A parameter declared `noalias` (§3.2; `noalias` is a reserved keyword, §2.4, parsed
 strictly LL(1)) says of pointers and slices (`*T`, `*mut T`, `[]T`, `[]mut T`) that, while
 the function runs, the memory the parameter points at doesn't overlap what any other
-pointer or slice parameter of the same call points at, and compilers rely on it. The
-function checks it as it starts: a call whose arguments overlap traps with `T0012`. An
+pointer or slice parameter of the same call points at, and compilers rely on it. Two
+parameters that are not `mut` may overlap all the same: nothing is written through either.
+The function checks it as it starts: a call whose arguments overlap, one of the two a `mut`
+pointer or slice, traps with `T0012`. An
 `unsafe fn` (§12.9) has no such check: there it is a promise its caller makes, and breaking
 it is undefined behavior as any other breach of the access rule is. Nor do the private
 functions of `std` and `lib`, except under `--sanitize=address`.
@@ -4167,7 +4169,7 @@ This is the complete list of runtime traps. Each has a stable code.
 | `T0009` | Invalid function pointer or signature mismatch (`call_indirect`) |
 | `T0010` | Misaligned atomic access (§12.8.3) |
 | `T0011` | Expectation failed: `@expect` / `@expect_eq` (§17.1) |
-| `T0012` | Memory error found by the address sanitizer (§16.8); arguments for `noalias` parameters that overlap (§12.1) |
+| `T0012` | Memory error found by the address sanitizer (§16.8); arguments for `noalias` parameters that overlap, one of them `mut` (§12.1) |
 | `T0013` | A function compiled for processor extensions the running processor lacks (`@features`, §13.4) |
 
 Nothing else traps. The only undefined behavior is an access that breaks the rule of §12.1

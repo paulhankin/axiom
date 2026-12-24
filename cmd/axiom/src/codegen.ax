@@ -1522,7 +1522,8 @@ fn has_noalias_param(d: *ast.Decl) bool {
     return false;
 }
 
-fn emit_noalias_checks(d: *ast.Decl, addrs: *u.List.[*mut ir.Value], sizes: *u.List.[*mut ir.Value]) void {
+fn emit_noalias_checks(fi: *cx.FnInst, addrs: *u.List.[*mut ir.Value], sizes: *u.List.[*mut ir.Value]) void {
+    let d = fi.decl;
     let z = cx.usz(0);
     for i in 0..d.params.len {
         let ai = addrs.get(i);
@@ -1535,17 +1536,30 @@ fn emit_noalias_checks(d: *ast.Decl, addrs: *u.List.[*mut ir.Value], sizes: *u.L
             if not ni and not d.params.at(j).is_noalias {
                 continue;
             }
+            // (nothing is written through either: they may overlap)
+            if not fi.fnty.params[i].is_mut and not fi.fnty.params[j].is_mut {
+                continue;
+            }
             let aj = addrs.get(j);
             let szj = sizes.get(j);
             if u.isnil(aj) or u.isnil(szj) {
                 continue;
             }
-            let both_nz = cx.b_and(cx.icmp(ir.IntNE, szi, z), cx.icmp(ir.IntNE, szj, z));
-            let le = cx.icmp(ir.IntULE, ai, aj);
-            let diff = cx.sel(le, cx.b_sub(aj, ai), cx.b_sub(ai, aj));
-            let bound = cx.sel(le, szi, szj);
-            let ok = cx.b_or(cx.b_not(both_nz), cx.icmp(ir.IntUGE, diff, bound));
+            // They overlap if one starts in the other, unless one is empty, which
+            // only a pair that seems to overlap is tested for.
+            let near = cx.b_or(cx.icmp(ir.IntULT, cx.b_sub(aj, ai), szi), cx.icmp(ir.IntULT, cx.b_sub(ai, aj), szj));
+            if cx.is_const_int(near) and (near.cv == 0) {
+                continue;
+            }
+            let test_bb = cx.new_bb("overlap".ptr);
+            test_bb.unlikely = true;
+            let next = cx.new_bb("ok".ptr);
+            cx.condbr(near, test_bb, next);
+            cx.at_end(test_bb);
+            let ok = cx.b_or(cx.icmp(ir.IntEQ, szi, z), cx.icmp(ir.IntEQ, szj, z));
             cgrt.check_or_trap(ok, cgrt.T_MEMORY);
+            cx.br(next);
+            cx.at_end(next);
         }
     }
 }
@@ -1622,7 +1636,7 @@ fn gen_fn_body_of(fi: *mut cx.FnInst) void {
         }
     }
     if checks_noalias {
-        emit_noalias_checks(d, &na_addrs, &na_sizes);
+        emit_noalias_checks(fi, &na_addrs, &na_sizes);
     }
     na_addrs.deinit();
     na_sizes.deinit();
