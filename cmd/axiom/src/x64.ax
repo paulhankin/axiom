@@ -2190,6 +2190,8 @@ fn phys_rw(i: *mc.MInst, rd: *mut u64, wr: *mut u64) void {
 // before the register dies, by an instruction that can read memory instead:
 // `test r, r`, `cmp r, k`, `cmp/test r, x`, `op x, r` (add, or, and, sub,
 // xor, cmp). That instruction reads the stack itself and the load goes.
+// With AVX also a spilled vector's reload, by an addition or multiplication
+// (fold_vec_read).
 // (After drop_reloads, which may have the register's value read later under
 // another name: liveness here is of physical registers.)
 fn fold_stack_reads() void {
@@ -2315,6 +2317,9 @@ fn dead_load(b: *mut mc.MBlock, insts: []*mut mc.MInst, after: []u64, li: usize)
 
 fn fold_stack_read(b: *mut mc.MBlock, insts: []*mut mc.MInst, after: []u64, li: usize) bool {
     let l = insts[li];
+    if l.op == xe.SSE {
+        return fold_vec_read(b, insts, after, li);
+    }
     if (l.op != xe.LOAD) or (l.ops.len != 2) or (l.cc != 0) or (l.sz != 8) or (l.ops[1].kind != mc.K_MEM) or
        (l.ops[0].kind != mc.K_REG) {
         return false;
@@ -2351,6 +2356,63 @@ fn fold_stack_read(b: *mut mc.MBlock, insts: []*mut mc.MInst, after: []u64, li: 
         ui += 1;
     }
     return false;
+}
+
+// fold_stack_read for a spilled vector: its reader may write the register it
+// is loaded into (a sum kept on the stack: load, add, store).
+fn fold_vec_read(b: *mut mc.MBlock, insts: []*mut mc.MInst, after: []u64, li: usize) bool {
+    let l = insts[li];
+    if not xc.FN.avx or (l.cc != xe.MOVDQU_LD) or (l.spill != 1) or (l.ops.len != 4) or (l.ops[0].kind != mc.K_REG) or
+       (l.ops[1].kind != mc.K_MEM) or (l.ops[1].slot < 0) {
+        return false;
+    }
+    let m = l.ops[1];
+    let r = em.P(l.ops[0].reg);
+    if (r < 0) or (r >= 64) {
+        return false;
+    }
+    let bit = @as(u64, 1) << @int_cast(u32, r);
+    let mut ui = li + 1;
+    while ui < insts.len {
+        let j = insts[ui];
+        let mut rd: u64 = 0;
+        let mut wr: u64 = 0;
+        phys_rw(j, &mut rd, &mut wr);
+        if (rd & bit) != 0 {
+            if (((wr & bit) == 0) and ((after[ui] & bit) != 0)) or (j.op != xe.SSE) or (j.sz != l.sz) or
+               (j.ops.len != 4) or (j.ops[0].kind != mc.K_REG) or (j.ops[0].role != mc.RD) or
+               (j.ops[1].kind != mc.K_REG) or (j.ops[2].kind != mc.K_REG) or (j.ops[3].kind != mc.K_NONE) or
+               (j.aux != 0) {
+                return false;
+            }
+            let r1 = em.P(j.ops[1].reg);
+            let r2 = em.P(j.ops[2].reg);
+            if r1 == r2 {
+                return false;
+            }
+            let packed = (j.cc == xe.ADDPS) or (j.cc == xe.ADDPD) or (j.cc == xe.MULPS) or (j.cc == xe.MULPD);
+            if not int_commutes(j.cc) and not (packed and (r1 == r)) {
+                return false;  // (floats are not swapped: which NaN comes out may change)
+            }
+            if r2 == r {
+                j.ops[2] = j.ops[1];
+            }
+            j.ops[1] = m;
+            mc.remove(b, l);
+            return true;
+        }
+        if ((wr & bit) != 0) or (j.op == xe.CALL) or writes_slot(j, m) {
+            return false;
+        }
+        ui += 1;
+    }
+    return false;
+}
+
+// Packed integer instructions whose two sources may be swapped.
+fn int_commutes(id: i32) bool {
+    return (id == xe.PADDB) or (id == xe.PADDW) or (id == xe.PADDD) or (id == xe.PADDQ) or (id == xe.PMULLW) or
+           (id == xe.PMADDWD) or (id == xe.PAND) or (id == xe.POR) or (id == xe.PXOR);
 }
 
 // fold_stack_reads: a copy insts[li] (b <- a) whose register is only copied
