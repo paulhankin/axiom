@@ -48,6 +48,8 @@
 // readable pages.
 // =============================================================================
 
+@borrows;
+
 import "../../compress/xz.ax" as xz;
 import "../../graphics/color.ax" as color;
 import "../../graphics/draw.ax" as draw;
@@ -113,7 +115,7 @@ const MONO: usize = 4;
 const MATH: usize = 5;
 const MISSING: usize = 255;
 
-fn push_face(faces: *mut vec.Vec.[font.Font], f: *mut font.Font) { OutOfMemory }!void {
+fn push_face(faces: *mut vec.Vec.[font.Font], f: *mut font.Font) { OutOfMemory }!void keeps *f, *faces in f {
     faces.push(font.Font.empty())!;
     @swap(faces.get_ptr(faces.len() - 1), f);
 }
@@ -233,7 +235,7 @@ pub nocopy struct FontSet {
 
     /// Makes f (which the set now owns via @swap, leaving f empty) its math
     /// font. Call fonts() after this: it may move the faces.
-    pub fn set_math(self: *mut FontSet, f: *mut font.Font) MarkdownPdfError!void {
+    pub fn set_math(self: *mut FontSet, f: *mut font.Font) MarkdownPdfError!void keeps *f, *self in f {
         if self.index[MATH] != MISSING {
             let slot = self.faces.get_ptr(self.index[MATH]);
             slot.deinit();
@@ -307,7 +309,7 @@ pub fn find_math_font() MarkdownPdfError!font.Font {
 
 /// The first face of a font file (or collection) with a MATH table, which
 /// then owns `bytes`; if there is none, Corrupt, and `bytes` is freed.
-pub fn math_face(bytes: []mut u8) MarkdownPdfError!font.Font {
+pub fn math_face(bytes: []mut u8) MarkdownPdfError!font.Font from bytes {
     let mut n: u32 = 1;
     if (bytes.len >= 12) and @mem_eq(bytes[..4], "ttcf") {
         n = (@as(u32, bytes[8]) << 24) | (@as(u32, bytes[9]) << 16) | (@as(u32, bytes[10]) << 8) | @as(u32, bytes[11]);
@@ -502,7 +504,7 @@ nocopy struct Para {
         self.l.deinit();
     }
 
-    fn add(self: *mut Para, s: []u8, st: gtext.Style, m: Meta) MarkdownPdfError!void {
+    fn add(self: *mut Para, s: []u8, st: gtext.Style, m: Meta) MarkdownPdfError!void keeps s, st {
         if s.len == 0 {
             return;
         }
@@ -520,7 +522,7 @@ nocopy struct Para {
         opts.line_spacing = spacing;
         opts.tab_stops = self.tabs;
         let mut l = gtext.layout(self.spans.items(), opts)!;
-        @swap(&mut self.l, &mut l);
+        unsafe(@swap(&mut self.l, &mut l));  // (its views are into the spans' texts)
         l.deinit();
         self.width = width;
     }
@@ -652,7 +654,7 @@ nocopy struct R {
             next.deinit();
             return e;
         };
-        @swap(&mut self.page, &mut next);
+        unsafe(@swap(&mut self.page, &mut next));  // (a page of self.doc, which outlives it)
         next.deinit();
         self.start_page()!;
     }
@@ -838,7 +840,8 @@ nocopy struct R {
             align = gtext.Align.JUSTIFY;
         }
         p.lay(x1 - x0, align, self.o.line_spacing)!;
-        self.flow(p, x0, 0.0, keep)!;
+        // (the pages keep the fonts, which outlive self, and none of the text)
+        unsafe(self.flow(p, x0, 0.0, keep))!;
     }
 
     fn paragraph(self: *mut R, id: u32, x0: f64, x1: f64) !void {
@@ -907,22 +910,20 @@ nocopy struct R {
         }
         self.space(size * 0.5);
         // the outline, and the title
-        let mut t = self.md.plain_text(id)!;
-        if (self.title.len() == 0) and (t.len() > 0) {
-            self.title.push_str(t.items()) catch {};
+        let t = self.md.plain_text(id)!.release();
+        if (self.title.len() == 0) and (t.len > 0) {
+            self.title.push_str(t) catch {};
         }
         let mut level = @int_cast(i32, lvl) - 1;
         if level > self.mark_level + 1 {
             level = self.mark_level + 1;
         }
         self.mark_level = level;
-        let m = Mark.{ level: @int_cast(u32, level), title: t.items_mut(), page: self.doc.page_count(),
-                       y: self.last_top };
+        let m = Mark.{ level: @int_cast(u32, level), title: t, page: self.doc.page_count(), y: self.last_top };
         self.marks.push(m) catch |e| {
-            t.deinit();
+            unsafe(mem.free(t));
             return e;
         };
-        mem.forget(t);  // (self.marks has it)
     }
 
     fn code_block(self: *mut R, id: u32, x0: f64, x1: f64) !void {
@@ -940,10 +941,10 @@ nocopy struct R {
         }
         p.tabs = 4.0 * font.measure(self.o.fonts.mono, " ", size);
         p.lay((x1 - x0) - (2.0 * pad), gtext.Align.LEFT, 1.15)!;
-        self.flow(&mut p, x0 + pad, pad, 0.0)!;
+        unsafe(self.flow(&mut p, x0 + pad, pad, 0.0))!;
     }
 
-    fn display_math(self: *mut R, src: []u8, x0: f64, x1: f64) !void {
+    fn display_math(self: *mut R, src: []u8, x0: f64, x1: f64) !void keeps src {
         let mut f = tex.parse(src) catch {
             // shown as its source
             let mut p = Para.init();
@@ -1092,7 +1093,7 @@ nocopy struct R {
 
     // --- inlines ---
 
-    fn style(self: *R, b: Base, emph: bool, strong: bool, strike: bool, link: bool, code: bool) gtext.Style {
+    fn style(self: *R, b: Base, emph: bool, strong: bool, strike: bool, link: bool, code: bool) gtext.Style from *self {
         let fs_ = &self.o.fonts;
         let bold = b.bold or strong;
         let mut f = fs_.regular;
@@ -1122,7 +1123,7 @@ nocopy struct R {
     /// Adds the inlines of `block` from `first` up to (not including) its
     /// child `stop` to p as spans. The walk goes down and back up the tree
     /// without recursing.
-    fn inlines(self: *mut R, p: *mut Para, block: u32, first: u32, stop: u32, b: Base) !void {
+    fn inlines(self: *mut R, p: *mut Para, block: u32, first: u32, stop: u32, b: Base) !void keeps *self in p {
         let md = self.md;
         let mut emph: u32 = 0;
         let mut strong: u32 = 0;
@@ -1199,7 +1200,8 @@ nocopy struct R {
 
     /// Inline math: a no-break space as wide as the typeset formula, which
     /// is drawn over it.
-    fn inline_math(self: *mut R, p: *mut Para, src: []u8, st: gtext.Style, meta: Meta) !void {
+    fn inline_math(self: *mut R, p: *mut Para, src: []u8, st: gtext.Style, meta: Meta) !void keeps src in p, st in p,
+        *self in p {
         let mut f = tex.parse(src) catch {
             let mut m = meta;
             m.code = true;
@@ -1238,7 +1240,7 @@ nocopy struct R {
     /// Draws a laid-out paragraph with its left edge at x, splitting it
     /// between lines where the page ends. With pad > 0, it sits in a tinted
     /// box pad bigger all round. keep: room wanted below its first lines.
-    fn flow(self: *mut R, p: *mut Para, x: f64, pad: f64, keep: f64) !void {
+    fn flow(self: *mut R, p: *mut Para, x: f64, pad: f64, keep: f64) !void keeps *p {
         let n = p.l.lines.len();
         if n == 0 {
             return;
@@ -1300,7 +1302,7 @@ nocopy struct R {
 
     /// Lines [i, j) of p, the layout's top left at (x, oy): code tints and
     /// link areas, the glyphs, then math and a pending list marker.
-    fn draw_lines(self: *mut R, p: *mut Para, i: usize, j: usize, x: f64, oy: f64) MarkdownPdfError!void {
+    fn draw_lines(self: *mut R, p: *mut Para, i: usize, j: usize, x: f64, oy: f64) MarkdownPdfError!void keeps *p {
         let lines = p.l.lines.items();
         let gs = p.l.glyphs.items();
         let spans = p.spans.items();
@@ -1484,7 +1486,7 @@ nocopy struct R {
     }
 
     fn table_row(self: *mut R, cells: *mut vec.Vec.[Para], ri: usize, ncols: usize, widths: []f64, h: f64, x0: f64,
-                 pad: f64, shade: bool, tw: f64) MarkdownPdfError!void {
+                 pad: f64, shade: bool, tw: f64) MarkdownPdfError!void keeps *cells {
         let y = self.y;
         if shade {
             self.page.fill_rect(x0, y, tw, h, draw.Paint.solid(self.o.tint))!;
@@ -1917,7 +1919,7 @@ test "math fonts are fonts with a MATH table" {
         return e;
     };
     stix.owned = d;
-    set.set_math(&mut stix) catch |e| {
+    unsafe(set.set_math(&mut stix)) catch |e| {
         stix.deinit();
         return e;
     };

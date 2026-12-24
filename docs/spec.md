@@ -2515,7 +2515,7 @@ These are not covered:
 - memory shared between threads, which has its own checks (§12.8.2);
 - what an `unsafe` hides, and elements that a function frees through a slice it was given;
 - code in modules that do not say `@borrows;`, except for the assumption above. Most of `std` and
-  `lib` says it; the modules that the compiler itself is built from do not yet.
+  nearly all of `lib` says it; the modules that the compiler itself is built from do not yet.
 
 ## 13. SIMD
 

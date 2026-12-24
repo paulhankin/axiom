@@ -38,6 +38,8 @@
 // (morx, kerx), font variations, vertical text, variation-selector cmaps.
 // =============================================================================
 
+@borrows;
+
 import "draw.ax" as draw;
 import "font.ax" as font;
 import "internal/shape/arabic.ax" as arabic;
@@ -390,7 +392,7 @@ fn kern_info(d: []u8, k: usize, steps: *mut i64) [3]bool {
 /// once they are spent, what it has found so far. Steps of -1 make a plan
 /// without the font's features.
 fn make_plan(f: *font.Font, script: u32, rtl: bool, language: u32, feats: []Feature, ds: *mut layout.Digests,
-             steps: *mut i64) ShapeError!plan.Plan {
+             steps: *mut i64) ShapeError!plan.Plan from *f, f {
     let mut p = plan.Plan.{
         f: f,
         face: layout.face_init(f.data, f.table_offset("GDEF"), f.table_offset("GSUB"), f.table_offset("GPOS")),
@@ -508,7 +510,7 @@ fn set_unicode_props_all(b: *mut buf.Buffer, global_mask: u32) void {
     let mut i: usize = 0;
     while i < count {
         b.info[i].mask = global_mask;
-        plan.set_unicode_props(b, &mut b.info[i]);
+        plan.set_unicode_props(&mut b.scratch, &mut b.info[i]);
         let u = b.info[i].cp;
         if u < 0x80 {
             i += 1;
@@ -520,21 +522,21 @@ fn set_unicode_props_all(b: *mut buf.Buffer, global_mask: u32) void {
             continue;
         }
         if (gc == plan.GC_SK) and (u >= 0x1f3fb) and (u <= 0x1f3ff) {
-            plan.set_continuation(b, &mut b.info[i]);
+            plan.set_continuation(&mut b.scratch, &mut b.info[i]);
         } else if (i > 0) and is_regional_indicator(u) {
             if is_regional_indicator(b.info[i - 1].cp) and ((b.info[i - 1].uprops & buf.UP_CONTINUATION) == 0) {
-                plan.set_continuation(b, &mut b.info[i]);
+                plan.set_continuation(&mut b.scratch, &mut b.info[i]);
             }
         } else if layout.is_zwj(&b.info[i]) {
-            plan.set_continuation(b, &mut b.info[i]);
+            plan.set_continuation(&mut b.scratch, &mut b.info[i]);
             if ((i + 1) < count) and uni.is_extended_pictographic(b.info[i + 1].cp) {
                 i += 1;
                 b.info[i].mask = global_mask;
-                plan.set_unicode_props(b, &mut b.info[i]);
-                plan.set_continuation(b, &mut b.info[i]);
+                plan.set_unicode_props(&mut b.scratch, &mut b.info[i]);
+                plan.set_continuation(&mut b.scratch, &mut b.info[i]);
             }
         } else if ((u >= 0xff9e) and (u <= 0xff9f)) or ((u >= 0xe0020) and (u <= 0xe007f)) {
-            plan.set_continuation(b, &mut b.info[i]);
+            plan.set_continuation(&mut b.scratch, &mut b.info[i]);
         } else if u == 0x2044 {
             b.scratch |= buf.SF_HAS_FRACTION_SLASH;
         }
@@ -551,7 +553,7 @@ fn insert_dotted_circle(p: *plan.Plan, b: *mut buf.Buffer) void {
     }
     let mut dc = buf.zero_info();
     dc.cp = 0x25cc;
-    plan.set_unicode_props(b, &mut dc);
+    plan.set_unicode_props(&mut b.scratch, &mut dc);
     b.clear_output();
     b.idx = 0;
     dc.cluster = b.info[0].cluster;
@@ -703,12 +705,11 @@ fn run_pause(p: *mut plan.Plan, b: *mut buf.Buffer, pause: u8) void {
 /// Applies the map's GSUB (table 0) or GPOS (1) lookups, stage by stage.
 fn apply_map(p: *mut plan.Plan, b: *mut buf.Buffer, table: usize) void {
     let mut c = layout.ctx_init(&p.face, b, table);
-    let lookups = p.map.lookups[table].items();
-    let stages = p.map.stages[table].items();
     let mut i: usize = 0;
-    for st in stages {
+    for k in 0..p.map.stages[table].len() {
+        let st = p.map.stages[table].get(k);
         while i < st.last_lookup {
-            let l = lookups[i];
+            let l = p.map.lookups[table].get(i);
             layout.set_lookup(&mut c, l.mask, l.auto_zwnj, l.auto_zwj, l.random, l.per_syllable);
             layout.apply_string(&mut c, l.index, &l.digest);
             i += 1;
@@ -1301,7 +1302,7 @@ fn run_steps(text: []u8, sp: *buf.Spare) i64 {
     return @add_sat(@mul_sat(n, buf.MATCH_OPS_FACTOR), sp.match_ops);
 }
 
-fn font_face(f: *font.Font) layout.Face {
+fn font_face(f: *font.Font) layout.Face from *f {
     return layout.face_init(f.data, f.table_offset("GDEF"), f.table_offset("GSUB"), f.table_offset("GPOS"));
 }
 
@@ -1309,7 +1310,7 @@ fn font_face(f: *font.Font) layout.Face {
 /// steps used are in spent): if that runs out, a plan without the font's
 /// features (the run has nothing left for its lookups).
 fn plan_for_run(f: *font.Font, text: []u8, script: u32, rtl: bool, opts: Options, ds: *mut layout.Digests,
-                sp: *buf.Spare, spent: *mut i64) ShapeError!plan.Plan {
+                sp: *buf.Spare, spent: *mut i64) ShapeError!plan.Plan from *f, f {
     let total = run_steps(text, sp);
     let mut steps = @sub_sat(total, spent.*);
     let mut p = make_plan(f, script, rtl, opts.language, opts.features, ds, &mut steps)!;
@@ -1433,7 +1434,8 @@ pub nocopy struct Shaper {
     }
 
     /// As shape.
-    pub fn shape(self: *mut Shaper, f: *font.Font, text: []u8, opts: Options) ShapeError!mem.Buf.[Glyph] {
+    pub fn shape(self: *mut Shaper, f: *font.Font, text: []u8, opts: Options) ShapeError!mem.Buf.[Glyph] keeps *f, opts,
+        f {
         let pr = run_props(text, opts);
         let rtl = pr[1] == 1;
         self.clock += 1;

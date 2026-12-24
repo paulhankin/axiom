@@ -18,5 +18,7 @@
 ## Standard library
 
 - 36 modules of `std` (the collections but `vec`, `hash`, `math`, `net`, `time`, `os/cli`,
-  `os/term`, `thread/pool`) and 88 of `lib` say `@borrows;`. The modules that the compiler is built from
-  can follow once it is built by a compiler that knows the clauses.
+  `os/term`, `thread/pool`) and all of `lib` but seven modules say `@borrows;`. The seven are
+  `net/http`, `net/tls`, `graphics/svg`, `graphics/gpu`, `graphics/d3d12`, and the internal shaping of
+  Indic scripts and AAC decoder. The modules of `std` that the compiler is built from can follow once it
+  is built by a compiler that knows the clauses.
