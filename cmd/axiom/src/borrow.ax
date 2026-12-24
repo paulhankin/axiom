@@ -36,7 +36,9 @@ struct Org {
     lev: u8,
     own: u8,
     f: i32,
-    old: bool,  // (lev 3) one that the variable was given before the last
+    old: bool,    // (lev 3) one that the variable was given before the last
+    held: bool,   // held in what the variable's allocation (lev 3) has, not what it points to
+    stays: bool,  // in an Arena's memory, which only its deinit ends. Of what ends: that too
 }
 
 struct Var {
@@ -75,6 +77,9 @@ threadlocal let mut g_fn: *mut ast.Decl = unsafe(@ptr_from_int(*mut ast.Decl, 0)
 threadlocal let mut g_loops: u.List.[Loop] = u.List.[Loop].{ data: unsafe(@ptr_from_int(*mut Loop, 0)), len: 0,
                                                              cap: 0 };
 threadlocal let mut g_scope: u.List.[*mut ast.Local] =
+    u.List.[*mut ast.Local].{ data: unsafe(@ptr_from_int(*mut *mut ast.Local, 0)), len: 0, cap: 0 };
+// Locals that have an Arena, moved in the statement so far.
+threadlocal let mut g_moved: u.List.[*mut ast.Local] =
     u.List.[*mut ast.Local].{ data: unsafe(@ptr_from_int(*mut *mut ast.Local, 0)), len: 0, cap: 0 };
 threadlocal let mut g_effects: bool = false;
 
@@ -424,7 +429,7 @@ fn put(s: *mut u.List.[Org], o: Org) void {
     for i in 0..s.len {
         let x = s.at(i);
         if (x.l == o.l) and (x.d == o.d) and (x.lev == o.lev) and (x.own == o.own) and (x.old == o.old) and
-           ((x.f == o.f) or (x.f == ANY)) {
+           (x.stays == o.stays) and (x.held == o.held) and ((x.f == o.f) or (x.f == ANY)) {
             return;
         }
     }
@@ -438,7 +443,8 @@ fn put_all(s: *mut u.List.[Org], o: *u.List.[Org]) void {
 }
 
 fn no_org() Org {
-    return Org.{ l: u.nil.[ast.Local](), d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false };
+    return Org.{ l: u.nil.[ast.Local](), d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false, held: false,
+                 stays: false };
 }
 
 fn var_of(l: *mut ast.Local) *mut Var {
@@ -448,11 +454,155 @@ fn var_of(l: *mut ast.Local) *mut Var {
         }
     }
     let mut os = u.List.[Org].empty();
+    if l.is_param and own_arena(l.ty) {
+        os.push(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 1, f: ANY, old: false, held: false, stays: true });
+    }
     if l.is_param and holds(l.ty) {
-        os.push(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 1, own: 0, f: ANY, old: false });
+        os.push(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 1, own: 0, f: ANY, old: false, held: false, stays: false });
     }
     g_vars.push(Var.{ l: l, os: os, dead: false, by: l.span, what: "", out: false, to: no_org() });
     return g_vars.at_mut(g_vars.len - 1);
+}
+
+// std's Arena: it moves and frees nothing before its deinit, and nothing but
+// what its methods give out points into its memory.
+fn is_arena(t: *mut ast.Type) bool {
+    return u.notnil(t) and (t.kind == ast.TY_STRUCT) and u.notnil(t.decl) and u.str_eq(t.decl.name, "Arena") and
+           modl.is_library_module(t.decl.module) and ends_with(t.decl.module.path, "std/collections/arena.ax");
+}
+
+// Whether a value of t has an Arena, or reaches one.
+fn has_arena(t: *mut ast.Type, was: *mut u.List.[*mut ast.Type]) bool {
+    if u.isnil(t) {
+        return false;
+    }
+    if is_arena(t) {
+        return true;
+    }
+    if (t.kind == ast.TY_PTR) or (t.kind == ast.TY_SLICE) or (t.kind == ast.TY_ARRAY) or (t.kind == ast.TY_OPT) or
+       (t.kind == ast.TY_ERRUNION) {
+        return has_arena(t.elem, was);
+    }
+    if ((t.kind != ast.TY_STRUCT) and (t.kind != ast.TY_UNION)) or u.isnil(t.decl) or seen(was, t) {
+        return false;
+    }
+    for i in 0..t.decl.fields.len {
+        if u.notnil(t.decl.fields.at(i).ty) and has_arena(ty.type_field(t, i), was) {
+            return true;
+        }
+    }
+    for i in 0..t.decl.variants.len {
+        if u.notnil(t.decl.variants.at(i).ty) and has_arena(ty.type_variant(t, i), was) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn arenas(t: *mut ast.Type) bool {
+    let mut was = u.List.[*mut ast.Type].empty();
+    return has_arena(t, &mut was);
+}
+
+// Whether a value of t has an Arena in it, not behind a pointer.
+fn own_arena(t: *mut ast.Type) bool {
+    let mut was = u.List.[*mut ast.Type].empty();
+    return u.notnil(t) and not is_ref(t) and has_own_arena(t, &mut was);
+}
+
+fn has_own_arena(t: *mut ast.Type, was: *mut u.List.[*mut ast.Type]) bool {
+    if u.isnil(t) {
+        return false;
+    }
+    if is_arena(t) {
+        return true;
+    }
+    if (t.kind == ast.TY_ARRAY) or (t.kind == ast.TY_OPT) or (t.kind == ast.TY_ERRUNION) {
+        return has_own_arena(t.elem, was);
+    }
+    if ((t.kind != ast.TY_STRUCT) and (t.kind != ast.TY_UNION)) or u.isnil(t.decl) or seen(was, t) {
+        return false;
+    }
+    for i in 0..t.decl.fields.len {
+        if u.isnil(t.decl.fields.at(i).ty) {
+            continue;
+        }
+        let ft = ty.type_field(t, i);
+        if is_ref(ft) {
+            if own_field(t.decl, i, ft) and has_own_arena(ft.elem, was) {
+                return true;
+            }
+        } else if has_own_arena(ft, was) {
+            return true;
+        }
+    }
+    for i in 0..t.decl.variants.len {
+        if u.notnil(t.decl.variants.at(i).ty) and has_own_arena(ty.type_variant(t, i), was) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn in_arena(s: *u.List.[Org], out: *mut u.List.[Org]) void {
+    for i in 0..s.len {
+        let mut o = s.get(i);
+        o.own = @min(o.own + 1, 4);
+        o.stays = true;
+        put(out, o);
+    }
+}
+
+// Ends the views into arenas that the places s have. A function says nothing of
+// ending one it was given, unless it is a deinit.
+fn arenas_end(s: *u.List.[Org], sp: u.Span, what: []u8) void {
+    for i in 0..s.len {
+        let mut o = s.get(i);
+        o.stays = true;
+        end(o, o.own + 1, sp, what);
+        if o.lev == 1 {
+            // (what it holds may be in its own arena)
+            o.lev = 2;
+            o.own = 0;
+            o.f = ANY;
+            end(o, 0, sp, what);
+            o.lev = 1;
+        }
+        if ((o.lev == 1) or (o.lev == 2) or u.notnil(o.d)) and not u.str_eq(g_fn.name, "deinit") {
+            say(sp, u.f1("may end an arena of '%s', which only a method 'deinit' may", name_org(&o)));
+        }
+    }
+}
+
+// The arenas of the locals moved since `from` have gone to l.
+fn arenas_to(from: usize, l: *mut ast.Local) void {
+    for m in g_moved.items()[from..] {
+        for i in 0..g_vars.len {
+            let v = g_vars.at_mut(i);
+            let mut n = u.List.[Org].empty();
+            for x in v.os.copy().items() {
+                let mut y = x;
+                if x.stays and (x.l == m) and (x.lev == 0) {
+                    y.l = l;
+                    y.f = ANY;
+                }
+                put(&mut n, y);
+            }
+            v.os = n;
+        }
+    }
+    g_moved.len = from;
+}
+
+// ... or to what may have freed them.
+fn arenas_gone(from: usize, sp: u.Span) void {
+    for m in g_moved.copy().items()[from..] {
+        let mut o = no_org();
+        o.l = m;
+        o.stays = true;
+        end(o, 1, sp, "it was moved");
+    }
+    g_moved.len = from;
 }
 
 fn deeper(s: *u.List.[Org], out: *mut u.List.[Org]) void {
@@ -475,15 +625,17 @@ fn held_in(s: *u.List.[Org], out: *mut u.List.[Org]) void {
                 put(out, v.os.get(j));
             }
         } else if (o.lev == 1) or (o.lev == 2) {
-            put(out, Org.{ l: o.l, d: o.d, lev: 2, own: 0, f: ANY, old: false });
+            put(out, Org.{ l: o.l, d: o.d, lev: 2, own: 0, f: ANY, old: false, held: false, stays: false });
         } else if u.notnil(o.d) {
-            put(out, Org.{ l: o.l, d: o.d, lev: 2, own: 0, f: ANY, old: false });
+            put(out, Org.{ l: o.l, d: o.d, lev: 2, own: 0, f: ANY, old: false, held: false, stays: false });
         } else if (o.lev == 3) {
             let v = var_of(o.l);
             for j in 0..v.os.len {
                 let x = v.os.get(j);
                 if (x.lev != 3) or (x.l != o.l) {
-                    put(out, x);
+                    let mut y = x;
+                    y.held = false;
+                    put(out, y);
                 }
             }
         }
@@ -494,7 +646,7 @@ fn held_in(s: *u.List.[Org], out: *mut u.List.[Org]) void {
 // Ends
 // ---------------------------------------------------------------------------
 fn hit(o: *Org, k: *Org, from: u8) bool {
-    if (o.l != k.l) or (o.d != k.d) or (o.old != k.old) or (o.own < from) {
+    if (o.l != k.l) or (o.d != k.d) or (o.old != k.old) or (o.own < from) or (o.stays and not k.stays) {
         return false;
     }
     if (o.f != ANY) and (k.f != ANY) and (o.f != k.f) {
@@ -553,7 +705,8 @@ fn globals_changed(e: *mut ast.Expr, what: []u8) void {
                 does = fx.of_call(e);
             }
             if not g_effects or does.sets(o.d) or (does.freed(o.d).len > 0) {
-                end(Org.{ l: u.nil.[ast.Local](), d: o.d, lev: o.lev, own: 0, f: ANY, old: false }, 1, e.span, what);
+                end(Org.{ l: u.nil.[ast.Local](), d: o.d, lev: o.lev, own: 0, f: ANY, old: false, held: false,
+                          stays: false }, 1, e.span, what);
             }
         }
     }
@@ -594,14 +747,15 @@ fn keeps(f: *mut ast.Decl, i: usize, j: usize, deep: *mut bool) bool {
     if pts[i].has_params and pts[j].has_params {
         return true;
     }
+    let mut any = false;
     for x in f.kept.items() {
         if not u.str_eq(x.name, f.params.at(j).name) {
             continue;
         }
-        deep.* = x.deep;
         if x.place.len > 0 {
             if u.str_eq(x.place, f.params.at(i).name) {
-                return true;
+                deep.* = x.deep and (deep.* or not any);
+                any = true;
             }
             continue;
         }
@@ -610,10 +764,11 @@ fn keeps(f: *mut ast.Decl, i: usize, j: usize, deep: *mut bool) bool {
             first += 1;
         }
         if first == i {
-            return true;
+            deep.* = x.deep and (deep.* or not any);
+            any = true;
         }
     }
-    return false;
+    return any;
 }
 
 fn param_index(f: *mut ast.Decl, l: *mut ast.Local) usize {
@@ -667,8 +822,15 @@ fn store(t: *u.List.[Org], o: *u.List.[Org], sp: u.Span) void {
         return;
     }
     let all = closed(o);
+    let mut fresh = false;
+    for i in 0..t.len {
+        fresh = fresh or (t.at(i).lev == 3);
+    }
     for i in 0..t.len {
         let mut p = t.get(i);
+        if fresh and p.held {
+            continue;
+        }
         if (p.lev == 3) and var_of(p.l).out {
             store_one(p, o);
             p = var_of(p.l).to;
@@ -684,7 +846,7 @@ fn store(t: *u.List.[Org], o: *u.List.[Org], sp: u.Span) void {
         } else if (p.lev == 0) or (p.lev == 3) {
             if (p.lev == 0) {
                 for q in o.items() {
-                    if (q.l == p.l) and (q.lev == 0) and (q.own > 0) {
+                    if (q.l == p.l) and (q.lev == 0) and (q.own > 0) and not q.stays {
                         say(sp, u.f1("'%s' would hold a view into itself", name_org(&p)));
                     }
                 }
@@ -692,6 +854,10 @@ fn store(t: *u.List.[Org], o: *u.List.[Org], sp: u.Span) void {
             store_one(p, o);
         } else {
             for q in all.items() {
+                if (q.l == p.l) and (q.lev == 1) and (p.lev == 1) and (q.own > 0) and not q.stays and u.notnil(q.l) {
+                    say(sp, u.f1("'%s' would hold a view into itself", name_org(&p)));
+                    break;
+                }
                 if (q.lev == 0) and u.notnil(q.l) {
                     say(sp, u.f2("a view into '%s' is stored where it may outlive it, through '%s'", name_org(&q),
                                  name_org(&p)));
@@ -717,6 +883,11 @@ fn store_one(p: Org, o: *u.List.[Org]) void {
     for q in o.items() {
         if (q.l != p.l) or (q.lev != p.lev) or u.notnil(q.d) {
             keep.push(q);
+        }
+    }
+    if p.lev == 3 {
+        for i in 0..keep.len {
+            keep.at_mut(i).held = true;
         }
     }
     put_all(&mut var_of(p.l).os, &keep);
@@ -768,14 +939,16 @@ fn place(e: *mut ast.Expr, out: *mut u.List.[Org]) void {
     if k == ast.E_IDENT {
         let l = ast.local_of(e);
         if u.notnil(l) {
-            put(out, Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false });
+            put(out, Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false, held: false,
+                           stays: false });
             return;
         }
     }
     if (k == ast.E_IDENT) or ((k == ast.E_FIELD) and u.notnil(e.a) and (e.a.cat != ast.CAT_VALUE)) {
         let d = ast.decl_of(e);
         if u.notnil(d) and (d.kind == ast.D_GLOBAL) {
-            put(out, Org.{ l: u.nil.[ast.Local](), d: d, lev: 0, own: 0, f: ANY, old: false });
+            put(out, Org.{ l: u.nil.[ast.Local](), d: d, lev: 0, own: 0, f: ANY, old: false, held: false,
+                           stays: false });
         }
         return;
     }
@@ -871,7 +1044,11 @@ fn value_of(e: *mut ast.Expr, out: *mut u.List.[Org]) void {
                 }
             }
             if sema.type_is_nocopy(l.ty) {
-                end(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false }, 1, e.span, "it was moved");
+                end(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false, held: false, stays: false },
+                    1, e.span, "it was moved");
+                if arenas(l.ty) {
+                    g_moved.push(l);
+                }
             }
         }
         return;
@@ -1010,6 +1187,14 @@ fn value_of(e: *mut ast.Expr, out: *mut u.List.[Org]) void {
                 }
                 if (b == ast.BI_SWAP) and u.notnil(a) and is_ref(a.ty) and owns(a.ty.elem, 0) {
                     changed(&o, e.span, "it was swapped");
+                    if own_arena(a.ty.elem) {
+                        arenas_end(&o, e.span, "it was swapped");
+                        for x in o.items() {
+                            if (x.lev == 0) and u.notnil(x.l) {
+                                var_of(x.l).dead = false;  // (it has the other's now)
+                            }
+                        }
+                    }
                 }
                 if i < 2 {
                     os[i] = o;
@@ -1128,6 +1313,71 @@ fn only_params(t: *mut ast.Type) bool {
     return a.len > 0;
 }
 
+fn is_ref_to_arena(t: *mut ast.Type) bool {
+    let mut x = t;
+    while u.notnil(x) and ((x.kind == ast.TY_ERRUNION) or (x.kind == ast.TY_OPT)) {
+        x = x.elem;
+    }
+    return u.notnil(x) and is_ref(x) and is_arena(x.elem);
+}
+
+// The memory of the Arena that `from p.name` names, for an argument of type t.
+fn arena_of(os: *u.List.[Org], t: *mut ast.Type, name: []u8, out: *mut u.List.[Org]) void {
+    let mut at = os.copy();
+    let mut b = t;
+    if is_ref(b) {
+        b = b.elem;
+    }
+    if u.isnil(b) or (b.kind != ast.TY_STRUCT) or u.isnil(b.decl) {
+        return;
+    }
+    for i in 0..b.decl.fields.len {
+        if not u.str_eq(b.decl.fields.at(i).name, name) {
+            continue;
+        }
+        let ft = ty.type_field(b, i);
+        if is_ref(ft) {
+            let mut h = u.List.[Org].empty();
+            held_in(&at, &mut h);
+            in_arena(&h, out);
+            return;
+        }
+        for j in 0..at.len {
+            let o = at.at_mut(j);
+            if (o.f == ANY) and (o.own == 0) {
+                o.f = @int_cast(i32, i);
+            }
+        }
+        in_arena(&at, out);
+        return;
+    }
+    deeper(os, out);
+}
+
+// The Arena field that a clause `from p.name` of d names, or -1.
+fn arena_field(d: *mut ast.Decl, r: *ast.FromRef) i32 {
+    for i in 0..d.params.len {
+        if not u.str_eq(d.params.at(i).name, r.name) or u.isnil(d.param_types[i]) {
+            continue;
+        }
+        let mut t = d.param_types[i];
+        if is_ref(t) {
+            t = t.elem;
+        }
+        if u.isnil(t) or (t.kind != ast.TY_STRUCT) or u.isnil(t.decl) {
+            return -1;
+        }
+        for j in 0..t.decl.fields.len {
+            let ft = t.decl.fields.at_mut(j).ty;
+            if u.str_eq(t.decl.fields.at(j).name, r.field) and u.notnil(ft) and
+               (is_arena(ft) or (is_ref(ft) and is_arena(ft.elem))) {
+                return @int_cast(i32, j);
+            }
+        }
+    }
+    return -1;
+}
+
 fn call(e: *mut ast.Expr, keep: bool, out: *mut u.List.[Org]) void {
     let list = ast.args_of(e);
     if ast.call_kind_of(e) == ast.CALLK_VARIANT {
@@ -1140,6 +1390,7 @@ fn call(e: *mut ast.Expr, keep: bool, out: *mut u.List.[Org]) void {
     let mut args = u.List.[Arg].empty();
     let mut pts: []mut *mut ast.Type = [];
     let mut first: usize = 0;
+    let moved = g_moved.len;
     let what = u.f1("'%s' may change it", u.pick(u.notnil(f), f_name(f), "a function value"));
     if u.notnil(f) {
         pts = f.param_types;
@@ -1220,12 +1471,26 @@ fn call(e: *mut ast.Expr, keep: bool, out: *mut u.List.[Org]) void {
             if ((x.lev == 1) or (x.lev == 2)) and (x.own == 0) {
                 say(e.span, u.f1("frees what '%s' points to, which this function does not own", x.l.name));
             }
-            end(x, x.own, e.span, "it was freed");
+            let mut y = x;
+            y.stays = true;
+            end(y, y.own, e.span, "it was freed");
         }
         return;
     }
     let trusted = sema.in_unsafe(e.span);
     let adds = (first == 1) and only_adds(f);
+    if g_moved.len > moved {
+        // (a container keeps what it is given)
+        let keeps_it = from_std(f) and (first == 1) and not says(f);
+        if keeps_it and (args.at_mut(0).os.len > 0) and u.notnil(args.at_mut(0).os.at(0).l) and
+           (args.at_mut(0).os.at(0).lev == 0) {
+            arenas_to(moved, args.at_mut(0).os.at_mut(0).l);
+        } else if not (keeps_it or (u.notnil(f) and is_mem(f))) {
+            arenas_gone(moved, e.span);
+        }
+        g_moved.len = moved;
+    }
+    let ends = u.isnil(f) or u.str_eq(f.name, "deinit") or (not says(f) and not from_std(f));
     for i in 0..args.len {
         let t = args.at_mut(i).t;
         if is_ref(t) and holds(t.elem) {
@@ -1254,6 +1519,12 @@ fn call(e: *mut ast.Expr, keep: bool, out: *mut u.List.[Org]) void {
         }
         // what the arguments change
         for i in 0..args.len {
+            // (v.pop() may give away one that v had)
+            let gives = u.notnil(e.ty) and own_arena(e.ty) and is_ref(args.at_mut(i).t) and
+                        own_arena(args.at_mut(i).t.elem) and not is_arena(args.at_mut(i).t.elem);
+            if (ends or gives) and changes(args.at_mut(i).t) and arenas(args.at_mut(i).t) {
+                arenas_end(&args.at_mut(i).os, e.span, what);
+            }
             if changes(args.at_mut(i).t) and not (adds and (i == 0)) {
                 changed(&args.at_mut(i).os, e.span, what);
                 let mut inner = u.List.[Org].empty();
@@ -1312,11 +1583,17 @@ fn call(e: *mut ast.Expr, keep: bool, out: *mut u.List.[Org]) void {
         if u.notnil(f) {
             if f.has_from {
                 let mut named = false;
+                whole = false;
                 for x in f.froms.items() {
-                    if (i < f.params.len) and u.str_eq(f.params.at(i).name, x.name) {
-                        named = true;
-                        whole = not x.deep;
+                    if (i >= f.params.len) or not u.str_eq(f.params.at(i).name, x.name) {
+                        continue;
                     }
+                    if x.field.len > 0 {
+                        arena_of(&a.os, a.t, x.field, out);
+                        continue;
+                    }
+                    named = true;
+                    whole = whole or not x.deep;
                 }
                 if not named {
                     continue;
@@ -1353,6 +1630,10 @@ fn call(e: *mut ast.Expr, keep: bool, out: *mut u.List.[Org]) void {
         }
         if (into == 3) and (first == 1) and from_std(f) and makes_stream(f) {
             into = 1;
+        }
+        if whole and is_ref(a.t) and is_arena(a.t.elem) and not is_ref_to_arena(e.ty) {
+            in_arena(&a.os, out);
+            into = 0;
         }
         if whole and ((into & 1) != 0) {
             put_all(out, &a.os);
@@ -1434,7 +1715,7 @@ fn merged(a: *u.List.[Var], b: *u.List.[Var]) u.List.[Var] {
 fn close_scope(first: usize, sp: u.Span) void {
     for i in first..g_scope.len {
         let l = g_scope.get(i);
-        end(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false }, 0, sp,
+        end(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false, held: false, stays: false }, 0, sp,
             u.f1("'%s' ended with its block", l.name));
     }
 }
@@ -1479,6 +1760,11 @@ fn bind(l: *mut ast.Local, o: *u.List.[Org]) void {
     let before = v.os.copy();
     v.dead = false;
     v.os = o.copy();
+    if own_arena(l.ty) {
+        // (views it holds may be into its own arena)
+        put(&mut v.os, Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 1, f: ANY, old: false, held: false,
+                             stays: true });
+    }
     if kept {
         // (what the ones before it hold is found here too)
         for x in before.items() {
@@ -1488,7 +1774,7 @@ fn bind(l: *mut ast.Local, o: *u.List.[Org]) void {
         }
     }
     if fresh {
-        v.os.push(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 3, own: 0, f: ANY, old: false });
+        v.os.push(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 3, own: 0, f: ANY, old: false, held: false, stays: false });
     }
 }
 
@@ -1576,8 +1862,10 @@ fn ret(e: *mut ast.Expr) void {
     if u.notnil(e) {
         leave(&o, e.span);
     }
+    g_moved.len = 0;
     let all = closed(&o);
     let at = g_log.len;
+    let before = copy_vars(&g_vars);
     run_defers(0, false);
     if u.isnil(e) {
         return;
@@ -1595,6 +1883,7 @@ fn ret(e: *mut ast.Expr) void {
         x = x.a;
     }
     if u.notnil(x.ty) and ((x.ty.kind == ast.TY_ERRUNION) or (x.ty.kind == ast.TY_ERROR)) {
+        g_vars = before;
         failing();
     }
 }
@@ -1607,6 +1896,9 @@ fn leave(s: *u.List.[Org], sp: u.Span) void {
     for i in 0..o.len {
         let x = o.get(i);
         if (x.lev == 0) and u.notnil(x.l) {
+            if x.stays {
+                continue;  // (the arena goes with it: nothing here ended it)
+            }
             say(sp, u.f1("returns a view into '%s', which ends here", x.l.name));
             return;
         }
@@ -1617,7 +1909,11 @@ fn leave(s: *u.List.[Org], sp: u.Span) void {
         if g_fn.has_from {
             ok = false;
             for n in g_fn.froms.items() {
-                if u.str_eq(n.name, x.l.name) and ((x.lev == 2) or not n.deep) {
+                if n.field.len > 0 {
+                    ok = ok or
+                         (x.stays and u.str_eq(n.name, x.l.name) and
+                          ((x.lev == 2) or (x.f == ANY) or (x.f == arena_field(g_fn, &n))));
+                } else if u.str_eq(n.name, x.l.name) and ((x.lev == 2) or not n.deep) {
                     ok = true;
                 }
             }
@@ -1661,6 +1957,9 @@ fn stmt(s: *mut ast.Stmt) void {
     if u.isnil(s) {
         return;
     }
+    if g_moved.len > 0 {
+        arenas_gone(0, s.span);
+    }
     let k = s.kind;
     if k == ast.S_BLOCK {
         let first = g_defers.len;
@@ -1697,6 +1996,9 @@ fn stmt(s: *mut ast.Stmt) void {
         let mut o = u.List.[Org].empty();
         value(s.e, &mut o);
         bind(s.local, &o);
+        if u.notnil(s.local) {
+            arenas_to(0, s.local);
+        }
         return;
     }
     if k == ast.S_ASSIGN {
@@ -1708,12 +2010,13 @@ fn stmt(s: *mut ast.Stmt) void {
         if u.notnil(s.e) and (s.e.kind == ast.E_IDENT) and u.notnil(ast.local_of(s.e)) {
             let l = ast.local_of(s.e);
             if not is_ref(l.ty) and owns(l.ty, 0) {
-                end(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false }, 1, s.span,
-                    "it was assigned to");
+                end(Org.{ l: l, d: u.nil.[ast.Decl](), lev: 0, own: 0, f: ANY, old: false, held: false, stays: false },
+                    1, s.span, "it was assigned to");
             }
             let n = g_scope.len;
             bind(l, &o);
             g_scope.len = n;
+            arenas_to(0, l);
             return;
         }
         let mut p = u.List.[Org].empty();
@@ -1895,11 +2198,17 @@ fn check_fn(d: *mut ast.Decl) void {
     g_vars = u.List.[Var].empty();
     g_log = u.List.[Kill].empty();
     g_defers = u.List.[*mut ast.Stmt].empty();
+    g_moved = u.List.[*mut ast.Local].empty();
     g_inside = false;
     g_overs = u.List.[Over].empty();
     g_loops = u.List.[Loop].empty();
     g_scope = u.List.[*mut ast.Local].empty();
     g_fn = d;
+    for r in d.froms.items() {
+        if (r.field.len > 0) and (arena_field(d, &r) < 0) {
+            _ = dg.err(d.name_span, "E0717", u.f2("'%s.%s' is not an Arena (`from`)", r.name, r.field));
+        }
+    }
     stmt(d.body);
 }
 

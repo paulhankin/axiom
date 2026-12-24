@@ -9,6 +9,8 @@
 - A signature can say where its result points, `fn before(a: []u8, b: []u8) []u8 from a`, and what it
   stores, `fn set(t: *mut Names, s: []u8) void keeps s`. Without clauses, a result points into `self`,
   or into any argument if there is none, and nothing is stored.
+- `from self.ar` says that a result is in the memory of the `Arena` in the field `ar`: such a view lasts
+  until the arena's `deinit`, whatever else the object does in between.
 - To change a module over, add `@borrows;`, run `axiom check` on it, and go through the errors:
   take a view again after its owner changed, copy a field before the change, add a clause, or write
   `unsafe` where you know better.

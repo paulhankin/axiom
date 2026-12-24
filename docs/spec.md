@@ -249,7 +249,8 @@ Member        ::= IDENT ( "=" "-"? ( INT_LIT | CHAR_LIT ) )?
 MethodDecl    ::= "pub"? FnDecl
 
 FnDecl        ::= "unsafe"? "inline"? "fn" IDENT GenericParams? "(" ParamList? ")" Type FromClause? KeepsClause? FnAttr? Block   (* §9.5 *)
-FromClause    ::= "from" ( "(" ")" | ClauseParam ( "," ClauseParam )* )      (* §12.10 *)
+FromClause    ::= "from" ( "(" ")" | FromParam ( "," FromParam )* )          (* §12.10 *)
+FromParam     ::= "*" ( IDENT | "self" ) | ( IDENT | "self" ) ( "." IDENT )?
 KeepsClause   ::= "keeps" Kept ( "," Kept )*
 Kept          ::= ClauseParam ( "in" ( IDENT | "self" ) )?
 ClauseParam   ::= "*"? ( IDENT | "self" )
@@ -2480,6 +2481,10 @@ fn before(a: []u8, b: []u8) []u8 from a {
   function, or it is assigned, swapped or moved. Take the view again after the change. A view
   into a local ends with the local's block, and one into memory given to `mem.free`,
   `mem.destroy` or `mem.realloc` ends there. Using a view that ended is the error.
+- A view into the memory of an `Arena` of `std/collections/arena` lasts until the arena's `deinit`:
+  allocating more leaves it, and so does whatever else happens to the struct that has the arena.
+  Such a struct may hold views into its own arena, and they go where it is moved to. Only a method
+  named `deinit` may end the arena of something it was given.
 - In one call, an argument that may change an owner and another that is a view into it are an error.
 - A view is not stored in a global.
 - A call's result points into `self`, or in a function without one into any argument, as far as the
@@ -2491,7 +2496,8 @@ The clauses come after the return type, `from` first:
 
 - `from a, b`: the result points only into what the parameters `a` and `b` point to. `*a` is what
   the views held there point to: the elements of a `[][]u8`. `from ()`: into none of them, as
-  memory that the function allocated.
+  memory that the function allocated. `from self.ar`, for a field `ar` that is an `Arena` or a
+  pointer to one: into the memory of that arena.
 - `keeps s in t`: the function may store `s` in what `t` points to. Without `in`, that is the
   first parameter that is a `*mut` or a `[]mut`. `keeps *xs` stores only what the views in `xs` point to.
 
@@ -3400,7 +3406,7 @@ it does (and that each is asserted by a test):
 | E0712 | An operation that needs `unsafe` outside it: a raw-pointer builtin, a C function or variable, an `unsafe fn`, uninitialized memory for a type that may hold pointers, or a thread given pointers (§12.9) |
 | E0715 | A global that can hold a pointer or union, or such a part of an HTTP handler's context, that threads use at the same time without the same lock, one of them writing it (§12.8.2) |
 | E0716 | A view that may be used after what it points into is gone or changed, or that goes where the signature does not say, in a module that says `@borrows;` (§12.10) |
-| E0717 | A `from` or `keeps` clause names something that is not a parameter (§12.10) |
+| E0717 | A `from` or `keeps` clause names something that is not a parameter, or `from p.field` a field that is not an `Arena` (§12.10) |
 | E0801 | Type not allowed at the export or import boundary |
 | E0802 | Export name used more than once |
 | E0810 | Comparing vectors with `==` or `<` (use `@lanes_eq`, …) |
