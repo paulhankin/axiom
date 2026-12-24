@@ -4820,8 +4820,11 @@ fn stuck_spills(iv: []mut Interval, prev: []bool) []mut bool {
 // before the loop too, and drop_reloads then finds the register holding it
 // at the reload and deletes that. (split puts a reload where the pieces it
 // makes begin; that the piece's register is free all through the loop is
-// known only here.) The outermost such loop is taken. Keeps the liveness up
-// to date.
+// known only here.) The outermost such loop is taken. Where the loop uses
+// that register for something else too, the piece moves to one that is free
+// all through it, if there is one and the piece is only in the loop; or to
+// one that only carries a value past the loop, which is stored before it and
+// loaded again after it (carried). Keeps the liveness up to date.
 const W_FREE: i32 = -1;   // nothing in the loop writes the register
 const W_OTHER: i32 = -2;  // something but reloads of one slot (>= 0) does
 
@@ -4838,6 +4841,8 @@ fn hoist_reloads(f: *mut MFunc, t: *Target) void {
         stored[l] = u.List.[i32].empty();
     }
     let ps = preds_of(f);
+    let mut pc = Pieces.{ home: u.newn.[i32](0), slot: u.newn.[i32](0) };
+    let mut held = u.List.[Held].empty();
     for bi in 0..nb {
         if (bi >= f.binner.len) or (f.binner[bi] < 0) {
             continue;
@@ -4856,21 +4861,307 @@ fn hoist_reloads(f: *mut MFunc, t: *Target) void {
                     if (writes[l][@int_cast(usize, r)] != i.sslot) or slot_in(&stored[l], i.sslot) {
                         break;  // (nor in a loop around it)
                     }
-                    if can_enter_with(f, t, &ps, f.loops.at(l), r, f.blocks.get(bi).freq) {
+                    if can_enter_with(f, t, &ps, f.loops.at(l), r, f.blocks.get(bi).freq, -1, 0.0) {
                         best = li;
                     }
                     li = f.loops.at(l).parent;
                 }
                 if best >= 0 {
                     load_before(f, &ps, f.loops.at(@int_cast(usize, best)), i);
+                    held.push(Held.{ li: best, slot: i.sslot, reg: r });
+                    if pc.home.len != 0 {
+                        // (it is named before that loop now: it stays where it is)
+                        pc.slot[@int_cast(usize, i.sreg - VREG0)] = W_OTHER;
+                    }
+                } else {
+                    if pc.home.len == 0 {
+                        pc = pieces(f);
+                    }
+                    move_piece(f, t, &ps, &mut pc, &mut held, writes[0..nl], stored[0..nl], bi, i);
                 }
             }
             i = i.next;
         }
     }
+    held.deinit();
     for l in 0..nl {
         stored[l].deinit();
     }
+}
+
+// Register reg holds slot all through loop li (hoist_reloads).
+struct Held {
+    li: i32,
+    slot: i32,
+    reg: i32,
+}
+
+// Per vreg: home, the smallest loop around all that names it (HOME_NONE:
+// nothing does yet, -1: no loop), and the slot that all its definitions
+// reload (W_FREE: none seen, W_OTHER: not so).
+struct Pieces {
+    home: []mut i32,
+    slot: []mut i32,
+}
+
+const HOME_NONE: i32 = -2;
+
+fn pieces(f: *MFunc) Pieces {
+    let nv = nvregs(f);
+    let pc = Pieces.{ home: u.newn.[i32](nv + 1), slot: u.newn.[i32](nv + 1) };
+    for x in 0..(nv + 1) {
+        pc.home[x] = HOME_NONE;
+        pc.slot[x] = W_FREE;
+    }
+    for bi in 0..f.blocks.len {
+        let mut i = f.blocks.get(bi).first;
+        while u.notnil(i) {
+            for k in 0..i.ops.len {
+                let o = i.ops[k];
+                let rs: [3]i32 = [o.reg, o.base, o.index];
+                for j in @as(usize, 0)..3 {
+                    let ok = ((j == 0) and (o.kind == K_REG)) or ((j > 0) and (o.kind == K_MEM));
+                    if not ok or not is_vreg(rs[j]) {
+                        continue;
+                    }
+                    let x = @int_cast(usize, rs[j] - VREG0);
+                    if pc.home[x] == HOME_NONE {
+                        pc.home[x] = f.binner[bi];
+                    } else {
+                        while (pc.home[x] >= 0) and
+                              not in_loop(f.loops.at(@int_cast(usize, pc.home[x])), @int_cast(i32, bi)) {
+                            pc.home[x] = f.loops.at(@int_cast(usize, pc.home[x])).parent;
+                        }
+                    }
+                    if (j == 0) and ((o.role & (RD | RE)) != 0) {
+                        if (i.spill == 1) and (i.sslot >= 0) and (i.sreg == rs[j]) and
+                           ((pc.slot[x] == W_FREE) or (pc.slot[x] == i.sslot)) {
+                            pc.slot[x] = i.sslot;
+                        } else {
+                            pc.slot[x] = W_OTHER;
+                        }
+                    }
+                }
+            }
+            i = i.next;
+        }
+    }
+    return pc;
+}
+
+// Is loop a loop b, or around it?
+fn loop_around(f: *MFunc, a: i32, b: i32) bool {
+    let mut li = b;
+    while li >= 0 {
+        if li == a {
+            return true;
+        }
+        li = f.loops.at(@int_cast(usize, li)).parent;
+    }
+    return false;
+}
+
+// Gives the vreg that i (in block bi) reloads another register, one that a
+// loop around it leaves alone, or that holds the slot there already, and
+// loads it before the loop; where it can (see hoist_reloads).
+fn move_piece(f: *mut MFunc, t: *Target, ps: *Preds, pc: *mut Pieces, held: *mut u.List.[Held], writes: []mut []mut i32,
+              stored: []mut u.List.[i32], bi: usize, i: *mut MInst) void {
+    let x = @int_cast(usize, i.sreg - VREG0);
+    if (pc.slot[x] != i.sslot) or (pc.home[x] < 0) {
+        return;
+    }
+    let freq = f.blocks.get(bi).freq;
+    let mut best: i32 = -1;
+    let mut to: i32 = -1;
+    let mut li = pc.home[x];
+    while li >= 0 {
+        let l = @int_cast(usize, li);
+        for k in 0..held.len {
+            let h = held.get(k);
+            if (h.li == li) and (h.slot == i.sslot) and holds_class(t, f.vclass.get(x), h.reg) {
+                f.assign[x] = h.reg;
+                return;  // (loaded before it for another reload)
+            }
+        }
+        if writes[l].len == 0 {
+            writes[l] = loop_writes(f, t, f.loops.at(l), &mut stored[l]);
+        }
+        if slot_in(&stored[l], i.sslot) {
+            break;
+        }
+        let order = t.alloc_order[@as(usize, f.vclass.get(x))];
+        for q in order {
+            let bit = @as(u64, 1) << @int_cast(u32, q);
+            // (not a callee-saved register that would be saved for this alone)
+            if (writes[l][@int_cast(usize, q)] == W_FREE) and (((f.used_regs | t.caller_saved) & bit) != 0) and
+               can_enter_with(f, t, ps, f.loops.at(l), q, freq, -1, 0.0) {
+                best = li;
+                to = q;
+                break;
+            }
+        }
+        li = f.loops.at(l).parent;
+    }
+    let mut v: i32 = -1;
+    if best < 0 {
+        best = pc.home[x];
+        let l = f.loops.at(@int_cast(usize, best));
+        if slot_in(&stored[@int_cast(usize, best)], i.sslot) {
+            return;
+        }
+        for q in t.alloc_order[@as(usize, f.vclass.get(x))] {
+            if writes[@int_cast(usize, best)][@int_cast(usize, q)] != W_FREE {
+                continue;
+            }
+            v = carried(f, t, ps, held, l, q, freq);
+            if v >= 0 {
+                to = q;
+                break;
+            }
+        }
+        if v < 0 {
+            return;
+        }
+        store_around(f, t, ps, l, @int_cast(usize, v));
+        pc.slot[@int_cast(usize, v)] = W_OTHER;
+    }
+    f.assign[x] = to;
+    pc.slot[x] = W_OTHER;  // (named before that loop now: it stays there)
+    f.used_regs = f.used_regs | (@as(u64, 1) << @int_cast(u32, to));
+    // (the loops asked about already: around it and inside it)
+    for m in 0..writes.len {
+        let mi = @int_cast(i32, m);
+        if (writes[m].len != 0) and (loop_around(f, mi, best) or loop_around(f, best, mi)) {
+            let w = &mut writes[m][@int_cast(usize, to)];
+            if (v >= 0) and not loop_around(f, best, mi) {
+                w.* = W_OTHER;  // (v is loaded in it as well)
+            } else if w.* == W_FREE {
+                w.* = i.sslot;
+            } else if w.* != i.sslot {
+                w.* = W_OTHER;
+            }
+        }
+    }
+    load_before(f, ps, f.loops.at(@int_cast(usize, best)), i);
+    held.push(Held.{ li: best, slot: i.sslot, reg: to });
+}
+
+// The vreg that register q only carries through loop l, untouched, if it may
+// leave q there for a value that a block of the loop running freq times a
+// call reloads: where that is worth a store of it before the loop and a load
+// wherever the loop is left. -1: none.
+fn carried(f: *MFunc, t: *Target, ps: *Preds, held: *u.List.[Held], l: *Loop, q: i32, freq: f64) i32 {
+    let hb = f.blocks.get(@int_cast(usize, l.head));
+    let mut v: i32 = -1;
+    for x in 0..f.assign.len {
+        if (f.assign[x] == q) and bget(hb.live_in, x) {
+            if v >= 0 {
+                return -1;
+            }
+            v = @int_cast(i32, x);
+        }
+    }
+    if v < 0 {
+        return -1;
+    }
+    for k in 0..held.len {
+        if held.get(k).reg == q {
+            return -1;  // (hoist_reloads counts on what it holds)
+        }
+    }
+    let x = @int_cast(usize, v);
+    let mut more: f64 = 0.0;
+    for bi in 0..f.blocks.len {
+        let b = f.blocks.get(bi);
+        let inside = in_loop(l, @int_cast(i32, bi));
+        let mut i = b.first;
+        while u.notnil(i) {
+            if inside and mentions(i, VREG0 + v) {
+                return -1;
+            }
+            i = i.next;
+        }
+        if inside {
+            continue;
+        }
+        for k in 0..b.succs.len {
+            if b.succs.get(k) == l.head {
+                more += b.freq;
+                break;
+            }
+        }
+        if not bget(b.live_in, x) {
+            continue;
+        }
+        let mut from: usize = 0;
+        for p in ps.of(bi) {
+            if in_loop(l, p) {
+                from += 1;
+            }
+        }
+        if from == 0 {
+            continue;
+        }
+        if (from != ps.of(bi).len) or b.noframe {
+            return -1;
+        }
+        more += b.freq;
+    }
+    if not can_enter_with(f, t, ps, l, q, freq, v, more) {
+        return -1;
+    }
+    return v;
+}
+
+// Stores vreg x, which loop l no longer keeps, to a slot of its own where the
+// loop is entered, and loads it where the loop is left.
+fn store_around(f: *mut MFunc, t: *Target, ps: *Preds, l: *Loop, x: usize) void {
+    let c = f.vclass.get(x);
+    let r = VREG0 + @int_cast(i32, x);
+    let mut sz: u64 = 8;
+    if c >= 1 {
+        sz = @as(u64, 16) << @truncate(u32, @as(u64, c) - 1);  // (as slot_of)
+    }
+    let slot = new_slot(f, sz, sz);
+    for p in ps.of(@int_cast(usize, l.head)) {
+        if in_loop(l, p) {
+            continue;
+        }
+        insert_end(f.blocks.get(@int_cast(usize, p)), store(f, t, r, c, slot));
+    }
+    for bi in 0..f.blocks.len {
+        let b = f.blocks.get(bi);
+        if in_loop(l, @int_cast(i32, bi)) {
+            bclr(b.live_in, x);
+            bclr(b.live_out, x);
+            continue;
+        }
+        if not bget(b.live_in, x) or (ps.of(bi).len == 0) or not in_loop(l, ps.of(bi)[0]) {
+            continue;
+        }
+        insert_start(b, reload(f, t, r, c, slot));
+        bclr(b.live_in, x);
+    }
+    // (nor do the blocks it is entered from, unless another way out does)
+    for p in ps.of(@int_cast(usize, l.head)) {
+        let b = f.blocks.get(@int_cast(usize, p));
+        let mut out = false;
+        for k in 0..b.succs.len {
+            out = out or bget(f.blocks.get(@int_cast(usize, b.succs.get(k))).live_in, x);
+        }
+        if not out {
+            bclr(b.live_out, x);
+        }
+    }
+}
+
+fn holds_class(t: *Target, c: u8, r: i32) bool {
+    for q in t.alloc_order[@as(usize, c)] {
+        if q == r {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn slot_in(l: *u.List.[i32], slot: i32) bool {
@@ -4935,14 +5226,15 @@ fn loop_writes(f: *MFunc, t: *Target, l: *Loop, stored: *mut u.List.[i32]) []mut
     return w;
 }
 
-// Does a vreg live at the start of block b have register r?
-fn enters_with(f: *MFunc, b: *MBlock, r: i32) bool {
+// Does a vreg live at the start of block b (other than vreg number but) have
+// register r?
+fn enters_with(f: *MFunc, b: *MBlock, r: i32, but: i32) bool {
     for k in 0..b.live_in.len {
         if b.live_in[k] == 0 {
             continue;
         }
         for x in (k * 64)..@min((k + 1) * 64, f.assign.len) {
-            if bget(b.live_in, x) and (f.assign[x] == r) {
+            if bget(b.live_in, x) and (f.assign[x] == r) and (@int_cast(i32, x) != but) {
                 return true;
             }
         }
@@ -4952,14 +5244,16 @@ fn enters_with(f: *MFunc, b: *MBlock, r: i32) bool {
 
 // Can register r be loaded at the end of each block loop l is entered from:
 // is it free there, on every way out of them, and is that less often than
-// a reload in a block of the loop running freq times a call?
-fn can_enter_with(f: *MFunc, t: *Target, ps: *Preds, l: *Loop, r: i32, freq: f64) bool {
+// a reload in a block of the loop running freq times a call? (but, if not
+// -1: a vreg that need not keep r through the loop, at the cost of loads
+// after it running more times a call.)
+fn can_enter_with(f: *MFunc, t: *Target, ps: *Preds, l: *Loop, r: i32, freq: f64, but: i32, more: f64) bool {
     let h = @int_cast(usize, l.head);
-    if (h == 0) or enters_with(f, f.blocks.get(h), r) {
+    if (h == 0) or enters_with(f, f.blocks.get(h), r, but) {
         return false;
     }
     let mut n: i32 = 0;
-    let mut fq: f64 = 0.0;
+    let mut fq: f64 = more;
     for p in ps.of(h) {
         if in_loop(l, p) {
             continue;
@@ -4971,7 +5265,9 @@ fn can_enter_with(f: *MFunc, t: *Target, ps: *Preds, l: *Loop, r: i32, freq: f64
             return false;  // (no stack yet: shrink_wrap)
         }
         for k in 0..b.succs.len {
-            if enters_with(f, f.blocks.get(@int_cast(usize, b.succs.get(k))), r) {
+            let s = @int_cast(usize, b.succs.get(k));
+            if ((s != h) and enters_with(f, f.blocks.get(s), r, -1)) or
+               ((s == h) and enters_with(f, f.blocks.get(s), r, but)) {
                 return false;
             }
         }
