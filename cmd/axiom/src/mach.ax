@@ -4814,6 +4814,219 @@ fn stuck_spills(iv: []mut Interval, prev: []bool) []mut bool {
     return by[0..n];
 }
 
+// Reloads in loops, once every vreg has its register: where the register a
+// slot is reloaded into holds nothing else anywhere in a loop around the
+// reload, and nothing in the loop stores to the slot, the value is loaded
+// before the loop too, and drop_reloads then finds the register holding it
+// at the reload and deletes that. (split puts a reload where the pieces it
+// makes begin; that the piece's register is free all through the loop is
+// known only here.) The outermost such loop is taken. Keeps the liveness up
+// to date.
+const W_FREE: i32 = -1;   // nothing in the loop writes the register
+const W_OTHER: i32 = -2;  // something but reloads of one slot (>= 0) does
+
+fn hoist_reloads(f: *mut MFunc, t: *Target) void {
+    if f.loops.len == 0 {
+        return;
+    }
+    let nb = f.blocks.len;
+    let nl = f.loops.len;
+    // what each loop writes, made when first asked for
+    let writes = u.newn.[[]mut i32](nl + 1);
+    let stored = u.newn.[u.List.[i32]](nl + 1);
+    for l in 0..nl {
+        stored[l] = u.List.[i32].empty();
+    }
+    let ps = preds_of(f);
+    for bi in 0..nb {
+        if (bi >= f.binner.len) or (f.binner[bi] < 0) {
+            continue;
+        }
+        let mut i = f.blocks.get(bi).first;
+        while u.notnil(i) {
+            if (i.spill == 1) and (i.sslot >= 0) and is_vreg(i.sreg) and (i.mk == 0) {
+                let r = phys(f, i.sreg);
+                let mut best: i32 = -1;
+                let mut li = f.binner[bi];
+                while li >= 0 {
+                    let l = @int_cast(usize, li);
+                    if writes[l].len == 0 {
+                        writes[l] = loop_writes(f, t, f.loops.at(l), &mut stored[l]);
+                    }
+                    if (writes[l][@int_cast(usize, r)] != i.sslot) or slot_in(&stored[l], i.sslot) {
+                        break;  // (nor in a loop around it)
+                    }
+                    if can_enter_with(f, t, &ps, f.loops.at(l), r, f.blocks.get(bi).freq) {
+                        best = li;
+                    }
+                    li = f.loops.at(l).parent;
+                }
+                if best >= 0 {
+                    load_before(f, &ps, f.loops.at(@int_cast(usize, best)), i);
+                }
+            }
+            i = i.next;
+        }
+    }
+    for l in 0..nl {
+        stored[l].deinit();
+    }
+}
+
+fn slot_in(l: *u.List.[i32], slot: i32) bool {
+    for k in 0..l.len {
+        if l.get(k) == slot {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Per physical register, how loop l writes it: W_FREE, W_OTHER, or the slot
+// that every write of it reloads. The slots it stores to are added to
+// stored. (A loop with a local label: all W_OTHER, as drop_reloads follows
+// no register past one.)
+fn loop_writes(f: *MFunc, t: *Target, l: *Loop, stored: *mut u.List.[i32]) []mut i32 {
+    let w = u.newn.[i32](64);
+    for q in @as(usize, 0)..64 {
+        w[q] = W_FREE;
+    }
+    for bi in 0..f.blocks.len {
+        if not in_loop(l, @int_cast(i32, bi)) {
+            continue;
+        }
+        let mut i = f.blocks.get(bi).first;
+        while u.notnil(i) {
+            if t.is_label(i) {
+                for q in @as(usize, 0)..64 {
+                    w[q] = W_OTHER;
+                }
+                return w;
+            }
+            if i.spill == 2 {
+                stored.push(i.sslot);
+            }
+            if i.clobber != 0 {
+                for q in @as(usize, 0)..64 {
+                    if (i.clobber & (@as(u64, 1) << @int_cast(u32, q))) != 0 {
+                        w[q] = W_OTHER;
+                    }
+                }
+            }
+            for k in 0..i.ops.len {
+                let o = i.ops[k];
+                if (o.kind != K_REG) or ((o.role & (RD | RE)) == 0) {
+                    continue;
+                }
+                let p = phys(f, o.reg);
+                if (p < 0) or (p >= 64) {
+                    continue;
+                }
+                let q = @int_cast(usize, p);
+                if (i.spill == 1) and (i.sslot >= 0) and (o.reg == i.sreg) and ((w[q] == W_FREE) or (w[q] == i.sslot)) {
+                    w[q] = i.sslot;
+                } else {
+                    w[q] = W_OTHER;
+                }
+            }
+            i = i.next;
+        }
+    }
+    return w;
+}
+
+// Does a vreg live at the start of block b have register r?
+fn enters_with(f: *MFunc, b: *MBlock, r: i32) bool {
+    for k in 0..b.live_in.len {
+        if b.live_in[k] == 0 {
+            continue;
+        }
+        for x in (k * 64)..@min((k + 1) * 64, f.assign.len) {
+            if bget(b.live_in, x) and (f.assign[x] == r) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Can register r be loaded at the end of each block loop l is entered from:
+// is it free there, on every way out of them, and is that less often than
+// a reload in a block of the loop running freq times a call?
+fn can_enter_with(f: *MFunc, t: *Target, ps: *Preds, l: *Loop, r: i32, freq: f64) bool {
+    let h = @int_cast(usize, l.head);
+    if (h == 0) or enters_with(f, f.blocks.get(h), r) {
+        return false;
+    }
+    let mut n: i32 = 0;
+    let mut fq: f64 = 0.0;
+    for p in ps.of(h) {
+        if in_loop(l, p) {
+            continue;
+        }
+        let b = f.blocks.get(@int_cast(usize, p));
+        n += 1;
+        fq += b.freq;
+        if b.noframe {
+            return false;  // (no stack yet: shrink_wrap)
+        }
+        for k in 0..b.succs.len {
+            if enters_with(f, f.blocks.get(@int_cast(usize, b.succs.get(k))), r) {
+                return false;
+            }
+        }
+        // (its jumps all at its end, none of them naming the register)
+        let mut jumped = false;
+        let mut i = b.first;
+        while u.notnil(i) {
+            if is_jump(i) {
+                jumped = true;
+                for k in 0..i.ops.len {
+                    let o = i.ops[k];
+                    if ((o.kind == K_REG) and (phys(f, o.reg) == r)) or
+                       ((o.kind == K_MEM) and ((phys(f, o.base) == r) or (phys(f, o.index) == r))) {
+                        return false;
+                    }
+                }
+            } else if jumped or t.is_label(i) {
+                return false;
+            }
+            i = i.next;
+        }
+    }
+    // (loop_scale takes a loop on a seldom taken path to run about once, which
+    // weighs its registers against the rest of the function's; here it is one
+    // run of the loop against its own entry)
+    let mut iters: f64 = 1.0;
+    if l.scale < LOOP_SCALE {
+        iters = LOOP_SCALE / l.scale;
+    }
+    return (n > 0) and (fq < (freq * iters));
+}
+
+// Loads what reload i does before loop l, whose register is live from there on.
+fn load_before(f: *mut MFunc, ps: *Preds, l: *Loop, i: *MInst) void {
+    let x = @int_cast(usize, i.sreg - VREG0);
+    for p in ps.of(@int_cast(usize, l.head)) {
+        if in_loop(l, p) {
+            continue;
+        }
+        let b = f.blocks.get(@int_cast(usize, p));
+        let c = clone_def(i, i.sreg, i.sreg);
+        c.spill = 1;
+        c.sreg = i.sreg;
+        c.sslot = i.sslot;
+        insert_end(b, c);
+        bset(b.live_out, x);
+    }
+    for bi in 0..f.blocks.len {
+        if in_loop(l, @int_cast(i32, bi)) {
+            bset(f.blocks.get(bi).live_in, x);
+            bset(f.blocks.get(bi).live_out, x);
+        }
+    }
+}
+
 pub fn allocate(f: *mut MFunc, t: *Target) void {
     let mut rounds: i32 = 0;
     let mut evictors = u.newn.[bool](0);
@@ -4882,6 +5095,7 @@ pub fn allocate(f: *mut MFunc, t: *Target) void {
                     f.used_regs = f.used_regs | (@as(u64, 1) << @int_cast(u32, iv[k].reg));
                 }
             }
+            hoist_reloads(f, t);
             if debug_ra {
                 dump(f, "allocated");
             }
