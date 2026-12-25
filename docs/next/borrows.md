@@ -20,7 +20,11 @@
 - `mem.replace(p, v)` puts `v` in `p.*` and returns what was there: it takes a value that owns memory
   out of a field.
 - 36 modules of `std` (the collections but `vec`, `hash`, `math`, `net`, `time`, `os/cli`,
-  `os/term`, `thread/pool`) and all of `lib` but six modules say `@borrows;`. The six are
-  `net/http`, `graphics/svg`, `graphics/gpu`, `graphics/d3d12`, and the internal shaping of
+  `os/term`, `thread/pool`) and all of `lib` but five modules say `@borrows;`. The five are
+  `graphics/svg`, `graphics/gpu`, `graphics/d3d12`, and the internal shaping of
   Indic scripts and AAC decoder. The modules of `std` that the compiler is built from can follow once it
   is built by a compiler that knows the clauses.
+- `lib/net/http2`: `Stream.headers()` is gone; `header_count()` and `header_at(i)` read the headers
+  without allocating. An HTTP/2 server that ran out of memory could miss headers when it checked a
+  request, and a client could return a response without all of its headers; the client's request now
+  fails with `OutOfMemory`.

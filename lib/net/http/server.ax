@@ -216,7 +216,7 @@ const RUN_OVER: u32 = 2;
 /// Listens on hostname:port (hostname "" or "0.0.0.0" for every address; port 0
 /// for any free port). Call run() to serve.
 pub fn server[C](hostname: []u8, port: u16, handler: fn(*mut C, *Request, *mut Response) !void, ctx: *mut C,
-                 opts: Options) HttpError!Server.[C] {
+                 opts: Options) HttpError!Server.[C] from ctx, handler {
     let l = net.listen(hostname, port)!;
     return Server.[C].{
         listener: l,
@@ -239,7 +239,7 @@ pub fn server[C](hostname: []u8, port: u16, handler: fn(*mut C, *Request, *mut R
 /// Like server, but serving HTTPS with the given certificate and key, which
 /// must outlive the server.
 pub fn server_tls[C](hostname: []u8, port: u16, handler: fn(*mut C, *Request, *mut Response) !void, ctx: *mut C,
-                     opts: Options, cfg: *tls.ServerConfig) HttpError!Server.[C] {
+                     opts: Options, cfg: *tls.ServerConfig) HttpError!Server.[C] from ctx, handler, cfg {
     let mut s = server(hostname, port, handler, ctx, opts)!;
     s.tls_config = cfg;
     s.secure = true;
@@ -272,7 +272,7 @@ pub nocopy struct Router[C] {
     routes: vec.Vec.[Route.[C]],
     ctx: *mut C,
 
-    pub fn init(ctx: *mut C) Self {
+    pub fn init(ctx: *mut C) Self from ctx {
         return Self.{ routes: vec.Vec.[Route.[C]].init(), ctx: ctx };
     }
 
@@ -283,23 +283,28 @@ pub nocopy struct Router[C] {
     /// Adds a route. The method and pattern must outlive the router (string
     /// literals do).
     pub fn route(self: *mut Self, method: []u8, pattern: []u8, h: fn(*mut C, *Request,
-                                                                     *mut Response) !void) { OutOfMemory }!void {
+                                                                     *mut Response) !void) { OutOfMemory }!void keeps method,
+        pattern {
         self.routes.push(Route.[C].{ method: method, pattern: pattern, handler: h })!;
     }
 
-    pub fn get(self: *mut Self, pattern: []u8, h: fn(*mut C, *Request, *mut Response) !void) { OutOfMemory }!void {
+    pub fn get(self: *mut Self, pattern: []u8, h: fn(*mut C, *Request,
+                                                     *mut Response) !void) { OutOfMemory }!void keeps pattern {
         self.route("GET", pattern, h)!;
     }
 
-    pub fn post(self: *mut Self, pattern: []u8, h: fn(*mut C, *Request, *mut Response) !void) { OutOfMemory }!void {
+    pub fn post(self: *mut Self, pattern: []u8, h: fn(*mut C, *Request,
+                                                      *mut Response) !void) { OutOfMemory }!void keeps pattern {
         self.route("POST", pattern, h)!;
     }
 
-    pub fn put(self: *mut Self, pattern: []u8, h: fn(*mut C, *Request, *mut Response) !void) { OutOfMemory }!void {
+    pub fn put(self: *mut Self, pattern: []u8, h: fn(*mut C, *Request,
+                                                     *mut Response) !void) { OutOfMemory }!void keeps pattern {
         self.route("PUT", pattern, h)!;
     }
 
-    pub fn delete(self: *mut Self, pattern: []u8, h: fn(*mut C, *Request, *mut Response) !void) { OutOfMemory }!void {
+    pub fn delete(self: *mut Self, pattern: []u8, h: fn(*mut C, *Request,
+                                                        *mut Response) !void) { OutOfMemory }!void keeps pattern {
         self.route("DELETE", pattern, h)!;
     }
 
@@ -309,12 +314,14 @@ pub nocopy struct Router[C] {
         let mut allow = strs.String.init();
         defer allow.deinit();
         for r in self.routes.items() {
-            if not match_pattern(r.pattern, req.path, req.scratch_mut())! {
+            // (the parameters name parts of the pattern, which outlives the router)
+            if not unsafe(match_pattern(r.pattern, req.path, req.scratch_mut()))! {
                 continue;
             }
             let method_ok = @mem_eq(r.method, req.method) or (@mem_eq(req.method, "HEAD") and @mem_eq(r.method, "GET"));
             if method_ok {
-                return r.handler(self.ctx, req, res);
+                // (a handler keeps nothing of a request: they are gone after it)
+                return unsafe(r.handler(self.ctx, req, res));
             }
             path_matched = true;
             if allow.len() > 0 {
@@ -345,7 +352,7 @@ pub nocopy struct Router[C] {
 
 /// Whether path matches pattern; the parameters are stored (decoded) in
 /// the request's scratch.
-fn match_pattern(pattern: []u8, path: []u8, req: *mut Scratch) { OutOfMemory }!bool {
+fn match_pattern(pattern: []u8, path: []u8, req: *mut Scratch) { OutOfMemory }!bool keeps pattern {
     req.nparams = 0;
     let mut pi = strs.split(pattern, "/");
     let mut si = strs.split(path, "/");
@@ -376,7 +383,7 @@ fn match_pattern(pattern: []u8, path: []u8, req: *mut Scratch) { OutOfMemory }!b
     }
 }
 
-fn add_param(req: *mut Scratch, name: []u8, raw: []u8) { OutOfMemory }!bool {
+fn add_param(req: *mut Scratch, name: []u8, raw: []u8) { OutOfMemory }!bool keeps name {
     if req.nparams == MAX_PARAMS {
         return false;
     }
@@ -439,7 +446,7 @@ fn wait_loop[C](s: *mut Server.[C], workers: []mut thread.Thread.[*mut Server.[C
             if sl.ready {
                 _ = waiting.swap_remove(i);
                 sl.ready = false;
-                s.work.send(sl) catch {};
+                to_worker(s, sl);
             } else if sl.deadline <= now {
                 _ = waiting.swap_remove(i);
                 expire(s, &mut all, sl, 0);
@@ -488,7 +495,7 @@ fn wait_loop[C](s: *mut Server.[C], workers: []mut thread.Thread.[*mut Server.[C
             if p.ready(base + k) != 0 {
                 let sl = waiting.swap_remove(k);
                 if sl.speaks != SPEAKS_NOTHING {
-                    s.work.send(sl) catch {};
+                    to_worker(s, sl);
                 } else if not drain(sl) {
                     close_slot(sl, false);
                     forget(&mut all, sl);
@@ -535,7 +542,7 @@ fn wait_loop[C](s: *mut Server.[C], workers: []mut thread.Thread.[*mut Server.[C
     for &mut w in workers {
         w.join();
     }
-    for sl in all.items() {
+    while let .some(sl) = all.pop() {
         close_slot(sl, false);
         unsafe(mem.destroy(sl));
     }
@@ -602,7 +609,8 @@ fn admit[C](s: *mut Server.[C], all: *mut vec.Vec.[*mut Slot], waiting: *mut vec
     sl.chunk = ChunkState.{ phase: CHUNK_SIZE, left: 0 };
     if s.secure {
         sl.speaks = SPEAKS_TLS_HANDSHAKE;
-        sl.tc = tls.server_start(conn, s.tls_config) catch {
+        // (the configuration outlives the server: server_tls)
+        sl.tc = unsafe(tls.server_start(conn, s.tls_config)) catch {
             conn.close();
             sl.body.deinit();
             unsafe(mem.destroy(sl));

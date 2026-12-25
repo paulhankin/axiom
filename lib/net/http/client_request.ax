@@ -19,7 +19,7 @@ import "std/time" as time;
 let H2_ALPN: [2][]u8 = ["h2", "http/1.1"];
 
 fn request_h2(t: *mut Transport, u: Url, method: []u8, headers: []Header, body: []u8,
-              opts: ClientOptions) !ClientResponse {
+              opts: ClientOptions) !ClientResponse from () {
     let r = io.Reader.{ ctx: unsafe(@ptr_cast(*mut void, t)), read_fn: transport_read };
     let w = io.Writer.{ ctx: unsafe(@ptr_cast(*mut void, t)), write_fn: transport_write };
     let mut auth = strs.String.init();
@@ -77,8 +77,9 @@ fn request_h2(t: *mut Transport, u: Url, method: []u8, headers: []Header, body: 
         unsafe(mem.free(hdrs));
         return e;
     };
-    return ClientResponse.{ status: resp.status, reason: reason_phrase(resp.status), headers: hdrs, body: rb.bytes(),
-                            head_mem: hm, header_mem: hdrs, body_mem: rb };
+    // (views into the memory it owns)
+    return unsafe(ClientResponse.{ status: resp.status, reason: reason_phrase(resp.status), headers: hdrs,
+                                   body: rb.bytes(), head_mem: hm, header_mem: hdrs, body_mem: rb });
 }
 
 fn transport_read(ctx: *mut void, buf: []mut u8) !usize {
@@ -98,7 +99,7 @@ fn transport_write(ctx: *mut void, bytes: []u8) !usize {
 /// "Connection: close" are added. A redirect to another origin drops the
 /// Authorization, Cookie and Proxy-Authorization headers given here; a 303
 /// (or a 301 or 302 answering a POST) is followed with a GET and no body.
-pub fn request(method: []u8, url: []u8, headers: []Header, body: []u8, opts: ClientOptions) !ClientResponse {
+pub fn request(method: []u8, url: []u8, headers: []Header, body: []u8, opts: ClientOptions) !ClientResponse from () {
     // nothing a caller passes may change the request's framing
     if method.len == 0 {
         return error.InvalidArgument;
@@ -170,7 +171,8 @@ pub fn request(method: []u8, url: []u8, headers: []Header, body: []u8, opts: Cli
 }
 
 // One request of request(): the headers for this hop, cookies in and out.
-fn exchange(method: []u8, u: Url, headers: []Header, body: []u8, opts: ClientOptions, sensitive: bool) !ClientResponse {
+fn exchange(method: []u8, u: Url, headers: []Header, body: []u8, opts: ClientOptions,
+            sensitive: bool) !ClientResponse from () {
     let mut hs = vec.Vec.[Header].init();
     defer hs.deinit();
     let mut ck = strs.String.init();
@@ -225,7 +227,7 @@ fn target_path(target: []u8) []u8 {
 }
 
 // "Basic base64(user:password)" for a proxy's credentials, in buf.
-fn proxy_basic_auth(pa: ProxyAddr, buf: []mut u8) { BadUrl }![]u8 {
+fn proxy_basic_auth(pa: ProxyAddr, buf: []mut u8) { BadUrl }![]u8 from buf {
     let mut raw: [384]u8 = [0; 384];
     // (percent_decode needs room for its input: decoding only shortens)
     if (pa.user.len >= 256) or (pa.password.len > (raw.len - 256)) {
@@ -275,7 +277,7 @@ fn connect_tunnel(tcp: net.TcpStream, u: Url, auth: []u8) !void {
     }
 }
 
-fn request_once(method: []u8, u: Url, headers: []Header, body: []u8, opts: ClientOptions) !ClientResponse {
+fn request_once(method: []u8, u: Url, headers: []Header, body: []u8, opts: ClientOptions) !ClientResponse from () {
     let mut via: []u8 = "";
     if opts.has_proxy {
         via = opts.proxy.url_for(u);
@@ -401,7 +403,12 @@ fn request_once(method: []u8, u: Url, headers: []Header, body: []u8, opts: Clien
     let mut rb = strs.String.init();
     let has_body = not (@mem_eq(method, "HEAD") or (status == 204) or (status == 304));
     if has_body {
-        read_response_body(&mut c, hmem[..nh], &mut rb, opts.max_body_bytes) catch |e| {
+        let fr = framing(hmem[..nh]) catch {
+            c.deinit();
+            unsafe(mem.free(hmem));
+            return error.BadResponse;
+        };
+        read_response_body(&mut c, fr, &mut rb, opts.max_body_bytes) catch |e| {
             c.deinit();
             unsafe(mem.free(hmem));
             rb.deinit();
@@ -413,7 +420,8 @@ fn request_once(method: []u8, u: Url, headers: []Header, body: []u8, opts: Clien
         reason = reason[..reason.len - 1];
     }
     reason = reason[@min(reason.len, 13)..];
-    return ClientResponse.{
+    // (views into the memory it owns: the head was pinned while the body came)
+    return unsafe(ClientResponse.{
         status: status,
         reason: reason,
         headers: hmem[..nh],
@@ -421,11 +429,10 @@ fn request_once(method: []u8, u: Url, headers: []Header, body: []u8, opts: Clien
         head_mem: c.buf,
         header_mem: hmem,
         body_mem: rb,
-    };
+    });
 }
 
-fn read_response_body(c: *mut Conn, headers: []Header, out: *mut strs.String, max: usize) !void {
-    let fr = framing(headers) catch return error.BadResponse;
+fn read_response_body(c: *mut Conn, fr: Framing, out: *mut strs.String, max: usize) !void {
     if fr.chunked {
         c.read_chunked(out, max)!;
     } else if fr.has_length {

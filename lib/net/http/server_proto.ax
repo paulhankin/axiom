@@ -101,7 +101,7 @@ fn advance_http1[C](s: *mut Server.[C], sl: *mut Slot) u8 {
             sl.win_start = now;
             sl.win_mark = 0;
         }
-        let whole = read_body(c, sl, body_limit(o)) catch |e| {
+        let whole = read_body(sl, body_limit(o)) catch |e| {
             if e == error.WouldBlock {
                 if not on_time(o, sl, @as(u64, sl.body.len()), sl.body_left, now_ns()) {
                     return refuse(sl, 408);  // too slow
@@ -151,7 +151,8 @@ fn advance_http1[C](s: *mut Server.[C], sl: *mut Slot) u8 {
 
 // Reads what has arrived of the body; false if it stopped after a turn's
 // worth (TURN_BYTES), true once it is whole.
-fn read_body(c: *mut Conn, sl: *mut Slot, max: usize) !bool {
+fn read_body(sl: *mut Slot, max: usize) !bool {
+    let c = &mut sl.c;
     let stop = sl.body.len() + TURN_BYTES;
     if sl.chunked {
         return c.read_chunked_from(&mut sl.body, max, &mut sl.chunk, stop);
@@ -263,7 +264,7 @@ struct Head {
 }
 
 /// Parses and checks a request head (up to and including its blank line).
-fn check_head(head: []u8, hs: []mut Header, max_body: usize) Head {
+fn check_head(head: []u8, hs: []mut Header, max_body: usize) Head from head keeps head in hs {
     let mut h = Head.{ refuse: 400, h2: false, method: "", target: "", version: Version.HTTP_1_1, nh: 0,
                        fr: Framing.{ chunked: false, length: 0, has_length: false }, keep: false,
                        expects_continue: false };
@@ -417,7 +418,8 @@ fn dispatch[C](s: *mut Server.[C], sl: *mut Slot) bool {
     };
     defer res.head.deinit();
     defer res.body.deinit();
-    s.handler(s.ctx, &req, &mut res) catch {
+    // (a handler keeps nothing of a request: they are gone after it)
+    unsafe(s.handler(s.ctx, &req, &mut res)) catch {
         if res.started {
             return false;  // too late to report it: drop the connection
         }
@@ -440,7 +442,6 @@ struct H2Conn {
     nonblocking: bool,
     started: bool,  // the preface and settings exchanged
     h: http2.Conn,
-    hs: vec.Vec.[Header],
 
     fn set_nonblocking(self: *mut H2Conn, on: bool) void {
         self.nonblocking = on;
@@ -474,7 +475,7 @@ fn h2_goaway(sl: *mut Slot, h: *mut http2.Conn) bool {
 // Whether an HTTP/2 request breaks the rules HTTP/1's do: the method a
 // token, the target without controls or spaces, no control bytes in
 // values, and Host (if any) the same as :authority.
-fn h2_malformed(st: *mut http2.Stream) bool {
+fn h2_malformed(st: *http2.Stream) bool {
     let method = st.header(":method");
     let target = st.header(":path");
     if (method.len == 0) or (target.len == 0) or strs.eq(method, "CONNECT") {
@@ -491,7 +492,8 @@ fn h2_malformed(st: *mut http2.Stream) bool {
         }
     }
     let authority = st.header(":authority");
-    for x in st.headers() {
+    for i in 0..st.header_count() {
+        let x = st.header_at(i);
         for c in x.value {
             if ((c < 0x20) and (c != '\t')) or (c == 0x7f) {
                 return true;
@@ -517,7 +519,6 @@ fn start_h2[C](s: *mut Server.[C], sl: *mut Slot, prefill: []u8) bool {
     x.h.max_body = body_limit(s.opts);
     // (the preface and the first request's headers: as a head)
     x.h.deadline = now_ns() + ms_ns(@min(s.opts.head_timeout_ms, s.opts.request_timeout_ms));
-    x.hs = vec.Vec.[Header].init();
     sl.h2 = x;
     sl.speaks = SPEAKS_HTTP2;
     sl.in_body = false;
@@ -626,14 +627,16 @@ fn advance_h2[C](s: *mut Server.[C], sl: *mut Slot) bool {
         let method = st.header(":method");
         let target = st.header(":path");
         // the headers as HTTP/1's (with Host from :authority)
-        x.hs.clear();
+        let mut hs = vec.Vec.[Header].init();
+        defer hs.deinit();
         let authority = st.header(":authority");
         if authority.len > 0 {
-            x.hs.push(Header.{ name: "host", value: authority }) catch return false;
+            hs.push(Header.{ name: "host", value: authority }) catch return false;
         }
-        for hd in st.headers() {
+        for i in 0..st.header_count() {
+            let hd = st.header_at(i);
             if (hd.name.len > 0) and (hd.name[0] != ':') and not ((authority.len > 0) and strs.eq(hd.name, "host")) {
-                x.hs.push(Header.{ name: hd.name, value: hd.value }) catch return false;
+                hs.push(Header.{ name: hd.name, value: hd.value }) catch return false;
             }
         }
         let q = strs.index_of_byte(target, '?') ?? target.len;
@@ -642,7 +645,7 @@ fn advance_h2[C](s: *mut Server.[C], sl: *mut Slot) bool {
             query = target[q + 1..];
         }
         let req = Request.{ method: method, target: target, path: target[..q], query: query, version: Version.HTTP_1_1,
-                            headers: x.hs.items(), body: st.body.bytes(), scratch: &mut sl.scratch };
+                            headers: hs.items(), body: st.body.bytes(), scratch: &mut sl.scratch };
         let mut res = Response.{ stream: t, status: 200, head: strs.String.init(), body: strs.String.init(),
                                  version: Version.HTTP_1_1, head_only: @mem_eq(method, "HEAD"), keep_alive: true,
                                  started: false, chunked: false, has_type: false, upgraded: false, h2: h, h2_id: id,
@@ -650,7 +653,8 @@ fn advance_h2[C](s: *mut Server.[C], sl: *mut Slot) bool {
         // (the handler and the response wait, as for flow control)
         x.set_nonblocking(false);
         h.deadline = now_ns() + timeout;
-        s.handler(s.ctx, &req, &mut res) catch {
+        // (a handler keeps nothing of a request: they are gone after it)
+        unsafe(s.handler(s.ctx, &req, &mut res)) catch {
             if not res.started {
                 res.status = 500;
                 res.head.clear();
