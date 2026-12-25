@@ -368,10 +368,10 @@ await section('', byFile([...files(path.join(root, 'cmd/axiom/internal/tests/run
 // (spec §12.10), which are checked only in the program's own modules.
 const borrowing = ['std', 'lib'].flatMap((d) => fs.readdirSync(path.join(root, d), { recursive: true }).map((f) => path.join(root, d, f)))
   .filter((f) => f.endsWith('.ax') && /^@borrows;$/m.test(fs.readFileSync(f, 'utf8'))).sort();
-const macosOnly = new Set(['graphics/metal', 'graphics/quartz', 'os/cocoa', 'os/gamecontroller', 'os/gamepad', 'os/objc', 'os/window']
+const macosOnly = new Set(['graphics/gpu', 'graphics/metal', 'graphics/quartz', 'os/cocoa', 'os/gamecontroller', 'os/gamepad', 'os/objc', 'os/window']
   .map((m) => path.join('lib', `${m}.ax`)));
 await section('', byFile(borrowing, 'borrows', async (f) => {
-  // (the bindings of macOS's frameworks are for its 64-bit targets only)
+  // (the bindings of macOS's frameworks, and lib/graphics/gpu over them, are for 64-bit targets only)
   const target = macosOnly.has(path.relative(root, f)) ? ['--target=aarch64-macos'] : [];
   const c = await spawnAsync(compiler, ['check', f, ...target, '--format=agent-json'], { encoding: 'utf8', timeout: compileTimeout });
   let diags = null;

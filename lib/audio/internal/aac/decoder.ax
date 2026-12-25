@@ -10,6 +10,8 @@
 // (libavcodec/aacdec_template.c), with the same arithmetic.
 // =============================================================================
 
+@borrows;
+
 import "bits.ax" as bitio;
 import "sbr.ax" as sbr;
 import "std/math" as math;
@@ -614,7 +616,8 @@ fn decode_ltp(ltp: *mut Ltp, b: *mut bitio.Bits, max_sfb: i32) void {
     }
 }
 
-fn decode_ics_info(d: *mut Decoder, ics: *mut Ics, b: *mut bitio.Bits) AacDecoderError!void {
+fn decode_ics_info(d: *mut Decoder, cn: usize, b: *mut bitio.Bits) AacDecoderError!void {
+    let ics = &mut d.chans[cn].ics;
     let aot = d.cfg.object_type;
     let si_ = us(d.cfg.sampling_index);
     _ = b.get1();  // reserved
@@ -715,7 +718,8 @@ fn decode_band_types(ch: *mut Chan, b: *mut bitio.Bits) AacDecoderError!void {
     }
 }
 
-fn decode_scalefactors(d: *mut Decoder, ch: *mut Chan, b: *mut bitio.Bits, global_gain: i32) AacDecoderError!void {
+fn decode_scalefactors(d: *mut Decoder, cn: usize, b: *mut bitio.Bits, global_gain: i32) AacDecoderError!void {
+    let ch = &mut d.chans[cn];
     let ics = &ch.ics;
     let mut off0 = global_gain;
     let mut off1 = global_gain - 90;
@@ -864,8 +868,9 @@ fn lcg_random(prev: i32) i32 {
     return @bit_cast(i32, (@bit_cast(u32, prev) *% 1664525) +% 1013904223);
 }
 
-fn decode_spectrum(d: *mut Decoder, ch: *mut Chan, b: *mut bitio.Bits, pulse_present: bool,
+fn decode_spectrum(d: *mut Decoder, cn: usize, b: *mut bitio.Bits, pulse_present: bool,
                    pulse: *Pulse) AacDecoderError!void {
+    let ch = &mut d.chans[cn];
     let ics = &ch.ics;
     let c = 1024 / us(ics.num_windows);
     let maxo = us(swb_off(ics, ics.max_sfb));
@@ -1054,7 +1059,8 @@ fn predict(ps: *mut Pred, coef: *mut f32, output: bool) void {
     ps.r0 = flt16_trunc(a * e0);
 }
 
-fn apply_prediction(d: *Decoder, ch: *mut Chan) void {
+fn apply_prediction(d: *mut Decoder, cn: usize) void {
+    let ch = &mut d.chans[cn];
     if not ch.predictor_initialized {
         for k in @as(usize, 0)..MAX_PREDICTORS {
             reset_pred(&mut ch.pred[k]);
@@ -1083,50 +1089,41 @@ fn apply_prediction(d: *Decoder, ch: *mut Chan) void {
     }
 }
 
-fn decode_ics(d: *mut Decoder, ch: *mut Chan, b: *mut bitio.Bits, common_window: bool) AacDecoderError!void {
+fn decode_ics(d: *mut Decoder, cn: usize, b: *mut bitio.Bits, common_window: bool) AacDecoderError!void {
+    decode_ics_parts(d, cn, b, common_window) catch |e| {
+        d.chans[cn].tns.present = false;
+        return e;
+    };
+}
+
+fn decode_ics_parts(d: *mut Decoder, cn: usize, b: *mut bitio.Bits, common_window: bool) AacDecoderError!void {
     let mut pulse = Pulse.{ num: 0, pos: [0; 4], amp: [0; 4] };
     let global_gain = b.geti(8);
     if not common_window {
-        decode_ics_info(d, &mut ch.ics, b) catch |e| {
-            ch.tns.present = false;
-            return e;
-        };
+        decode_ics_info(d, cn, b)!;
     }
-    decode_band_types(ch, b) catch |e| {
-        ch.tns.present = false;
-        return e;
-    };
-    decode_scalefactors(d, ch, b, global_gain) catch |e| {
-        ch.tns.present = false;
-        return e;
-    };
+    decode_band_types(&mut d.chans[cn], b)!;
+    decode_scalefactors(d, cn, b, global_gain)!;
+    let ch = &mut d.chans[cn];
     let pulse_present = b.get1() != 0;
     if pulse_present {
         if (ch.ics.window_sequence[0] == EIGHT_SHORT) or not decode_pulses(&mut pulse, b, &ch.ics) {
-            ch.tns.present = false;
             return error.Corrupt;
         }
     }
     ch.tns.present = b.get1() != 0;
     if ch.tns.present {
-        decode_tns(d, &mut ch.tns, b, &ch.ics) catch |e| {
-            ch.tns.present = false;
-            return e;
-        };
+        decode_tns(d, &mut ch.tns, b, &ch.ics)!;
     }
     if b.get1() != 0 {
         decode_gain_control(ch, b);
     }
-    decode_spectrum(d, ch, b, pulse_present, &pulse) catch |e| {
-        ch.tns.present = false;
-        return e;
-    };
+    decode_spectrum(d, cn, b, pulse_present, &pulse)!;
     if b.over {
-        ch.tns.present = false;
         return error.Corrupt;
     }
     if (d.cfg.object_type == AOT_MAIN) and not common_window {
-        apply_prediction(d, ch);
+        apply_prediction(d, cn);
     }
 }
 
@@ -1135,7 +1132,7 @@ fn decode_cpe(d: *mut Decoder, c0: usize, b: *mut bitio.Bits) AacDecoderError!vo
     let common_window = b.get1() != 0;
     let mut ms_present: i32 = 0;
     if common_window {
-        decode_ics_info(d, &mut d.chans[c0].ics, b)!;
+        decode_ics_info(d, c0, b)!;
         let kb = d.chans[c0 + 1].ics.use_kb_window[0];
         d.chans[c0 + 1].ics = d.chans[c0].ics;
         d.chans[c0 + 1].ics.use_kb_window[1] = kb;
@@ -1161,13 +1158,13 @@ fn decode_cpe(d: *mut Decoder, c0: usize, b: *mut bitio.Bits) AacDecoderError!vo
             }
         }
     }
-    decode_ics(d, &mut d.chans[c0], b, common_window)!;
-    decode_ics(d, &mut d.chans[c0 + 1], b, common_window)!;
-    let ch0 = &mut d.chans[c0];
-    let ch1 = &mut d.chans[c0 + 1];
+    decode_ics(d, c0, b, common_window)!;
+    decode_ics(d, c0 + 1, b, common_window)!;
     if common_window {
         if ms_present != 0 {
             // M/S
+            let ch0 = &mut d.chans[c0];
+            let ch1 = &mut d.chans[c0 + 1];
             let ics = &ch0.ics;
             let mut idx: usize = 0;
             let mut base: usize = 0;
@@ -1191,11 +1188,13 @@ fn decode_cpe(d: *mut Decoder, c0: usize, b: *mut bitio.Bits) AacDecoderError!vo
             }
         }
         if d.cfg.object_type == AOT_MAIN {
-            apply_prediction(d, ch0);
-            apply_prediction(d, ch1);
+            apply_prediction(d, c0);
+            apply_prediction(d, c0 + 1);
         }
     }
     // intensity stereo
+    let ch0 = &mut d.chans[c0];
+    let ch1 = &mut d.chans[c0 + 1];
     let ics = &ch1.ics;
     let mut idx: usize = 0;
     let mut base: usize = 0;
@@ -1332,7 +1331,8 @@ fn short_window(kb: bool) []f32 {
     return t.SINE_128[..];
 }
 
-fn imdct_and_windowing(d: *mut Decoder, ch: *mut Chan) void {
+fn imdct_and_windowing(d: *mut Decoder, cn: usize) void {
+    let ch = &mut d.chans[cn];
     let ics = &ch.ics;
     let sw = short_window(ics.use_kb_window[0]);
     let swp = short_window(ics.use_kb_window[1]);
@@ -1419,7 +1419,8 @@ fn mdct_ltp(d: *mut Decoder, inp: []f32, out: []mut f32) void {
     }
 }
 
-fn apply_ltp(d: *mut Decoder, ch: *mut Chan) void {
+fn apply_ltp(d: *mut Decoder, cn: usize) void {
+    let ch = &mut d.chans[cn];
     let ltp = &ch.ics.ltp;
     if ch.ics.window_sequence[0] == EIGHT_SHORT {
         return;
@@ -1467,20 +1468,22 @@ fn apply_ltp(d: *mut Decoder, ch: *mut Chan) void {
     let mut inp: [2048]f32 = d.ltp_in;
     let mut freq: [1024]f32 = [0.0; 1024];
     mdct_ltp(d, inp[..], freq[..]);
-    if ch.tns.present {
-        apply_tns(freq[..], &ch.tns, &ch.ics, false);
+    let to = &mut d.chans[cn];
+    if to.tns.present {
+        apply_tns(freq[..], &to.tns, &to.ics, false);
     }
-    for sfb in @as(i32, 0)..@min(ics.max_sfb, MAX_LTP_LONG_SFB) {
-        if ltp.used[us(sfb)] {
-            for i in us(swb_off(ics, sfb))..us(swb_off(ics, sfb + 1)) {
-                ch.coeffs[i] = ch.coeffs[i] + freq[i];
+    for sfb in @as(i32, 0)..@min(to.ics.max_sfb, MAX_LTP_LONG_SFB) {
+        if to.ics.ltp.used[us(sfb)] {
+            for i in us(swb_off(&to.ics, sfb))..us(swb_off(&to.ics, sfb + 1)) {
+                to.coeffs[i] = to.coeffs[i] + freq[i];
             }
         }
     }
     _ = inp;
 }
 
-fn update_ltp(d: *mut Decoder, ch: *mut Chan) void {
+fn update_ltp(d: *mut Decoder, cn: usize) void {
+    let ch = &mut d.chans[cn];
     let ics = &ch.ics;
     let lw = long_window(ics.use_kb_window[0]);
     let sw = short_window(ics.use_kb_window[0]);
@@ -1688,7 +1691,7 @@ pub fn decode_block(d: *mut Decoder, b: *mut bitio.Bits, out: []mut f32) AacDeco
                 present[cu + 1] = true;
                 decode_cpe(d, cu, b)!;
             } else {
-                decode_ics(d, &mut d.chans[cu], b, false)!;
+                decode_ics(d, cu, b, false)!;
             }
             audio = true;
         } else if typ == TYPE_DSE {
@@ -1725,15 +1728,16 @@ pub fn decode_block(d: *mut Decoder, b: *mut bitio.Bits, out: []mut f32) AacDeco
         }
         if d.cfg.object_type == AOT_LTP {
             if ch.ics.predictor_present and ch.ics.ltp.present {
-                apply_ltp(d, ch);
+                apply_ltp(d, c);
             }
         }
-        if ch.tns.present {
-            apply_tns(ch.coeffs[..], &ch.tns, &ch.ics, true);
+        let to = &mut d.chans[c];
+        if to.tns.present {
+            apply_tns(to.coeffs[..], &to.tns, &to.ics, true);
         }
-        imdct_and_windowing(d, ch);
+        imdct_and_windowing(d, c);
         if d.cfg.object_type == AOT_LTP {
-            update_ltp(d, ch);
+            update_ltp(d, c);
         }
     }
     let mut samples: usize = 1024;
