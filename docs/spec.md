@@ -2490,7 +2490,9 @@ fn before(a: []u8, b: []u8) []u8 from a {
 - In one call, an argument that may change an owner and another that is a view into it are an error.
 - A view is not stored in a global.
 - A call's result points into `self`, or in a function without one into any argument, as far as the
-  types allow. A function whose result does something else says so.
+  types allow. A function whose result does something else says so. A pointer to something new
+  that holds a view it was given (`fn open(c: *Config) !*mut Conn from c`) can be used and changed
+  without that ending views into `c`, but not once `c` is gone.
 - An argument is not stored in what another one points to, unless the signature says so, or
   the type of what it is stored in has the argument's type parameter (`push(self: *mut Vec.[T], x: T)`).
 

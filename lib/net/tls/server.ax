@@ -10,6 +10,7 @@ import "std/hash/sha2" as sha2;
 import "std/mem" as mem;
 import "std/net" as net;
 import "std/os/random" as random;
+import "std/str" as strs;
 import "std/time" as time;
 
 // -----------------------------------------------------------------------------
@@ -18,7 +19,7 @@ import "std/time" as time;
 
 /// Runs the server handshake on an accepted connection. The stream
 /// belongs to the Conn afterwards (and is closed if the handshake fails).
-pub fn server(stream: net.TcpStream, cfg: *ServerConfig) TlsError!*mut Conn {
+pub fn server(stream: net.TcpStream, cfg: *ServerConfig) TlsError!*mut Conn from cfg {
     let c = server_start(stream, cfg) catch |e| {
         stream.close();
         return e;
@@ -42,7 +43,7 @@ pub fn server(stream: net.TcpStream, cfg: *ServerConfig) TlsError!*mut Conn {
 /// closes it and frees the Conn, the handshake done or not). The handshake
 /// must finish within HANDSHAKE_TIMEOUT_MS (Conn.deadline, which the caller
 /// may change).
-pub fn server_start(stream: net.TcpStream, cfg: *ServerConfig) TlsError!*mut Conn {
+pub fn server_start(stream: net.TcpStream, cfg: *ServerConfig) TlsError!*mut Conn from cfg {
     let c = new_conn(stream, false)!;
     let st = mem.new_zeroed.[ServerHs]() catch |e| {
         c.hs.deinit();
@@ -54,8 +55,7 @@ pub fn server_start(stream: net.TcpStream, cfg: *ServerConfig) TlsError!*mut Con
     st.tr = Transcript.init();
     st.ks = KeySchedule.init(sha2.Algorithm.SHA256);
     st.sw = Cipher.none();
-    c.srv = st;
-    c.has_srv = true;
+    c.srv = unsafe(mem.Box.[ServerHs].own(st));
     c.deadline = time.Instant.now().ns + (HANDSHAKE_TIMEOUT_MS * 1000000);
     return c;
 }
@@ -105,7 +105,7 @@ struct Hello {
     cookie: []u8,
 }
 
-fn parse_client_hello(c: *mut Conn, msg: []u8) TlsError!Hello {
+fn parse_client_hello(c: *mut Conn, msg: []u8) TlsError!Hello from msg {
     let mut h = Hello.{ session_id: "", suite: 0, tls13: false, legacy_version: 0, random: "", suites: "",
                         wants_p384: false, ems: false, reneg: false, point_formats: false, fallback: false, group: 0,
                         share: "", wants_x25519: false, wants_p256: false, wants13: 0, schemes: "", alpn: "",
@@ -288,7 +288,9 @@ const PHASE_FINISHED12: u8 = 4;      // (1.2) ChangeCipherSpec and Finished
 // The ClientHello: a HelloRetryRequest, or our flight.
 fn srv_hello(c: *mut Conn, st: *mut ServerHs) TlsError!void {
     let cfg = st.cfg;
-    let msg = c.expect_message(HS_CLIENT_HELLO)!;
+    let mut in_buf = strs.String.init();
+    defer in_buf.deinit();
+    let msg = c.expect_message(&mut in_buf, HS_CLIENT_HELLO)!;
     let hello = parse_client_hello(c, msg) catch |e| {
         return c.fail(hello_alert(e), e);
     };
@@ -336,7 +338,9 @@ fn srv_hello(c: *mut Conn, st: *mut ServerHs) TlsError!void {
 
 // The second ClientHello, with a share of the group asked for.
 fn srv_hello2(c: *mut Conn, st: *mut ServerHs) TlsError!void {
-    let msg = c.expect_message(HS_CLIENT_HELLO)!;
+    let mut in_buf = strs.String.init();
+    defer in_buf.deinit();
+    let msg = c.expect_message(&mut in_buf, HS_CLIENT_HELLO)!;
     let hello = parse_client_hello(c, msg) catch |e| {
         return c.fail(hello_alert(e), e);
     };
@@ -410,7 +414,8 @@ fn srv13_flight(c: *mut Conn, st: *mut ServerHs, hello: Hello) TlsError!void {
     let cb = cm.open(3)!;
     cm.put8(0)!;
     let cl = cm.open(3)!;
-    for d in cfg.chain.items() {
+    for i in 0..cfg.chain.len() {
+        let d = cfg.chain.items()[i].items();
         cm.put24(d.len)!;
         cm.put(d)!;
         cm.put16(0)!;
@@ -454,7 +459,9 @@ fn srv13_finished(c: *mut Conn, st: *mut ServerHs) TlsError!void {
     let hash = c.suite.hash;
     let hl = sha2.digest_size(hash);
     let ks = &st.ks;
-    let cf = c.expect_message(HS_FINISHED)!;
+    let mut in_buf = strs.String.init();
+    defer in_buf.deinit();
+    let cf = c.expect_message(&mut in_buf, HS_FINISHED)!;
     let mut th: [48]u8 = [0; 48];
     let mut want: [48]u8 = [0; 48];
     finished_mac(hash, ks.client_hs[..hl], st.tr.current(th[..]), want[..hl]);
@@ -468,7 +475,7 @@ fn srv13_finished(c: *mut Conn, st: *mut ServerHs) TlsError!void {
 }
 
 /// The first of our protocols that the client offers ("" if none).
-fn choose_alpn(ours: [][]u8, offered: []u8) []u8 {
+fn choose_alpn(ours: [][]u8, offered: []u8) []u8 from *ours {
     for p in ours {
         let mut l = cur(offered);
         while not l.done() {
@@ -590,7 +597,8 @@ fn srv12_flight(c: *mut Conn, st: *mut ServerHs, ch_msg: []u8, hello: Hello) Tls
     cm.put8(HS_CERTIFICATE)!;
     let cb = cm.open(3)!;
     let cl = cm.open(3)!;
-    for d in cfg.chain.items() {
+    for i in 0..cfg.chain.len() {
+        let d = cfg.chain.items()[i].items();
         cm.put24(d.len)!;
         cm.put(d)!;
     }
@@ -636,7 +644,9 @@ fn srv12_flight(c: *mut Conn, st: *mut ServerHs, ch_msg: []u8, hello: Hello) Tls
 
 // TLS 1.2: the client's ClientKeyExchange.
 fn srv12_key_exchange(c: *mut Conn, st: *mut ServerHs) TlsError!void {
-    let cke = c.expect_message(HS_CLIENT_KEY_EXCHANGE)!;
+    let mut in_buf = strs.String.init();
+    defer in_buf.deinit();
+    let cke = c.expect_message(&mut in_buf, HS_CLIENT_KEY_EXCHANGE)!;
     let mut r = cur(cke[4..]);
     let point = r.vec8()!;
     if not r.done() {
@@ -656,7 +666,9 @@ fn srv12_key_exchange(c: *mut Conn, st: *mut ServerHs) TlsError!void {
 // TLS 1.2: the client's ChangeCipherSpec and Finished, then ours.
 fn srv12_finished(c: *mut Conn, st: *mut ServerHs) TlsError!void {
     let hash = c.suite.hash;
-    let cf = c.expect_message(HS_FINISHED)!;
+    let mut in_buf = strs.String.init();
+    defer in_buf.deinit();
+    let cf = c.expect_message(&mut in_buf, HS_FINISHED)!;
     if c.ccs_expected {
         return c.fail(ALERT_UNEXPECTED_MESSAGE, error.UnexpectedMessage);
     }

@@ -51,8 +51,7 @@ pub nocopy struct Conn {
     /// Reads fail with WouldBlock instead of waiting when the socket has
     /// nothing to read (false: they wait, up to the socket's timeout).
     pub nonblocking: bool,
-    srv: *mut ServerHs,  // a server's handshake in progress (has_srv)
-    has_srv: bool,
+    srv: ?mem.Box.[ServerHs],  // a server's handshake in progress
 
     /// The protocol version in use: VERSION_1_3 or VERSION_1_2.
     pub fn version(self: *Conn) u16 {
@@ -156,12 +155,10 @@ pub nocopy struct Conn {
     }
 
     fn drop_server_state(self: *mut Conn) void {
-        if self.has_srv {
-            self.srv.tr.deinit();
-            @mem_set(unsafe(@slice_from_ptr(unsafe(@ptr_cast(*mut u8, self.srv)), @size_of(ServerHs))), 0);  // (keys)
-            unsafe(mem.destroy(self.srv));
-            self.has_srv = false;
+        if let .some(b) = &mut self.srv {
+            wipe_server_state(b);
         }
+        self.srv = .none;
     }
 
     // --- records -------------------------------------------------------------
@@ -345,8 +342,8 @@ pub nocopy struct Conn {
     // --- handshake messages --------------------------------------------------
 
     /// The next handshake message (header included), reading records as
-    /// needed. The slice is valid until the next call.
-    fn next_message(self: *mut Conn) TlsError![]u8 {
+    /// needed, in m, whose contents it replaces.
+    fn next_message(self: *mut Conn, m: *mut strs.String) TlsError![]u8 from m {
         loop {
             let avail = self.hs.len() - self.hs_start;
             if avail >= 4 {
@@ -356,9 +353,10 @@ pub nocopy struct Conn {
                     return self.fail(ALERT_DECODE_ERROR, error.DecodeError);
                 }
                 if avail >= (4 + len) {
-                    let msg = b[..4 + len];
+                    m.clear();
+                    m.push_str(b[..4 + len])!;
                     self.hs_start += 4 + len;
-                    return msg;
+                    return m.bytes();
                 }
             }
             if self.hs_start == self.hs.len() {
@@ -374,12 +372,12 @@ pub nocopy struct Conn {
     }
 
     /// The next message, which must have the given type.
-    fn expect_message(self: *mut Conn, ty: u8) TlsError![]u8 {
-        let m = self.next_message()!;
-        if m[0] != ty {
+    fn expect_message(self: *mut Conn, m: *mut strs.String, ty: u8) TlsError![]u8 from m {
+        let msg = self.next_message(m)!;
+        if msg[0] != ty {
             return self.fail(ALERT_UNEXPECTED_MESSAGE, error.UnexpectedMessage);
         }
-        return m;
+        return msg;
     }
 
     fn send_handshake(self: *mut Conn, msg: []u8) TlsError!void {
@@ -485,24 +483,14 @@ pub nocopy struct Conn {
     /// the Conn).
     pub fn handshake_step(self: *mut Conn) TlsError!bool {
         while not self.established {
-            if not self.has_srv {
-                return error.InvalidArgument;
-            }
-            let st = self.srv;
             if (self.deadline != 0) and (time.Instant.now().ns > self.deadline) {
                 return error.TimedOut;
             }
-            if st.phase == PHASE_HELLO {
-                srv_hello(self, st)!;
-            } else if st.phase == PHASE_HELLO2 {
-                srv_hello2(self, st)!;
-            } else if st.phase == PHASE_FINISHED {
-                srv13_finished(self, st)!;
-            } else if st.phase == PHASE_KEY_EXCHANGE12 {
-                srv12_key_exchange(self, st)!;
-            } else {
-                srv12_finished(self, st)!;
-            }
+            // (out of the Conn while the step uses both)
+            let mut b = mem.replace.[?mem.Box.[ServerHs]](&mut self.srv, .none) ?? return error.InvalidArgument;
+            let r = srv_step(self, b.ptr());
+            self.srv = b;
+            r!;
         }
         self.drop_server_state();
         self.deadline = 0;
@@ -530,6 +518,29 @@ fn stream_write_all(s: net.TcpStream, bytes: []u8) TlsError!void {
     }
 }
 
+fn srv_step(c: *mut Conn, st: *mut ServerHs) TlsError!void {
+    if st.phase == PHASE_HELLO {
+        return srv_hello(c, st);
+    }
+    if st.phase == PHASE_HELLO2 {
+        return srv_hello2(c, st);
+    }
+    if st.phase == PHASE_FINISHED {
+        return srv13_finished(c, st);
+    }
+    if st.phase == PHASE_KEY_EXCHANGE12 {
+        return srv12_key_exchange(c, st);
+    }
+    return srv12_finished(c, st);
+}
+
+// Frees a server's handshake state, its keys zeroed.
+fn wipe_server_state(b: *mut mem.Box.[ServerHs]) void {
+    b.ptr().tr.deinit();
+    @mem_set(unsafe(@slice_from_ptr(unsafe(@ptr_cast(*mut u8, b.ptr())), @size_of(ServerHs))), 0);
+    b.deinit();
+}
+
 fn conn_read(ctx: *mut void, buf: []mut u8) !usize {
     let c = unsafe(@ptr_cast(*mut Conn, ctx));
     return c.read(buf);
@@ -540,7 +551,7 @@ fn conn_write(ctx: *mut void, bytes: []u8) !usize {
     return c.write(bytes);
 }
 
-fn new_conn(stream: net.TcpStream, is_client: bool) TlsError!*mut Conn {
+fn new_conn(stream: net.TcpStream, is_client: bool) TlsError!*mut Conn from () {
     // most fields are buffers: start from zeros
     let p = mem.new_zeroed.[Conn]()!;
     p.stream = stream;
@@ -550,5 +561,6 @@ fn new_conn(stream: net.TcpStream, is_client: bool) TlsError!*mut Conn {
     p.wr = Cipher.none();
     p.rd_next = Cipher.none();
     p.hs = strs.String.init();
+    p.srv = .none;
     return p;
 }
