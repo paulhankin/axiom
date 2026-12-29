@@ -22,6 +22,8 @@
 // opcodes (no extensions are negotiated), text in valid UTF-8, messages no
 // bigger than max_message, a valid close code. A protocol error closes the
 // connection with the right status code and fails with ProtocolError.
+//
+// A peer that is gone without a word is noticed only with set_keepalive.
 // =============================================================================
 
 @borrows;
@@ -77,9 +79,9 @@ pub fn accept_key(key: []u8, out: []mut u8) []u8 from out {
 
 /// A received message: TEXT or BINARY, or CLOSE (with the peer's code).
 pub struct Message {
-    kind: Opcode,
-    data: []u8,
-    code: u16,
+    pub kind: Opcode,
+    pub data: []u8,
+    pub code: u16,
 }
 
 pub nocopy struct Conn {
@@ -95,11 +97,13 @@ pub nocopy struct Conn {
     sent_close: bool,
     got_close: bool,
     owns_transport: bool,
+    keepalive: bool,  // see set_keepalive
+    asked: bool,      // the keepalive's ping is out, and nothing has come since
 
     fn init(t: http.Transport, client: bool, owns: bool) WebsocketError!Conn {
         return Conn.{ t: t, client: client, rbuf: mem.alloc.[u8](16384)!, start: 0, end: 0, msg: strs.String.init(),
                       frame: strs.String.init(), out: strs.String.init(), max_message: 16777216, sent_close: false,
-                      got_close: false, owns_transport: owns };
+                      got_close: false, owns_transport: owns, keepalive: false, asked: false };
     }
 
     /// Frees the connection's buffers (and closes it, for a client).
@@ -227,11 +231,17 @@ pub nocopy struct Conn {
         }
         while self.end < n {
             let got = self.t.read(self.rbuf[self.end..]) catch |e| {
-                if e == error.TimedOut {
+                if e != error.TimedOut {
+                    return error.NetError;
+                }
+                if not self.keepalive or self.asked or self.sent_close {
                     return error.TimedOut;
                 }
-                return error.NetError;
+                self.asked = true;
+                self.send_frame(Opcode.PING, "")!;
+                continue;
             };
+            self.asked = false;
             if got == 0 {
                 return error.Closed;
             }
@@ -389,6 +399,16 @@ pub nocopy struct Conn {
     /// (0: wait for ever).
     pub fn set_timeout(self: *mut Conn, ms: u32) WebsocketError!void {
         self.t.tcp.set_timeout(ms) catch return error.NetError;
+        self.keepalive = false;
+    }
+
+    /// Makes recv ping a peer that has sent nothing for ms milliseconds, and
+    /// fail with TimedOut if nothing comes for as long again: the peer, or
+    /// the way to it, is gone. In place of set_timeout; 0 turns it off.
+    pub fn set_keepalive(self: *mut Conn, ms: u32) WebsocketError!void {
+        self.set_timeout(ms)!;
+        self.keepalive = ms > 0;
+        self.asked = false;
     }
 }
 
@@ -432,22 +452,41 @@ fn has_token(v: []u8, tok: []u8) bool {
     return false;
 }
 
-/// Connects to a ws:// or wss:// URL.
-pub fn connect(url: []u8, opts: http.ClientOptions) !Conn {
-    let mut u8url = strs.String.init();
-    defer u8url.deinit();
-    // (as an http URL, for its parser)
-    if strs.starts_with(url, "ws://") {
-        u8url.push_str("http://")!;
-        u8url.push_str(url[5..])!;
-    } else if strs.starts_with(url, "wss://") {
-        u8url.push_str("https://")!;
-        u8url.push_str(url[6..])!;
-    } else {
+// url with http for ws and https for wss, for http's parser
+fn http_url(url: []u8) !strs.String {
+    if not strs.starts_with(url, "ws://") and not strs.starts_with(url, "wss://") {
         return error.BadUrl;
     }
-    let u = http.parse_url(u8url.bytes()) catch return error.BadUrl;
+    let mut s = strs.String.from("http")!;
+    s.push_str(url[2..]) catch |e| {
+        s.deinit();
+        return e;
+    };
+    return s;
+}
+
+/// Connects to a ws:// or wss:// URL.
+pub fn connect(url: []u8, opts: http.ClientOptions) !Conn {
+    let mut h = http_url(url)!;
+    defer h.deinit();
+    let u = http.parse_url(h.bytes()) catch return error.BadUrl;
     let tcp = net.connect(u.hostname, u.port) catch return error.NetError;
+    return connect_over(tcp, url, opts);
+}
+
+/// Runs the handshakes for a ws:// or wss:// URL over a connected stream (to
+/// the URL's host, a tunnel or a proxy). The stream belongs to the Conn
+/// afterwards (on failure too).
+pub fn connect_over(tcp: net.TcpStream, url: []u8, opts: http.ClientOptions) !Conn {
+    let mut h = http_url(url) catch |e| {
+        tcp.close();
+        return e;
+    };
+    defer h.deinit();
+    let u = http.parse_url(h.bytes()) catch {
+        tcp.close();
+        return error.BadUrl;
+    };
     tcp.set_timeout(opts.timeout_ms) catch {};
     let mut t = http.Transport.plain(net.TcpStream.{ handle: -1 });
     if u.secure {
@@ -653,4 +692,70 @@ fn fails_connect(url: []u8, want: error) bool {
     let mut c = connect(url, http.ClientOptions.default()) catch |e| return e == want;
     c.deinit();
     return false;
+}
+
+// A server that takes one client, reads what it sends for a while and never
+// answers after the handshake; or answers one ping, if `polite`.
+struct Mute {
+    l: net.TcpListener,
+    polite: bool,
+    pings: u32,
+}
+
+fn mute(m: *mut Mute) void {
+    mute_one(m) catch {};
+}
+
+fn mute_one(m: *mut Mute) !void {
+    let s = m.l.accept()!;
+    defer s.close();
+    let mut b: [1024]u8 = [0; 1024];
+    let mut n: usize = 0;
+    while not strs.contains(b[..n], "\r\n\r\n") {
+        n += s.read(b[n..])!;
+    }
+    let at = (strs.index_of(b[..n], "Sec-WebSocket-Key: ") ?? return) + 19;
+    let mut ab: [40]u8 = [0; 40];
+    fmt.write(s.writer(),
+              "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+              [fmt.str(accept_key(b[at..at + 24], ab[..]))])!;
+    loop {
+        // (an empty ping is six bytes: two and a mask)
+        let got = s.read(b[..6])!;
+        if got == 0 {
+            return;
+        }
+        if b[0] == 0x89 {
+            m.pings += 1;
+            if m.polite and (m.pings == 1) {
+                s.write_all("\x8a\x00")!;
+            }
+        }
+    }
+}
+
+fn pings_before_giving_up(polite: bool) !u32 {
+    let mut m = Mute.{ l: net.listen("127.0.0.1", 0)!, polite: polite, pings: 0 };
+    let mut t = unsafe(thread.spawn(mute, &mut m))!;
+    let mut url = strs.String.init();
+    defer url.deinit();
+    fmt.write(url.writer(), "ws://127.0.0.1:{}/", [fmt.int(m.l.port())])!;
+    let mut c = connect_over(net.connect("127.0.0.1", m.l.port())!, url.bytes(), http.ClientOptions.default())!;
+    c.set_keepalive(50)!;
+    @expect(timed_out(c.recv()));
+    c.deinit();
+    t.join();
+    m.l.close();
+    return m.pings;
+}
+
+fn timed_out(r: !Message) bool {
+    _ = r catch |e| return e == error.TimedOut;
+    return false;
+}
+
+test "a silent peer" {
+    @expect_eq(pings_before_giving_up(false)!, 1);
+    // an answer, and it is asked again after the next silence
+    @expect_eq(pings_before_giving_up(true)!, 2);
 }
