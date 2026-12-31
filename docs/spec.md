@@ -2521,6 +2521,47 @@ These are not covered:
 - code in modules that do not say `@borrows;`, except for the assumption above. Most of `std` and
   nearly all of `lib` says it; the modules that the compiler itself is built from do not yet.
 
+### 12.11 Kernels
+
+A *kernel* is a function that a program runs for many elements at once, on the processor's threads
+or a GPU, through `std/par`:
+
+```axiom
+struct Saxpy { a: f32, x: []f32 }
+
+fn saxpy(c: *Saxpy, i: usize, y: *mut f32) void {
+    y.* += c.a * c.x[i];
+}
+
+par.each.[Saxpy, f32, saxpy](&mut dev, &c, ys)!;
+```
+
+It is an ordinary function: nothing marks it, and a program may call it itself. A function becomes a
+kernel by being given to `@kernel(F)`, where `F` is a `const` generic parameter of the function that
+`@kernel` is in; `std/par` does that with the functions it is given. (Anything else is `E0831`.)
+Which device runs it is decided when the program runs, so every build checks that both could. Neither a
+kernel nor what it calls may (`E0832`, at the program's use of `std/par`, with the calls that lead to
+the reason):
+
+- allocate or free memory;
+- call a function outside Axiom (`extern "C"`, or the host's), so no input or output;
+- read or write a mutable or `threadlocal` global (constants and immutable globals are fine);
+- call through a function value (a `const` generic function is fine);
+- call itself, directly or through others;
+- use vectors, atomics, `@error_name`, `@expect_eq`, or the processor instructions of §13.5.
+
+Code that a target condition (§13.4) excludes when the architecture is `nvptx64` does not count:
+`if not @target_arch("nvptx64") { … }` holds what only the processor's version does.
+
+A kernel's parameters are values without pointers; the output, a `*mut T` or `[]mut T` whose elements hold
+no pointers; and a context, a `*C` that it only reads. A context holds numbers, `bool`s, enums, structs
+and arrays (of at most 64 elements if they hold slices), and slices `[]T` of elements without pointers. Other
+types are `E0833`.
+
+`@kernel(F)` gives a `[]u8`: the kernel's code for a GPU, empty in this version. `@kernel_views(C)` gives a
+`[]u32`: for each slice in a `C`, its offset and the size of its elements. `@kernel_index()` is the number of
+the run on a GPU, and 0 elsewhere. They are for `std/par`; programs use that.
+
 ## 13. SIMD
 
 ### 13.1 Operators on vectors
@@ -2631,7 +2672,8 @@ one with `--features=-x` removes the extensions that need it.
   extensions whichever function calls it. `ext` is a string literal naming an
   extension of any architecture (`E0827` otherwise); another architecture's extension is
   simply absent.
-- `@target_arch("x86_64")`: the architecture, one of `wasm32`, `wasm64`, `x86_64`, `aarch64`.
+- `@target_arch("x86_64")`: the architecture, one of `wasm32`, `wasm64`, `x86_64`, `aarch64`,
+  or `nvptx64`: a kernel's code for a GPU (§12.11).
 - `@target_os("linux")`: the operating system of a native target, one of `linux`, `macos`,
   `windows`, or `none` for WebAssembly (`os.system()` in std/os is the run-time answer:
   under WebAssembly, the host's).
@@ -3427,6 +3469,9 @@ it does (and that each is asserted by a test):
 | E0828 | Builtin used in code not compiled for the architecture or extensions it needs (§13.4) |
 | E0829 | Invalid function attribute (`@features`, `@multiversion`) or module attribute (`@borrows`) |
 | E0830 | Invalid atomic memory order or invalid operation/order combination (§12.8.3) |
+| E0831 | `@kernel` given something other than a `const` generic parameter that is a function (§12.11) |
+| E0832 | A kernel, or a function it calls, does what a GPU cannot (§12.11) |
+| E0833 | A type that a kernel's context, output or parameter cannot have (§12.11) |
 | E9001 | Invalid invocation: unknown option, unexpected argument, missing input |
 | E9002 | Unknown target, processor or extension |
 | E9003 | A tool the command needs is missing (node, cc, the native runtime) |
@@ -4136,7 +4181,8 @@ See §13.4 and §13.5.
 | Builtin | Notes |
 |---|---|
 | `@target_has("ext")` | `→ bool`, a constant: the code may use extension `ext` |
-| `@target_arch("arch")` | `→ bool`, a constant: `wasm32`, `wasm64`, `x86_64` or `aarch64` |
+| `@target_arch("arch")` | `→ bool`, a constant: `wasm32`, `wasm64`, `x86_64`, `aarch64` or `nvptx64` |
+| `@kernel(F)`, `@kernel_views(C)`, `@kernel_index()` | For `std/par` (§12.11) |
 | `@target_os("os")` | `→ bool`, a constant: `linux`, `macos`, `windows` or `none` (WebAssembly) |
 | `@cpu_has("ext")` | `→ bool`: the running processor has extension `ext` |
 | `@x86_cpuid(leaf, subleaf)` | `u32, u32 → u32x4`; needs `x86_64` |

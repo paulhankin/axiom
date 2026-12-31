@@ -1,0 +1,134 @@
+// E0832, E0833 (spec §12.11): kernels that no GPU could run.
+import "std/fmt" as fmt;
+import "std/math" as math;
+import "std/mem" as mem;
+import "std/par" as par;
+
+struct C {
+    x: []f32,
+    k: f32,
+}
+
+struct WithPointer {
+    x: []f32,
+    p: *f32,
+}
+
+struct WithMutable {
+    x: []mut f32,
+}
+
+let mut g_total: u32 = 0;
+let g_table: [4]f32 = [1.0, 2.0, 3.0, 4.0];
+
+fn native(x: f32) f32 {
+    if not @target_arch("nvptx64") {
+        g_total += 1;  // (not for a GPU)
+    }
+    return x;
+}
+
+fn fine(c: *C, i: usize, y: *mut f32) void {
+    let s = @float_cast(f32, math.sin(@float_cast(f64, c.k)));
+    y.* = native(@sqrt(c.x[i]) + g_table[i % 4] + s);
+}
+
+fn count(x: f32) f32 {
+    g_total += 1;
+    return x;
+}
+
+fn global(c: *C, i: usize, y: *mut f32) void {
+    y.* = count(c.x[i]);
+}
+
+fn fact(n: u32) u32 {
+    if n == 0 {
+        return 1;
+    }
+    return n *% fact(n - 1);
+}
+
+fn recursion(_c: *C, i: usize, y: *mut u32) void {
+    y.* = fact(@truncate(u32, i));
+}
+
+fn allocation(_c: *C, i: usize, y: *mut u32) void {
+    let mut b = mem.Buf.[u32].init(i) catch return;
+    y.* = b.items()[0];
+    b.deinit();
+}
+
+fn output(_c: *C, i: usize, y: *mut u32) void {
+    y.* = 0;
+    fmt.print("{}\n", [fmt.int(i)]) catch {};
+}
+
+fn twice(x: f32) f32 {
+    return x * 2.0;
+}
+
+fn function_value(c: *C, i: usize, y: *mut f32) void {
+    let f: fn(f32) f32 = twice;
+    y.* = f(c.x[i]);
+}
+
+fn vectors(c: *C, i: usize, y: *mut f32) void {
+    let v: f32x4 = @splat(c.k);
+    y.* = c.x[i] + @extract_lane(v, 0);
+}
+
+fn atomics(_c: *C, i: usize, y: *mut u32) void {
+    y.* = @atomic_add(y, @truncate(u32, i));
+}
+
+fn pointer(c: *WithPointer, i: usize, y: *mut f32) void {
+    y.* = c.x[i] + c.p.*;
+}
+
+fn mutable(c: *WithMutable, i: usize, y: *mut f32) void {
+    y.* = c.x[i];
+}
+
+fn slices(c: *C, _i: usize, y: *mut []f32) void {
+    y.* = c.x;
+}
+
+fn item(c: *C, i: usize) f32 {
+    return c.x[i];
+}
+
+fn counted_sum(a: f32, b: f32) f32 {
+    return count(a + b);
+}
+
+// (a kernel through a generic function: the error is where the program names it)
+fn both[const F: fn(*C, usize, *mut f32) void](dev: *mut par.Device, c: *C, y: []mut f32) !void {
+    par.each.[C, f32, fine](dev, c, y)!;
+    par.each.[C, f32, F](dev, c, y)!;  // expect-error: E0832
+}
+
+pub fn main() !void {
+    let mut dev = par.cpu();
+    defer dev.deinit();
+    let xs: [4]f32 = [1.0; 4];
+    let mut ys: [4]f32 = [0.0; 4];
+    let mut us: [4]u32 = [0; 4];
+    let c = C.{ x: xs[..], k: 1.0 };
+    par.each.[C, f32, fine](&mut dev, &c, ys[..])!;
+    par.each.[C, f32, global](&mut dev, &c, ys[..])!;                   // expect-error: E0832
+    par.each.[C, u32, recursion](&mut dev, &c, us[..])!;                // expect-error: E0832
+    par.each.[C, u32, allocation](&mut dev, &c, us[..])!;               // expect-error: E0832
+    par.each.[C, u32, output](&mut dev, &c, us[..])!;                   // expect-error: E0832
+    par.each.[C, f32, function_value](&mut dev, &c, ys[..])!;           // expect-error: E0832
+    par.each.[C, u32, atomics](&mut dev, &c, us[..])!;                  // expect-error: E0832
+    _ = par.reduce.[C, f32, item, counted_sum](&mut dev, &c, 4, 0.0)!;  // expect-error: E0832
+    both.[vectors](&mut dev, &c, ys[..])!;
+    let mut zs: [4]f32 = [0.0; 4];
+    let p = WithPointer.{ x: xs[..], p: &xs[0] };
+    par.each.[WithPointer, f32, pointer](&mut dev, &p, ys[..])!;  // expect-error: E0833
+    let m = WithMutable.{ x: zs[..] };
+    par.each.[WithMutable, f32, mutable](&mut dev, &m, ys[..])!;  // expect-error: E0833
+    let mut ss: [4][]f32 = [xs[..]; 4];
+    par.each.[C, []f32, slices](&mut dev, &c, ss[..])!;  // expect-error: E0833
+}

@@ -1,0 +1,24 @@
+# `std/par`: work on many cores
+
+`std/par` runs a function for every element of a slice, on all the processor's cores:
+
+```axiom
+struct Saxpy { a: f32, x: []f32 }
+
+fn saxpy(c: *Saxpy, i: usize, y: *mut f32) void {
+    y.* += c.a * c.x[i];
+}
+
+let mut dev = par.best();
+defer dev.deinit();
+let c = Saxpy.{ a: 2.0, x: xs };
+par.each.[Saxpy, f32, saxpy](&mut dev, &c, ys)!;
+```
+
+- `each` computes a slice element by element, `each_chunk` some elements at a time, and `reduce` combines `n`
+  values into one. The results are the same on any number of threads, floating-point sums included.
+- No locks or `unsafe` are needed: a kernel only reads its context and only writes its own element, and an
+  output that overlaps what the context points into is `error.Overlap`.
+- The functions are checked to be fit for a GPU as well (spec §12.11): they may not allocate, do I/O, use
+  mutable globals, call C or function values, or call themselves (`E0832`). Running them on one is not there
+  yet; `par.best()` is the processor's threads.

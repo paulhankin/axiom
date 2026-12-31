@@ -1,0 +1,564 @@
+// =============================================================================
+// kernel.ax - what a kernel, a function given to `@kernel`, may do (spec §12.11).
+//
+// A kernel runs on a GPU or on the processor, whichever the program picks when
+// it runs, so every build checks that it could run on either: neither it nor a
+// function it calls may use the operating system, memory of its own, mutable
+// globals or calls through function values, or call itself.
+//
+// Which functions are kernels depends on generic arguments, so the walk is over
+// instances: a declaration with its arguments. First those the program reaches,
+// for their `@kernel`s; then, for each kernel, those that it reaches, with the
+// target conditions (§13.4) as they are for a GPU.
+// =============================================================================
+import "ast.ax" as ast;
+import "diag.ax" as dg;
+import "lexer.ax" as lx;
+import "modload.ax" as modl;
+import "sema.ax" as sema;
+import "semapost.ax" as spost;
+import "target.ax" as tg;
+import "types.ax" as ty;
+import "util.ax" as u;
+
+// An instance reached, and from where.
+struct Node {
+    d: *mut ast.Decl,
+    args: []mut *mut ast.Type,
+    parent: i32,  // the instance that uses it (-1: none), at span
+    span: u.Span,
+    done: bool,
+    active: bool,  // being walked: a use of it is recursion
+}
+
+struct Kernel {
+    d: *mut ast.Decl,
+    args: []mut *mut ast.Type,
+    from: i32,  // the instance with its @kernel, at span
+    span: u.Span,
+}
+
+/// More instances than any program that code generation could finish has.
+const MAX_NODES: usize = 1000000;
+
+let mut g_nodes: u.List.[Node] = u.List.[Node].{ data: unsafe(@ptr_from_int(*mut Node, 0)), len: 0, cap: 0 };
+let mut g_kernels: u.List.[Kernel] = u.List.[Kernel].{ data: unsafe(@ptr_from_int(*mut Kernel, 0)), len: 0, cap: 0 };
+let mut g_heads: u.List.[i32] = u.List.[i32].{ data: unsafe(@ptr_from_int(*mut i32, 0)), len: 0, cap: 0 };
+let mut g_next: u.List.[i32] = u.List.[i32].{ data: unsafe(@ptr_from_int(*mut i32, 0)), len: 0, cap: 0 };
+let mut g_cur: usize = 0;
+let mut g_host: bool = false;    // the first walk: nothing is reported
+let mut g_failed: bool = false;  // this kernel has its error
+
+const BUCKETS: usize = 4096;
+
+fn restart() void {
+    g_nodes.len = 0;
+    g_next.len = 0;
+    g_heads.len = 0;
+    for _i in 0..BUCKETS {
+        g_heads.push(-1);
+    }
+}
+
+fn same_args(a: []mut *mut ast.Type, b: []mut *mut ast.Type) bool {
+    if a.len != b.len {
+        return false;
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The node of d with args, made if there is none yet.
+fn node(d: *mut ast.Decl, args: []mut *mut ast.Type, sp: u.Span, parent: i32) usize {
+    let mut h = @int_from_ptr(d) >> 4;
+    for a in args {
+        h = (h *% 31) +% @as(usize, @bit_cast(u32, a.id));
+    }
+    h = (h ^ (h >> 12)) % BUCKETS;
+    let mut i = g_heads.get(h);
+    while i >= 0 {
+        let n = @int_cast(usize, i);
+        if (g_nodes.at(n).d == d) and same_args(g_nodes.at_mut(n).args, args) {
+            return n;
+        }
+        i = g_next.get(n);
+    }
+    g_next.push(g_heads.get(h));
+    g_heads.set(h, @int_cast(i32, g_nodes.len));
+    g_nodes.push(Node.{ d: d, args: args, parent: parent, span: sp, done: false, active: false });
+    return g_nodes.len - 1;
+}
+
+// t in the instance being walked.
+fn here(t: *mut ast.Type) *mut ast.Type {
+    let n = g_nodes.at_mut(g_cur);
+    return ty.subst(t, n.d.all_gparams, n.args);
+}
+
+fn here_all(g: []mut *mut ast.Type) []mut *mut ast.Type {
+    if g.len == 0 {
+        return ty.no_types();
+    }
+    let r = u.newn.[*mut ast.Type](g.len);
+    for i in 0..g.len {
+        r[i] = here(g[i]);
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+fn in_library(n: i32) bool {
+    return modl.is_library_module(g_nodes.at_mut(@int_cast(usize, n)).d.module);
+}
+
+// The place in the program's own code that k comes from: std/par's functions
+// have the @kernel, a program calls those.
+fn site(from: i32, sp: u.Span) u.Span {
+    let mut n = from;
+    let mut at = sp;
+    while (n >= 0) and in_library(n) and (g_nodes.at(@int_cast(usize, n)).parent >= 0) {
+        at = g_nodes.at(@int_cast(usize, n)).span;
+        n = g_nodes.at(@int_cast(usize, n)).parent;
+    }
+    return at;
+}
+
+// The kernel being walked, and where its error goes.
+let mut g_site: u.Span = u.Span.{ file: 0, start: 0, end: 0 };
+let mut g_name: []u8 = "";
+// The errors so far: what each was about, and where it went.
+struct Told {
+    what: u.Span,
+    site: u.Span,
+}
+
+let mut g_told: u.List.[Told] = u.List.[Told].{ data: unsafe(@ptr_from_int(*mut Told, 0)), len: 0, cap: 0 };
+
+fn same_span(a: u.Span, b: u.Span) bool {
+    return (a.file == b.file) and (a.start == b.start);
+}
+
+// The current instance may not do what is at sp.
+fn bad(sp: u.Span, what: []u8) void {
+    if g_host or g_failed {
+        return;
+    }
+    g_failed = true;
+    // (a function that several kernels of one call use: reduce's)
+    for i in 0..g_told.len {
+        let t = g_told.at(i);
+        if same_span(t.what, sp) and same_span(t.site, g_site) {
+            return;
+        }
+    }
+    g_told.push(Told.{ what: sp, site: g_site });
+    // the function that the program gave: std/par calls it
+    let mut name = g_name;
+    let mut m = @int_cast(i32, g_cur);
+    while m >= 0 {
+        if not in_library(m) {
+            name = g_nodes.at(@int_cast(usize, m)).d.name;
+        }
+        m = g_nodes.at(@int_cast(usize, m)).parent;
+    }
+    let d = dg.err(g_site, "E0832", u.f2("'%s' cannot be a kernel: %s", name, what));
+    dg.note(d, sp, u.f1("in '%s', here", g_nodes.at(g_cur).d.name));
+    let mut n = @int_cast(i32, g_cur);
+    while g_nodes.at(@int_cast(usize, n)).parent >= 0 {
+        let x = g_nodes.at(@int_cast(usize, n));
+        // (the library's own wrapper around the function given is not worth a line)
+        if (g_nodes.at(@int_cast(usize, x.parent)).parent >= 0) or not in_library(x.parent) {
+            dg.note(d, x.span, u.f1("'%s' is used here", x.d.name));
+        }
+        n = x.parent;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The walk
+// ---------------------------------------------------------------------------
+fn library_file(d: *mut ast.Decl, path: []u8) bool {
+    return u.notnil(d.module) and modl.is_library_module(d.module) and
+           u.ends(u.file_of(d.module.file.id).display, path);
+}
+
+fn is_allocator(d: *mut ast.Decl) bool {
+    return library_file(d, "std/mem/pool.ax") or
+           (library_file(d, "std/mem.ax") and
+            (u.starts(d.name, "alloc") or u.str_eq(d.name, "free") or u.str_eq(d.name, "realloc")));
+}
+
+fn use_fn(d: *mut ast.Decl, args: []mut *mut ast.Type, sp: u.Span) void {
+    if (d.kind == ast.D_HOST_FN) or u.isnil(d.body) {
+        bad(sp, u.f1("it calls '%s', which is not an Axiom function", d.name));
+        return;
+    }
+    if not g_host and is_allocator(d) {
+        bad(sp, "it allocates or frees memory");
+        return;
+    }
+    let n = node(d, args, sp, @int_cast(i32, g_cur));
+    if g_nodes.at(n).active {
+        bad(sp, u.f1("'%s' calls itself", d.name));
+        return;
+    }
+    if not g_host {
+        walk(n);  // (a call chain: no deeper than the program's own)
+    }
+}
+
+fn const_fn(t: *mut ast.Type, sp: u.Span) void {
+    if u.notnil(t) and (t.kind == ast.TY_CONSTFN) {
+        use_fn(t.decl, t.args, sp);
+    }
+}
+
+fn named(e: *mut ast.Expr) void {
+    if u.notnil(ast.local_of(e)) {
+        return;
+    }
+    if (e.kind == ast.E_IDENT) and u.notnil(ast.tval_of(e)) and (ast.tval_of(e).kind == ast.TY_PARAM) {
+        const_fn(here(ast.tval_of(e)), e.span);
+        return;
+    }
+    let d = ast.decl_of(e);
+    if u.isnil(d) {
+        return;
+    }
+    if (d.kind == ast.D_GLOBAL) and (d.is_mut or d.is_tls) {
+        bad(e.span, u.f1("it uses the mutable global '%s'", d.name));
+    } else if (d.kind == ast.D_CONST) and not e.is_const {
+        ex(d.cexpr);
+    } else if (d.kind == ast.D_FN) or (d.kind == ast.D_HOST_FN) {
+        use_fn(d, here_all(ast.gargs_of(e)), e.span);
+    }
+}
+
+fn call(e: *mut ast.Expr) void {
+    let k = ast.call_kind_of(e);
+    if k == ast.CALLK_DIRECT {
+        if u.notnil(ast.b_of(e)) {
+            ex(ast.b_of(e));
+        }
+        use_fn(ast.decl_of(e), here_all(ast.gargs_of(e)), e.span);
+    } else if k == ast.CALLK_INDIRECT {
+        if (e.a.kind == ast.E_IDENT) and u.isnil(ast.local_of(e.a)) and u.notnil(ast.tval_of(e.a)) {
+            const_fn(here(ast.tval_of(e.a)), e.span);
+        } else {
+            bad(e.span, "it calls through a function value");
+            ex(e.a);
+        }
+    }
+    for a in ast.args_of(e).items() {
+        ex(a);
+    }
+}
+
+fn builtin(e: *mut ast.Expr) void {
+    let id = ast.builtin_of(e);
+    if id == ast.BI_KERNEL {
+        if not g_host {
+            bad(e.span, "it starts another kernel");
+            return;
+        }
+        let f = here(ast.tval_of(ast.more_ro(e).bargs.at_mut(0).e));
+        if f.kind == ast.TY_CONSTFN {
+            kernel(f, e.span);
+        }
+        return;
+    }
+    if (id == ast.BI_EXPECT_EQ) or (id == ast.BI_ERROR_NAME) or
+       ast.builtin_between(id, ast.BI_MEMORY_SIZE, ast.BI_MEMORY_GROW) or (id == ast.BI_MEMORY_DISCARD) or
+       ast.builtin_between(id, ast.BI_ATOMIC_LOAD, ast.BI_FENCE) or
+       ast.builtin_between(id, ast.BI_X86_CPUID, ast.BI_ARM_CRC32C) {
+        bad(e.span, u.f1("it uses @%s", e.name));
+    }
+    if u.notnil(e.more) {
+        for i in 0..e.more.bargs.len {
+            ex(e.more.bargs.at_mut(i).e);
+        }
+    }
+}
+
+fn is_simd(t: *mut ast.Type) bool {
+    return u.notnil(t) and ((t.kind == ast.TY_VEC) or (t.kind == ast.TY_V128));
+}
+
+fn ex(e: *mut ast.Expr) void {
+    if u.isnil(e) or g_failed {
+        return;
+    }
+    let k = e.kind;
+    if not g_host and (e.cat == ast.CAT_VALUE) and u.notnil(e.ty) and is_simd(here(e.ty)) {
+        bad(e.span, "it uses vectors");
+        return;
+    }
+    if k == ast.E_CALL {
+        call(e);
+        return;
+    }
+    if k == ast.E_BUILTIN {
+        builtin(e);
+        return;
+    }
+    if k == ast.E_APPLY {
+        named(e);
+        return;
+    }
+    if (k == ast.E_IDENT) or (k == ast.E_FIELD) {
+        named(e);
+        if (k == ast.E_FIELD) and u.notnil(e.a) and (e.a.cat == ast.CAT_VALUE) {
+            ex(e.a);
+        }
+        return;
+    }
+    ex(e.a);
+    if u.notnil(e.more) and (k == ast.E_STRUCT_LIT) {
+        for i in 0..e.more.inits.len {
+            ex(e.more.inits.at_mut(i).value);
+        }
+        return;
+    }
+    if (k == ast.E_CATCH) or (k == ast.E_ORELSE) {
+        ex(ast.handler_expr(e));
+        stmt(ast.handler_block(e));
+        if k == ast.E_CATCH {
+            return;
+        }
+    }
+    ex(ast.b_of(e));
+    ex(ast.c_of(e));
+    for a in ast.args_of(e).items() {
+        ex(a);
+    }
+}
+
+fn stmt(s: *mut ast.Stmt) void {
+    if u.isnil(s) or g_failed {
+        return;
+    }
+    if s.kind == ast.S_IF {
+        // (as gen_if does: only the branch a target condition selects)
+        let c = spost.target_cond(s.e, tg.g_features);
+        ex(s.e);
+        if c != 0 {
+            stmt(s.body);
+        }
+        if c != 1 {
+            stmt(s.els);
+        }
+        return;
+    }
+    ex(s.e);
+    ex(s.e2);
+    if u.notnil(s.more) {
+        ex(s.more.e3);
+        for i in 0..s.more.arms.len {
+            if not s.more.arms.at(i).alt {
+                stmt(s.more.arms.at_mut(i).body);
+            }
+        }
+    }
+    stmt(s.body);
+    stmt(s.els);
+    for x in s.stmts.items() {
+        stmt(x);
+    }
+}
+
+fn walk(n: usize) void {
+    if g_nodes.at(n).done or g_failed {
+        return;
+    }
+    let was = g_cur;
+    g_cur = n;
+    g_nodes.at_mut(n).done = true;
+    g_nodes.at_mut(n).active = not g_host;
+    stmt(g_nodes.at_mut(n).d.body);
+    g_nodes.at_mut(n).active = false;
+    g_cur = was;
+}
+
+// ---------------------------------------------------------------------------
+// What a kernel is given
+// ---------------------------------------------------------------------------
+// Whether a value of type t is only bytes: no pointer, slice or function in it.
+fn plain(t: *mut ast.Type, depth: i32) bool {
+    if u.isnil(t) {
+        return true;
+    }
+    if depth > 32 {
+        return false;
+    }
+    match t.kind {
+        .VOID, .BOOL, .INT, .FLOAT, .ENUM => { return true; }
+        .ARRAY, .OPT                      => { return plain(t.elem, depth + 1); }
+        .STRUCT => {
+            for i in 0..t.decl.fields.len {
+                if not plain(ty.type_field(t, i), depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        .UNION => {
+            for i in 0..t.decl.variants.len {
+                if not plain(ty.type_variant(t, i), depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        else => { return false; }
+    }
+}
+
+/// A slice in a kernel's context: where it is, and its elements' size.
+pub struct View {
+    pub offset: u32,
+    pub size: u32,
+}
+
+/// Lists the slices in a value of type t at offset `at`; false if the value has
+/// a pointer that a kernel could not follow or write through.
+pub fn views(t: *mut ast.Type, at: i64, out: *mut u.List.[View]) bool {
+    if plain(t, 0) {
+        return true;
+    }
+    if t.kind == ast.TY_SLICE {
+        if t.is_mut or not plain(t.elem, 0) {
+            return false;
+        }
+        out.push(View.{ offset: @int_cast(u32, at), size: @int_cast(u32, ty.type_size(t.elem)) });
+        return true;
+    }
+    if t.kind == ast.TY_STRUCT {
+        for i in 0..t.decl.fields.len {
+            if not views(ty.type_field(t, i), at + ty.type_field_offset(t, i), out) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (t.kind == ast.TY_ARRAY) and (t.len <= 64) {
+        for i in 0..t.len {
+            if not views(t.elem, at + (@as(i64, i) * ty.type_size(t.elem)), out) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn check_params(k: *mut Kernel, at: u.Span) bool {
+    let f = ty.subst(k.d.ty, k.d.all_gparams, k.args);
+    for p in f.params {
+        if (p.kind != ast.TY_PTR) and not ((p.kind == ast.TY_SLICE) and p.is_mut) {
+            if not plain(p, 0) {
+                _ = dg.err(at, "E0833", u.f1("a kernel's parameter cannot be a %s", ty.type_str(p)));
+                return false;
+            }
+            continue;
+        }
+        if p.is_mut {
+            if not plain(p.elem, 0) {
+                _ = dg.err(at, "E0833", u.f1("a kernel cannot write elements of type %s: they hold pointers",
+                                             ty.type_str(p.elem)));
+                return false;
+            }
+            continue;
+        }
+        let mut vs = u.List.[View].empty();
+        if not views(p.elem, 0, &mut vs) {
+            let d = dg.err(at, "E0833", u.f1("%s cannot be a kernel's context", ty.type_str(p.elem)));
+            dg.note(d, at,
+                    "a context holds numbers, structs and arrays of them, and slices '[]T' of elements without pointers");
+            return false;
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+fn kernel(f: *mut ast.Type, sp: u.Span) void {
+    for i in 0..g_kernels.len {
+        if (g_kernels.at(i).d == f.decl) and same_args(g_kernels.at_mut(i).args, f.args) {
+            return;
+        }
+    }
+    g_kernels.push(Kernel.{ d: f.decl, args: f.args, from: @int_cast(i32, g_cur), span: sp });
+}
+
+fn root(d: *mut ast.Decl) void {
+    if (d.kind == ast.D_FN) and u.notnil(d.body) and (d.all_gparams.len == 0) {
+        _ = node(d, ty.no_types(), d.name_span, -1);
+    }
+}
+
+// The name of the function a program gave: k's own, or the first function among
+// its generic arguments when k is the library's wrapper around it.
+fn given_name(k: *mut Kernel) []u8 {
+    if modl.is_library_module(k.d.module) {
+        for a in k.args {
+            if a.kind == ast.TY_CONSTFN {
+                return a.decl.name;
+            }
+        }
+    }
+    return k.d.name;
+}
+
+/// Reports the kernels of the checked program that do what no GPU can.
+pub fn check_program() void {
+    g_kernels.len = 0;
+    if not sema.g_kernels_used {
+        return;
+    }
+    restart();
+    g_host = true;
+    g_failed = false;
+    for m in modl.g_prog.modules.items() {
+        for d in m.decls.items() {
+            root(d);
+            for md in d.methods.items() {
+                root(md);
+            }
+        }
+    }
+    let mut n: usize = 0;
+    // (g_nodes grows as bodies are walked)
+    while (n < g_nodes.len) and (n < MAX_NODES) {
+        walk(n);
+        n += 1;
+    }
+    g_told.len = 0;
+    let sites = u.newn.[u.Span](g_kernels.len + 1);
+    for i in 0..g_kernels.len {
+        sites[i] = site(g_kernels.at(i).from, g_kernels.at(i).span);
+    }
+    g_host = false;
+    let arch = tg.g_arch;
+    let features = tg.g_features;
+    tg.g_arch = tg.ARCH_PTX;
+    tg.g_features = 0;
+    for i in 0..g_kernels.len {
+        let k = g_kernels.at_mut(i);
+        if not check_params(k, sites[i]) {
+            continue;
+        }
+        restart();
+        g_failed = false;
+        g_site = sites[i];
+        g_name = given_name(k);
+        walk(node(k.d, k.args, sites[i], -1));
+    }
+    tg.g_arch = arch;
+    tg.g_features = features;
+}

@@ -1,0 +1,380 @@
+// =============================================================================
+// std/par.ax - the same work on every element of a slice, on many cores.
+//
+// A kernel is an ordinary function that computes one element of the output. It
+// gets a context, which it only reads, the element's index, and the element:
+//
+//     import "std/par" as par;
+//
+//     struct Saxpy { a: f32, x: []f32 }
+//
+//     fn saxpy(c: *Saxpy, i: usize, y: *mut f32) void {
+//         y.* += c.a * c.x[i];
+//     }
+//
+//     let mut dev = par.best();
+//     defer dev.deinit();
+//     let c = Saxpy.{ a: 2.0, x: xs };
+//     par.each.[Saxpy, f32, saxpy](&mut dev, &c, ys)!;
+//
+// `each` fills a slice element by element, `each_chunk` some elements at a time,
+// and `reduce` combines n values into one. The elements are done in no particular
+// order, several at once. The results do not depend on the device or its number
+// of threads: `reduce` always combines the same values in the same order, so
+// floating-point sums are the same everywhere too.
+//
+// Kernels are written to run on a GPU as well as on the processor, so the compiler
+// checks that they could (spec §12.11, E0832): a kernel, and what it calls, may
+// not allocate, do I/O, use mutable globals, call C or a function value, or call
+// itself. The context may hold numbers, structs and arrays of them, and slices
+// ([]T); elements hold no pointers. The output must not overlap what the context
+// points into (Overlap). Two runs of a kernel never touch the same memory, so
+// kernels need no locks.
+//
+// For now every device is the processor's threads.
+// =============================================================================
+
+@borrows;
+
+import "mem.ax" as mem;
+import "thread.ax" as thread;
+import "thread/pool.ax" as pool;
+
+/// The errors of this module.
+pub error ParError { OutOfMemory, Overlap }
+
+/// What kernels run on; see best, cpu and serial.
+pub nocopy struct Device {
+    workers: ?*mut pool.Pool,
+
+    /// The number of threads kernels run on.
+    pub fn threads(self: *Device) usize {
+        match self.workers {
+            .some(p) => { return p.size() + 1; }
+            .none    => { return 1; }
+        }
+    }
+
+    /// Stops the device's threads.
+    pub fn deinit(self: *mut Device) void {
+        let p = self.workers ?? return;
+        p.deinit();
+        self.workers = .none;
+    }
+}
+
+/// The best device there is: for now, cpu().
+pub fn best() Device {
+    return cpu();
+}
+
+/// All of the processor's cores. Where no thread can be started, the calling
+/// thread alone.
+pub fn cpu() Device {
+    let n = @as(usize, thread.cpu_count());
+    if n < 2 {
+        return serial();
+    }
+    let p = pool.Pool.create(n - 1) catch return serial();
+    return Device.{ workers: p };
+}
+
+/// The calling thread alone, in order.
+pub fn serial() Device {
+    return Device.{ workers: .none };
+}
+
+// -----------------------------------------------------------------------------
+// Running
+// -----------------------------------------------------------------------------
+
+// One call of each or each_chunk, shared by the threads that work on it.
+struct Work[C, T] {
+    ctx: *C,
+    out: []mut T,
+    chunk: usize,  // the elements one run of the kernel has
+    runs: usize,
+    step: usize,  // the runs a thread takes at a time
+    next: usize,  // the next block of runs to take
+}
+
+/// The bytes of a context worth copying for each block of runs.
+const SMALL: usize = 256;
+
+// The runs lo..hi of a kernel over out, chunk elements each.
+fn each_range[C, T, const F: fn(*C, usize, *mut T) void](c: *C, out: []mut T, _chunk: usize, lo: usize,
+                                                         hi: usize) void {
+    if @size_of(C) <= SMALL {
+        // (a copy that the writes to out cannot change: the optimizer keeps its
+        // fields in registers, and vectorizes; it owns nothing, and the elements
+        // hold no pointers to it)
+        let k = unsafe(c.*);
+        for i in lo..hi {
+            unsafe(F(&k, i, &mut out[i]));
+        }
+        return;
+    }
+    for i in lo..hi {
+        F(c, i, &mut out[i]);
+    }
+}
+
+fn chunk_range[C, T, const F: fn(*C, usize, []mut T) void](c: *C, out: []mut T, chunk: usize, lo: usize,
+                                                           hi: usize) void {
+    for i in lo..hi {
+        let at = i * chunk;
+        F(c, i, out[at..at + @min(chunk, out.len - at)]);
+    }
+}
+
+fn drain[C, T, const R: fn(*C, []mut T, usize, usize, usize) void](w: *mut Work.[C, T]) void {
+    let blocks = ((w.runs - 1) / w.step) + 1;
+    loop {
+        let b = @atomic_add(&mut w.next, 1, "relaxed");
+        if b >= blocks {
+            return;
+        }
+        let lo = b * w.step;
+        R(w.ctx, w.out, w.chunk, lo, lo + @min(w.step, w.runs - lo));
+    }
+}
+
+fn run[C, T, const R: fn(*C, []mut T, usize, usize, usize) void](dev: *mut Device, ctx: *C, out: []mut T,
+                                                                 chunk: usize) ParError!void {
+    if overlaps(ctx, out) {
+        return error.Overlap;
+    }
+    if out.len == 0 {
+        return;
+    }
+    let runs = ((out.len - 1) / chunk) + 1;
+    // (blocks enough that threads finish together, though runs differ in cost)
+    let step = @max(runs / (dev.threads() * 8), 1);
+    let p = dev.workers ?? {
+        R(ctx, out, chunk, 0, runs);
+        return;
+    };
+    let mut w = Work.[C, T].{ ctx: ctx, out: out, chunk: chunk, runs: runs, step: step, next: 0 };
+    let helpers = @min(p.size(), ((runs - 1) / step));
+    // (by its address: the pool keeps nothing once wait returns, which E0710
+    // would take it to)
+    let shared = unsafe(@ptr_from_int(*mut Work.[C, T], @int_from_ptr(&mut w)));
+    for _k in 0..helpers {
+        // (w lives until wait returns; the threads write different elements)
+        unsafe(p.run(drain.[C, T, R], shared)) catch break;
+    }
+    drain.[C, T, R](&mut w);
+    p.wait();
+}
+
+// Whether out shares memory with the context, or with a slice in it.
+fn overlaps[C, T](ctx: *C, out: []mut T) bool {
+    let lo = @int_from_ptr(out.ptr);
+    let hi = lo + (out.len * @size_of(T));
+    let at = @int_from_ptr(ctx);
+    if (at < hi) and (lo < at + @size_of(C)) and (lo < hi) {
+        return true;
+    }
+    let vs = @kernel_views(C);
+    for k in 0..vs.len / 2 {
+        // (@kernel_views gives where C has slices)
+        let s = unsafe(@ptr_from_int(*[]u8, at + @as(usize, vs[2 * k]))).*;
+        let a = @int_from_ptr(s.ptr);
+        if (a < hi) and (lo < a + (s.len * @as(usize, vs[(2 * k) + 1]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Runs F(ctx, i, &mut out[i]) for every element of out.
+pub fn each[C, T, const F: fn(*C, usize, *mut T) void](dev: *mut Device, ctx: *C, out: []mut T) ParError!void {
+    _ = @kernel(F);
+    return run.[C, T, each_range.[C, T, F]](dev, ctx, out, 1);
+}
+
+/// Runs F(ctx, i, part) for every `chunk` elements of out, the i-th from
+/// i * chunk on; the last part may be shorter. Traps if chunk is 0.
+pub fn each_chunk[C, T, const F: fn(*C, usize, []mut T) void](dev: *mut Device, ctx: *C, out: []mut T,
+                                                              chunk: usize) ParError!void {
+    _ = @kernel(F);
+    @expect(chunk > 0);
+    return run.[C, T, chunk_range.[C, T, F]](dev, ctx, out, chunk);
+}
+
+// -----------------------------------------------------------------------------
+// reduce
+// -----------------------------------------------------------------------------
+
+/// The values reduce combines at a time, whatever the device.
+const FOLD: usize = 256;
+
+struct Items[C] {
+    c: C,
+    n: usize,
+}
+
+struct Level[T] {
+    xs: []T,
+}
+
+fn fold_items[C, T, const ITEM: fn(*C, usize) T, const JOIN: fn(T, T) T](c: *Items.[C], i: usize, out: *mut T) void {
+    let lo = i * FOLD;
+    let mut r = ITEM(&c.c, lo);
+    for k in lo + 1..lo + @min(FOLD, c.n - lo) {
+        r = JOIN(r, ITEM(&c.c, k));
+    }
+    out.* = r;
+}
+
+fn fold_level[T, const JOIN: fn(T, T) T](c: *Level.[T], i: usize, out: *mut T) void {
+    let lo = i * FOLD;
+    let mut r = c.xs[lo];
+    for k in lo + 1..lo + @min(FOLD, c.xs.len - lo) {
+        r = JOIN(r, c.xs[k]);
+    }
+    out.* = r;
+}
+
+/// ITEM(ctx, 0), ITEM(ctx, 1), ... ITEM(ctx, n - 1) combined with JOIN, or zero if n
+/// is 0. JOIN's arguments are always in order, but grouped: 256 values at a time,
+/// then 256 of those results at a time, and so on. The groups are the same on every
+/// device.
+pub fn reduce[C, T, const ITEM: fn(*C, usize) T, const JOIN: fn(T, T) T](
+    dev: *mut Device, ctx: *C, n: usize, zero: T) ParError!T {
+    if n == 0 {
+        return zero;
+    }
+    let mut xs = mem.Buf.[T].init(((n - 1) / FOLD) + 1)!;
+    defer xs.deinit();
+    // (a context holds only numbers and slices: its copy owns nothing)
+    let items = Items.[C].{ c: unsafe(ctx.*), n: n };
+    each.[Items.[C], T, fold_items.[C, T, ITEM, JOIN]](dev, &items, xs.items_mut())!;
+    return fold_up.[T, JOIN](dev, xs.items());
+}
+
+fn fold_up[T, const JOIN: fn(T, T) T](dev: *mut Device, xs: []T) ParError!T {
+    if xs.len == 1 {
+        return xs[0];
+    }
+    let mut ys = mem.Buf.[T].init(((xs.len - 1) / FOLD) + 1)!;
+    defer ys.deinit();
+    let level = Level.[T].{ xs: xs };
+    each.[Level.[T], T, fold_level.[T, JOIN]](dev, &level, ys.items_mut())!;
+    return fold_up.[T, JOIN](dev, ys.items());
+}
+
+// -----------------------------------------------------------------------------
+// Tests
+// -----------------------------------------------------------------------------
+
+struct Saxpy {
+    a: f32,
+    x: []f32,
+}
+
+fn saxpy(c: *Saxpy, i: usize, y: *mut f32) void {
+    y.* += c.a * c.x[i];
+}
+
+struct Table {
+    width: usize,
+    rows: [2][]u32,
+}
+
+fn row_sums(c: *Table, i: usize, out: []mut u32) void {
+    for k in 0..out.len {
+        out[k] = c.rows[0][(i * c.width) + k] + c.rows[1][k];
+    }
+}
+
+struct Halves {
+    n: usize,
+}
+
+fn half(_c: *Halves, i: usize) f32 {
+    return 1.0 / @float_from_int(f32, i + 1);
+}
+
+fn add(a: f32, b: f32) f32 {
+    return a + b;
+}
+
+fn index(_c: *Halves, i: usize) u64 {
+    return @as(u64, i);
+}
+
+fn later(a: u64, b: u64) u64 {
+    // (associative, but the order of its arguments matters)
+    @expect(a < b);
+    return b;
+}
+
+fn check_device(dev: *mut Device) !void {
+    let ns = [@as(usize, 0), 1, 7, 255, 256, 257, 5000, 70000];
+    for n in ns {
+        let mut x = mem.Buf.[f32].init(n)!;
+        defer x.deinit();
+        let mut y = mem.Buf.[f32].init(n)!;
+        defer y.deinit();
+        for i in 0..n {
+            x.items_mut()[i] = @float_from_int(f32, i);
+            y.items_mut()[i] = 1.0;
+        }
+        let c = Saxpy.{ a: 2.0, x: x.items() };
+        each.[Saxpy, f32, saxpy](dev, &c, y.items_mut())!;
+        for i in 0..n {
+            @expect_eq(y.items()[i], (2.0 * @float_from_int(f32, i)) + 1.0);
+        }
+        // (the same sum as one thread's, to the last bit)
+        let mut one = serial();
+        defer one.deinit();
+        let h = Halves.{ n: n };
+        let s = reduce.[Halves, f32, half, add](dev, &h, n, 0.0)!;
+        @expect_eq(s, reduce.[Halves, f32, half, add](&mut one, &h, n, 0.0)!);
+        @expect_eq(reduce.[Halves, u64, index, later](dev, &h, n, 0)!, @as(u64, @max(n, 1)) - 1);
+    }
+}
+
+test "every device gives the same results" {
+    let mut a = serial();
+    defer a.deinit();
+    @expect_eq(a.threads(), 1);
+    check_device(&mut a)!;
+    let mut b = best();
+    defer b.deinit();
+    check_device(&mut b)!;
+}
+
+test "chunks, the last one shorter" {
+    let mut dev = cpu();
+    defer dev.deinit();
+    let mut big: [1003]u32 = [0; 1003];
+    for i in 0..big.len {
+        big[i] = @int_cast(u32, i);
+    }
+    let small = [@as(u32, 1000), 2000, 3000, 4000, 5000, 6000, 7000];
+    let c = Table.{ width: 7, rows: [big[..], small[..]] };
+    let mut out: [1003]u32 = [0; 1003];
+    each_chunk.[Table, u32, row_sums](&mut dev, &c, out[..], 7)!;
+    for i in 0..out.len {
+        @expect_eq(out[i], @int_cast(u32, i + (1000 * ((i % 7) + 1))));
+    }
+}
+
+test "the output may not overlap what the kernel reads" {
+    let mut dev = serial();
+    defer dev.deinit();
+    let mut xs: [8]f32 = [1.0; 8];
+    // (as unsafe code could: the compiler refuses the plain way to write it)
+    let at = @int_from_ptr(&xs[0]);
+    let mut c = Saxpy.{ a: 1.0, x: unsafe(@slice_from_ptr(@ptr_from_int(*f32, at), 5)) };
+    let mut refused = false;
+    each.[Saxpy, f32, saxpy](&mut dev, &c, xs[4..]) catch |e| {
+        refused = e == error.Overlap;
+    };
+    @expect(refused);
+    c.x = unsafe(@slice_from_ptr(@ptr_from_int(*f32, at), 4));
+    each.[Saxpy, f32, saxpy](&mut dev, &c, xs[4..])!;
+    @expect_eq(xs[7], 2.0);
+}
