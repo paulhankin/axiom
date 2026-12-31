@@ -2560,7 +2560,7 @@ types are `E0833`.
 
 Memory accesses in a GPU's version must be aligned to their size, unlike elsewhere (§12.5): one that
 `unsafe` code makes otherwise has no defined result there. Slices given to `std/par` may be anywhere, since
-a GPU gets copies.
+a GPU gets copies; a `par.Buf` is memory of the device's own, which stays there from kernel to kernel.
 
 `@kernel(F)` gives a `[]u8`: the kernel's code for NVIDIA GPUs, as PTX text; it is empty in a WebAssembly
 program. The code gives the same results as the processor's: floating-point operations round as §7 says and

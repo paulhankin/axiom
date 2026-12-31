@@ -59,6 +59,13 @@ export default async function gpuSection({ root, compiler, tmp, skipPlatform, co
       const p = await run('prog', ['trap'], gpu());
       return p.status === 0 ? 'no trap' : expect(p, null, 'a GPU: ok\n', 'trap T0001 (index out of bounds)');
     },
+    'what is in a Buf stays on the GPU': async () => expect(await run('prog', ['bufs'], gpu('still')), 0, 'a GPU: ok\nin place: ok\n')
+      ?? expect(await run('prog', ['slices'], gpu()), 0, 'a GPU: ok\nslices: ok\n')
+      ?? expect(await run('prog', ['slices'], gpu('still')), 1, 'a GPU: ok\nerror Failed\n'),
+    'a trap in a kernel of Bufs': async () => {
+      const p = await run('prog', ['buftrap'], gpu());
+      return p.status === 0 ? 'no trap' : expect(p, null, 'a GPU: ok\n', 'trap T0001 (index out of bounds)');
+    },
     'no GPU': async () => expect(await run('prog', ['one'], gpu('none')), 1, 'error NoGpu\n'),
     'a GPU that is too old': async () => expect(await run('prog', ['one'], gpu('old')), 1, 'error NoGpu\n'),
     'no memory left': async () => expect(await run('prog', ['one'], gpu('full')), 1, 'a GPU: ok\nerror OutOfMemory\n'),

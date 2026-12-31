@@ -6,7 +6,8 @@
 // It is stricter than a driver: a call that a driver may take, but that the reference does
 // not allow, ends the process.
 // FAKE_GPU chooses faults: none (no GPU), old (one of the 6.x capability), badptx (the
-// compiler refuses), crash (the driver dies in a launch), full (no memory).
+// compiler refuses), crash (the driver dies in a launch), full (no memory), still
+// (it dies if more than 1000 bytes are copied at a time once a kernel has run).
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -148,6 +149,12 @@ CUresult cuMemFree_v2(uint64_t p) {
 }
 
 // A module's axiom_trap is here, as if in the GPU's memory.
+static int launched;
+
+static void copies(size_t n) {
+    if (launched && n > 1000 && fault("still")) wrong("a large copy");
+}
+
 static struct module *trapped_at(uint64_t p, size_t n) {
     for (int i = 0; i < nmodules; i++)
         if (p == (uint64_t)&modules[i]->trapped) {
@@ -162,6 +169,7 @@ CUresult cuMemcpyHtoD_v2(uint64_t to, const void *from, size_t n) {
     if (r) return r;
     struct module *m = trapped_at(to, n);
     if (m) { memcpy(&m->trapped, from, 8); return OK; }
+    copies(n);
     request(3, to, n, 0);
     send_all(from, n);
     return answer() ? INVALID_VALUE : OK;
@@ -172,6 +180,7 @@ CUresult cuMemcpyDtoH_v2(void *to, uint64_t from, size_t n) {
     if (r) return r;
     struct module *m = trapped_at(from, n);
     if (m) { memcpy(to, &m->trapped, 8); return OK; }
+    copies(n);
     request(4, from, n, 0);
     if (answer()) return INVALID_VALUE;
     receive_all(to, n);
@@ -232,6 +241,7 @@ CUresult cuLaunchKernel(void *f, unsigned gx, unsigned gy, unsigned gz, unsigned
     if (!is_module(m)) return INVALID_HANDLE;
     if (!gx || gy != 1 || gz != 1 || bx != 256 || by != 1 || bz != 1 || shared || stream || extra) wrong("a launch's arguments");
     if (fault("crash")) *(volatile int *)8 = 0;
+    launched = 1;
     size_t len = strlen(m->text);
     request(5, len, m->nargs, gx);
     send_all(m->text, len);

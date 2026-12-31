@@ -36,12 +36,25 @@
 // choose a GPU by itself. emulator() is a slow stand-in that runs the same code on the
 // processor, to test that a kernel's results do not depend on where it runs.
 //
+// A Buf is memory of the device's own, for data that several kernels use: a GPU then
+// has no need to get it and give it back each time.
+//
+//     let x = par.Buf.[f32].copy_of(&mut dev, xs)!;
+//     let y = par.Buf.[f32].init(&mut dev, xs.len, 0.0)!;
+//     let c = Saxpy.{ a: 2.0, x: x.view() };
+//     for _k in 0..steps {
+//         par.each.[Saxpy, f32, saxpy](&mut dev, &c, y.out())!;
+//     }
+//     y.read(&mut dev, 0, ys)!;
+//
 // A trap in a kernel (an index out of bounds, an overflow) on a GPU is reported as
 // on the processor: the element that trapped is run again there.
 // =============================================================================
 
 @borrows;
 
+import "collections/vec.ax" as vec;
+import "fmt.ax" as fmt;
 import "internal/par/cuda.ax" as cuda;
 import "internal/par/driver.ax" as drv;
 import "internal/par/emulator.ax" as emu;
@@ -50,13 +63,15 @@ import "thread.ax" as thread;
 import "thread/pool.ax" as pool;
 
 /// The errors of this module. Failed: the device could not run the kernel. NoGpu: there
-/// is no GPU that gpu can use.
-pub error ParError { OutOfMemory, Overlap, Failed, NoGpu }
+/// is no GPU that gpu can use. NoBuf: the device has no such Buf: it is another's, or was
+/// freed.
+pub error ParError { OutOfMemory, Overlap, Failed, NoGpu, NoBuf }
 
 /// What kernels run on; see best, cpu and serial.
 pub nocopy struct Device {
     workers: ?*mut pool.Pool,
     gpu: ?*mut drv.Driver,
+    bufs: vec.Vec.[Slot],  // by id, which only grows
 
     /// Whether kernels run as GPU code.
     pub fn is_gpu(self: *Device) bool {
@@ -74,8 +89,12 @@ pub nocopy struct Device {
         }
     }
 
-    /// Stops the device's threads, and gives back a GPU's memory.
+    /// Stops the device's threads, and frees its Bufs.
     pub fn deinit(self: *mut Device) void {
+        while self.bufs.len() > 0 {
+            self.drop(self.bufs.len() - 1);
+        }
+        self.bufs.deinit();
         match self.gpu {
             .some(g) => {
                 g.close(g);
@@ -87,6 +106,198 @@ pub nocopy struct Device {
         p.deinit();
         self.workers = .none;
     }
+
+    // Where the Buf of this id is in bufs.
+    fn find(self: *Device, id: usize) ParError!usize {
+        let mut lo: usize = 0;
+        let mut hi = self.bufs.len();
+        while lo < hi {
+            let mid = lo + ((hi - lo) / 2);
+            let x = self.bufs.items()[mid].id;
+            if x == id {
+                return mid;
+            }
+            if x < id {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return error.NoBuf;
+    }
+
+    // Memory for len elements of size bytes, whatever is in it: the Buf's id.
+    fn add(self: *mut Device, len: usize, size: usize) ParError!usize {
+        if (size > 0) and (len > ((0 -% @as(usize, 1)) / 2) / size) {
+            return error.OutOfMemory;
+        }
+        let bytes = len * size;
+        let id = @atomic_add(&mut g_ids, 1, "relaxed") + 1;
+        if id >= IDS {
+            return error.OutOfMemory;
+        }
+        let mut s = Slot.{ id: id, at: 0, len: len, size: size };
+        match self.gpu {
+            .some(g) => { s.at = g.alloc(g.state, bytes)!; }
+            .none => {
+                // (owned by the slot, until drop)
+                s.at = @as(u64, @int_from_ptr(mem.alloc.[u64]((bytes / 8) + 1)!.ptr));
+            }
+        }
+        self.bufs.push(s) catch |e| {
+            self.give_back(s);
+            return e;
+        };
+        return id;
+    }
+
+    fn drop(self: *mut Device, k: usize) void {
+        let s = self.bufs.items()[k];
+        _ = self.bufs.remove(k);
+        self.give_back(s);
+    }
+
+    fn give_back(self: *mut Device, s: Slot) void {
+        match self.gpu {
+            .some(g) => { g.free(g.state, s.at); }
+            .none => {
+                let p = unsafe(@ptr_from_int(*mut u64, @int_cast(usize, s.at)));
+                unsafe(mem.free.[u64](@slice_from_ptr(p, ((s.len * s.size) / 8) + 1)));
+            }
+        }
+    }
+}
+
+// The memory of a Buf: at an address of the GPU's, or of the program's.
+struct Slot {
+    id: usize,
+    at: u64,
+    len: usize,   // elements
+    size: usize,  // an element's bytes
+}
+
+// The program's Bufs are numbered from 1. A Buf's view is an empty slice, whose address
+// tells its number: one of the last IDS addresses there are, where no memory is.
+let mut g_ids: usize = 0;
+const IDS: usize = 1 << ((@size_of(usize) * 5) + 7);
+
+fn view_address(id: usize) usize {
+    return 0 -% id;
+}
+
+// The number of the Buf that a slice is the view of, or 0.
+fn viewed(at: usize, len: usize) usize {
+    let id = 0 -% at;
+    if (len == 0) and (id < IDS) {
+        return id;
+    }
+    return 0;
+}
+
+/// Elements in a device's own memory, for kernels of that device. The device owns the
+/// memory: this only names it, and may be copied. `free` frees it, as the device's
+/// deinit does; what uses it after that, or with another device, fails with NoBuf.
+///
+/// The program copies elements in and out with write and read. A kernel gets them through
+/// view, in its context, and out, as its output.
+pub struct Buf[T] {
+    id: usize,
+    n: usize,
+
+    /// n elements, each of them `value`.
+    pub fn init(dev: *mut Device, n: usize, value: T) ParError!Buf.[T] {
+        let b = Buf.[T].{ id: dev.add(n, @size_of(T))!, n: n };
+        let c = Fill.[T].{ value: value };
+        each.[Fill.[T], T, fill.[T]](dev, &c, b.out()) catch |e| {
+            b.free(dev);
+            return e;
+        };
+        return b;
+    }
+
+    /// As many elements as xs, with copies of what it has.
+    pub fn copy_of(dev: *mut Device, xs: []T) ParError!Buf.[T] {
+        let b = Buf.[T].{ id: dev.add(xs.len, @size_of(T))!, n: xs.len };
+        b.write(dev, 0, xs) catch |e| {
+            b.free(dev);
+            return e;
+        };
+        return b;
+    }
+
+    /// Frees the memory; nothing if the device does not have it.
+    pub fn free(self: Buf.[T], dev: *mut Device) void {
+        dev.drop(dev.find(self.id) catch return);
+    }
+
+    /// The number of elements.
+    pub fn len(self: Buf.[T]) usize {
+        return self.n;
+    }
+
+    /// The elements, for a kernel's context. Only a kernel sees them: anywhere else this
+    /// is an empty slice, on every device.
+    pub fn view(self: Buf.[T]) []T {
+        // (nothing is read through an empty slice)
+        return unsafe(@slice_from_ptr(@ptr_from_int(*T, view_address(self.id)), 0));
+    }
+
+    /// The elements, for a kernel's output (the last argument of each and each_chunk).
+    /// Anywhere else this is an empty slice, as view is.
+    pub fn out(self: Buf.[T]) []mut T {
+        return unsafe(@slice_from_ptr(@ptr_from_int(*mut T, view_address(self.id)), 0));
+    }
+
+    /// Copies the elements from the one at `at` on to `to`, all of it. Traps if there are
+    /// not so many.
+    pub fn read(self: Buf.[T], dev: *mut Device, at: usize, to: []mut T) ParError!void {
+        let from_ = self.place(dev, at, to.len)!;
+        let bytes = unsafe(@slice_from_ptr(@ptr_cast(*mut u8, to.ptr), to.len * @size_of(T)));
+        if bytes.len == 0 {
+            return;
+        }
+        match dev.gpu {
+            .some(g) => { g.download(g.state, bytes, from_)!; }
+            .none => {
+                let p = unsafe(@ptr_from_int(*u8, @int_cast(usize, from_)));
+                @mem_copy(bytes, unsafe(@slice_from_ptr(p, bytes.len)));
+            }
+        }
+    }
+
+    /// Copies xs over the elements from the one at `at` on. Traps if there are not so many.
+    pub fn write(self: Buf.[T], dev: *mut Device, at: usize, xs: []T) ParError!void {
+        // (E0833 where the elements are none that a kernel could have: copies of what
+        // they own would be wrong)
+        _ = text.[Fill.[T], T, each_entry.[Fill.[T], T, fill.[T]]]();
+        let to = self.place(dev, at, xs.len)!;
+        let bytes = unsafe(@slice_from_ptr(@ptr_cast(*u8, xs.ptr), xs.len * @size_of(T)));
+        if bytes.len == 0 {
+            return;
+        }
+        match dev.gpu {
+            .some(g) => { g.upload(g.state, to, bytes)!; }
+            .none => {
+                let p = unsafe(@ptr_from_int(*mut u8, @int_cast(usize, to)));
+                @mem_copy(unsafe(@slice_from_ptr(p, bytes.len)), bytes);
+            }
+        }
+    }
+
+    // The address of the n elements from the one at `at` on.
+    fn place(self: Buf.[T], dev: *Device, at: usize, n: usize) ParError!u64 {
+        let s = dev.bufs.items()[dev.find(self.id)!];
+        @expect((at <= s.len) and (n <= s.len - at));
+        return s.at + @as(u64, at * s.size);
+    }
+}
+
+struct Fill[T] {
+    value: T,
+}
+
+fn fill[T](c: *Fill.[T], _i: usize, y: *mut T) void {
+    y.* = c.value;
 }
 
 /// The best device there is: for now, cpu().
@@ -102,12 +313,12 @@ pub fn cpu() Device {
         return serial();
     }
     let p = pool.Pool.create(n - 1) catch return serial();
-    return Device.{ workers: p, gpu: .none };
+    return Device.{ workers: p, gpu: .none, bufs: vec.Vec.[Slot].init() };
 }
 
 /// The calling thread alone, in order.
 pub fn serial() Device {
-    return Device.{ workers: .none, gpu: .none };
+    return Device.{ workers: .none, gpu: .none, bufs: vec.Vec.[Slot].init() };
 }
 
 /// The machine's first NVIDIA GPU: one of 2017 (Volta) or later, with NVIDIA's driver, on
@@ -116,7 +327,7 @@ pub fn serial() Device {
 /// too: a kernel that does little for each byte is faster on the processor.
 pub fn gpu() ParError!Device {
     let g = cuda.create() ?? return error.NoGpu;
-    return Device.{ workers: .none, gpu: g };
+    return Device.{ workers: .none, gpu: g, bufs: vec.Vec.[Slot].init() };
 }
 
 /// A pretend GPU, for tests: it runs the code made for GPUs on the calling thread,
@@ -127,7 +338,7 @@ pub fn emulator() ParError!Device {
         return error.Failed;
     }
     let g = emu.create() ?? return error.OutOfMemory;
-    return Device.{ workers: .none, gpu: g };
+    return Device.{ workers: .none, gpu: g, bufs: vec.Vec.[Slot].init() };
 }
 
 // -----------------------------------------------------------------------------
@@ -187,6 +398,69 @@ fn drain[C, T, const R: fn(*C, []mut T, usize, usize, usize) void](w: *mut Work.
 
 fn run[C, T, const R: fn(*C, []mut T, usize, usize, usize) void](dev: *mut Device, ctx: *C, out: []mut T, chunk: usize,
                                                                  code: []u8) ParError!void {
+    match dev.gpu {
+        .some(g) => {
+            let i = launch(dev, g, ctx, out, chunk, code)!;
+            if i != drv.NO_TRAP {
+                again.[C, T, R](dev, ctx, out, chunk, @int_cast(usize, i))!;
+            }
+            return;
+        }
+        .none => {}
+    }
+    if has_views(ctx, out) {
+        // (a context holds only numbers and slices: its copy owns nothing)
+        let mut c = unsafe(ctx.*);
+        let to = resolve(dev, &mut c, out)!;
+        // (the device keeps nothing of them: the elements hold no pointers)
+        return unsafe(run_here.[C, T, R](dev, &c, to, chunk));
+    }
+    return run_here.[C, T, R](dev, ctx, out, chunk);
+}
+
+// The slice in a context at a byte offset (@kernel_views gives where a C has them), as
+// its address and its length.
+fn slice_at[C](ctx: *C, at: u32) [2]usize {
+    let s = unsafe(@ptr_from_int(*[]u8, @int_from_ptr(ctx) + @as(usize, at))).*;
+    return [@int_from_ptr(s.ptr), s.len];
+}
+
+fn has_views[C, T](ctx: *C, out: []mut T) bool {
+    let vs = @kernel_views(C);
+    for k in 0..vs.len / 2 {
+        let s = slice_at(ctx, vs[2 * k]);
+        if viewed(s[0], s[1]) != 0 {
+            return true;
+        }
+    }
+    return viewed(@int_from_ptr(out.ptr), out.len) != 0;
+}
+
+// On the processor: has the slices of a context that are views be the elements of their
+// Bufs, and gives out, or the Buf's elements that it is the view of. The memory is the
+// device's, which nothing frees while a kernel runs.
+fn resolve[C, T](dev: *Device, c: *mut C, out: []mut T) ParError![]mut T {
+    let vs = @kernel_views(C);
+    for k in 0..vs.len / 2 {
+        let s = slice_at(c, vs[2 * k]);
+        let id = viewed(s[0], s[1]);
+        if id != 0 {
+            let b = dev.bufs.items()[dev.find(id)!];
+            let whole = unsafe(@slice_from_ptr(@ptr_from_int(*u8, @int_cast(usize, b.at)), b.len));
+            let to = unsafe(@ptr_from_int(*mut []u8, @int_from_ptr(c) + @as(usize, vs[2 * k])));
+            to.* = whole;
+        }
+    }
+    let id = viewed(@int_from_ptr(out.ptr), out.len);
+    if id == 0 {
+        return unsafe(@slice_from_ptr(@ptr_from_int(*mut T, @int_from_ptr(out.ptr)), out.len));
+    }
+    let b = dev.bufs.items()[dev.find(id)!];
+    return unsafe(@slice_from_ptr(@ptr_from_int(*mut T, @int_cast(usize, b.at)), b.len));
+}
+
+fn run_here[C, T, const R: fn(*C, []mut T, usize, usize, usize) void](dev: *mut Device, ctx: *C, out: []mut T,
+                                                                      chunk: usize) ParError!void {
     if overlaps(ctx, out) {
         return error.Overlap;
     }
@@ -194,19 +468,6 @@ fn run[C, T, const R: fn(*C, []mut T, usize, usize, usize) void](dev: *mut Devic
         return;
     }
     let runs = ((out.len - 1) / chunk) + 1;
-    match dev.gpu {
-        .some(g) => {
-            let i = launch(g, ctx, out, chunk, runs, code)!;
-            if i != drv.NO_TRAP {
-                // (it traps here too, and says why)
-                let k = @int_cast(usize, i);
-                R(ctx, out, chunk, k, k + 1);
-                return error.Failed;
-            }
-            return;
-        }
-        .none => {}
-    }
     // (blocks enough that threads finish together, though runs differ in cost)
     let step = @max(runs / (dev.threads() * 8), 1);
     let p = dev.workers ?? {
@@ -251,14 +512,18 @@ fn text[C, T, const E: fn(*C, *mut T, usize, usize) void]() []u8 {
 }
 
 // Copies the context, what its slices have, and the output to the GPU, runs the
-// kernel, and copies the output back. The first run that trapped, whose output (all
-// of it) is then left as it was, or NO_TRAP.
-fn launch[C, T](g: *mut drv.Driver, ctx: *C, out: []mut T, chunk: usize, runs: usize, code: []u8) ParError!u64 {
+// kernel, and copies the output back; what is in Bufs is there and stays there. The
+// first run that trapped, or NO_TRAP; the output, if it is not a Buf, is then left as
+// it was.
+fn launch[C, T](dev: *Device, g: *mut drv.Driver, ctx: *C, out: []mut T, chunk: usize, code: []u8) ParError!u64 {
     if code.len == 0 {
         return error.Failed;
     }
+    if overlaps(ctx, out) {
+        return error.Overlap;
+    }
     let vs = @kernel_views(C);
-    // the device's memory: the context's, the output's, then each slice's
+    // the device's memory to free: the context's, the output's, then each slice's
     let mut held = mem.Buf.[u64].init((vs.len / 2) + 2)!;
     defer held.deinit();
     @mem_set(held.items_mut(), 0);
@@ -269,38 +534,92 @@ fn launch[C, T](g: *mut drv.Driver, ctx: *C, out: []mut T, chunk: usize, runs: u
             }
         }
     }
+    let to = viewed(@int_from_ptr(out.ptr), out.len);
+    let mut n = out.len;
+    let mut o: u64 = 0;
+    if to != 0 {
+        let b = dev.bufs.items()[dev.find(to)!];
+        n = b.len;
+        o = b.at;
+    }
     let mut copy = mem.Buf.[u8].init(@size_of(C))!;
     defer copy.deinit();
     @mem_copy(copy.items_mut(), unsafe(@slice_from_ptr(@ptr_cast(*u8, ctx), @size_of(C))));
     for k in 0..vs.len / 2 {
         let at = @as(usize, vs[2 * k]);
-        // (@kernel_views gives where C has slices)
-        let s = unsafe(@ptr_from_int(*[]u8, @int_from_ptr(ctx) + at)).*;
-        let n = s.len * @as(usize, vs[(2 * k) + 1]);
-        if n == 0 {
+        let s = slice_at(ctx, vs[2 * k]);
+        let id = viewed(s[0], s[1]);
+        if id != 0 {
+            if id == to {
+                return error.Overlap;
+            }
+            let b = dev.bufs.items()[dev.find(id)!];
+            put(copy.items_mut()[at..], b.at);
+            put(copy.items_mut()[at + 8..], @as(u64, b.len));
             continue;
         }
-        let p = g.alloc(g.state, n)!;
-        held.items_mut()[k + 2] = p;
-        g.upload(g.state, p, unsafe(@slice_from_ptr(s.ptr, n)))!;
-        // (a slice is its address, then its length)
-        for b in 0..@as(usize, 8) {
-            copy.items_mut()[at + b] = @truncate(u8, p >> @int_cast(u32, b * 8));
+        let size = s[1] * @as(usize, vs[(2 * k) + 1]);
+        if (size == 0) or (n == 0) {
+            continue;
         }
+        let p = g.alloc(g.state, size)!;
+        held.items_mut()[k + 2] = p;
+        g.upload(g.state, p, unsafe(@slice_from_ptr(@ptr_from_int(*u8, s[0]), size)))!;
+        put(copy.items_mut()[at..], p);
+    }
+    if n == 0 {
+        return drv.NO_TRAP;
     }
     let bytes = unsafe(@slice_from_ptr(@ptr_cast(*mut u8, out.ptr), out.len * @size_of(T)));
-    let c = g.alloc(g.state, copy.items().len)!;
+    let c = g.alloc(g.state, @max(copy.items().len, 1))!;
     held.items_mut()[0] = c;
     g.upload(g.state, c, copy.items())!;
-    let o = g.alloc(g.state, bytes.len)!;
-    held.items_mut()[1] = o;
-    g.upload(g.state, o, bytes)!;
-    let args = [c, o, @as(u64, chunk), @as(u64, out.len)];
+    if to == 0 {
+        o = g.alloc(g.state, bytes.len)!;
+        held.items_mut()[1] = o;
+        g.upload(g.state, o, bytes)!;
+    }
+    let args = [c, o, @as(u64, chunk), @as(u64, n)];
+    let runs = ((n - 1) / chunk) + 1;
     let i = g.launch(g.state, code, args[..], ((runs - 1) / drv.BLOCK) + 1)!;
-    if i == drv.NO_TRAP {
+    if (i == drv.NO_TRAP) and (to == 0) {
         g.download(g.state, bytes, o)!;
     }
     return i;
+}
+
+// (a slice in a context is its address, then its length)
+fn put(d: []mut u8, x: u64) void {
+    for b in 0..@as(usize, 8) {
+        d[b] = @truncate(u8, x >> @int_cast(u32, b * 8));
+    }
+}
+
+// Run i of a kernel trapped on a GPU: runs it here, with copies of the Bufs it uses,
+// where it traps too, and says why.
+fn again[C, T, const R: fn(*C, []mut T, usize, usize, usize) void](dev: *mut Device, ctx: *C, out: []mut T,
+                                                                   chunk: usize, i: usize) ParError!void {
+    let g = dev.gpu ?? return error.Failed;
+    let mut here = serial();
+    defer here.deinit();
+    let mut c = unsafe(ctx.*);
+    if has_views(ctx, out) {
+        for b in dev.bufs.items() {
+            _ = here.add(b.len, b.size)!;
+            let last = here.bufs.len() - 1;
+            here.bufs.items_mut()[last].id = b.id;
+            let p = unsafe(@ptr_from_int(*mut u8, @int_cast(usize, here.bufs.items()[last].at)));
+            if b.len * b.size > 0 {
+                g.download(g.state, unsafe(@slice_from_ptr(p, b.len * b.size)), b.at)!;
+            }
+        }
+    }
+    let to = resolve(&here, &mut c, out)!;
+    // (the elements hold no pointers)
+    unsafe(R(&c, to, chunk, i, i + 1));
+    // (it can only go on if it had changed the Buf that it writes, before it trapped)
+    fmt.eprint("std/par: run {} of a kernel trapped on the GPU\n", [fmt.int(i)]) catch {};
+    @trap();
 }
 
 // Whether out shares memory with the context, or with a slice in it.
@@ -313,10 +632,8 @@ fn overlaps[C, T](ctx: *C, out: []mut T) bool {
     }
     let vs = @kernel_views(C);
     for k in 0..vs.len / 2 {
-        // (@kernel_views gives where C has slices)
-        let s = unsafe(@ptr_from_int(*[]u8, at + @as(usize, vs[2 * k]))).*;
-        let a = @int_from_ptr(s.ptr);
-        if (a < hi) and (lo < a + (s.len * @as(usize, vs[(2 * k) + 1]))) {
+        let a = slice_at(ctx, vs[2 * k]);
+        if (a[0] < hi) and (lo < a[0] + (a[1] * @as(usize, vs[(2 * k) + 1]))) {
             return true;
         }
     }
@@ -516,4 +833,90 @@ test "the output may not overlap what the kernel reads" {
     c.x = unsafe(@slice_from_ptr(@ptr_from_int(*f32, at), 4));
     each.[Saxpy, f32, saxpy](&mut dev, &c, xs[4..])!;
     @expect_eq(xs[7], 2.0);
+}
+
+struct Blur {
+    x: []f32,
+}
+
+fn blur(c: *Blur, i: usize, y: *mut f32) void {
+    let n = c.x.len;
+    y.* = (c.x[(i + n - 1) % n] + (2.0 * c.x[i]) + c.x[(i + 1) % n]) / 4.0;
+}
+
+// Ten steps, from one Buf to another and back.
+fn check_bufs(dev: *mut Device, want: ?[]f32, got: []mut f32) !void {
+    let n = got.len;
+    let mut a = Buf.[f32].init(dev, n, 1.0)!;
+    let mut b = Buf.[f32].copy_of(dev, got)!;
+    let ends = [@as(f32, 100.0), 200.0];
+    a.write(dev, 0, ends[..])!;
+    a.write(dev, n - 1, ends[..1])!;
+    for _k in 0..@as(usize, 10) {
+        let c = Blur.{ x: a.view() };
+        @expect_eq(c.x.len, 0);  // (it is a kernel's)
+        each.[Blur, f32, blur](dev, &c, b.out())!;
+        let t = a;
+        a = b;
+        b = t;
+    }
+    a.read(dev, 0, got)!;
+    match want {
+        .some(w) => {
+            for i in 0..n {
+                @expect_eq(got[i], w[i]);
+            }
+        }
+        .none => {}
+    }
+    // a Buf in, a slice out, and the other way
+    let mut three: [3]f32 = [0.0; 3];
+    let c = Blur.{ x: a.view() };
+    each.[Blur, f32, blur](dev, &c, three[..])!;
+    let s = Blur.{ x: got };
+    each.[Blur, f32, blur](dev, &s, b.out())!;
+    let mut same: [3]f32 = [0.0; 3];
+    b.read(dev, 0, same[..])!;
+    @expect_eq(three[1], same[1]);
+    @expect_eq(three[2], same[2]);
+    // the errors
+    let mut e: error = error.Failed;
+    each.[Blur, f32, blur](dev, &c, a.out()) catch |x| {
+        e = x;
+    };
+    @expect(e == error.Overlap);
+    a.free(dev);
+    a.free(dev);
+    e = error.Failed;
+    each.[Blur, f32, blur](dev, &c, b.out()) catch |x| {
+        e = x;
+    };
+    @expect(e == error.NoBuf);
+    let mut other = serial();
+    defer other.deinit();
+    e = error.Failed;
+    b.read(&mut other, 0, same[..]) catch |x| {
+        e = x;
+    };
+    @expect(e == error.NoBuf);
+    let none = Buf.[f32].copy_of(dev, same[..0])!;
+    each.[Blur, f32, blur](dev, &s, none.out())!;
+    none.read(dev, 0, same[..0])!;
+}
+
+test "a device's own memory" {
+    let mut one = serial();
+    defer one.deinit();
+    let mut want: [700]f32 = [0.0; 700];
+    check_bufs(&mut one, .none, want[..])!;
+    @expect(want[0] > 1.0);
+    let mut all = cpu();
+    defer all.deinit();
+    let mut got: [700]f32 = [0.0; 700];
+    check_bufs(&mut all, want[..], got[..])!;
+    if not @target_arch("wasm32") and not @target_arch("wasm64") {
+        let mut g = emulator()!;
+        defer g.deinit();
+        check_bufs(&mut g, want[..], got[..])!;
+    }
 }
