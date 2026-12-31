@@ -21,7 +21,9 @@ par.each.[Saxpy, f32, saxpy](&mut dev, &c, ys)!;
   output that overlaps what the context points into is `error.Overlap`.
 - The functions are checked to be fit for a GPU as well (spec §12.11): they may not allocate, do I/O, use
   mutable globals, call C or function values, or call themselves (`E0832`). A native program has each
-  kernel's code for NVIDIA GPUs (PTX) in it, but nothing loads it onto a GPU yet: `par.best()` is the
-  processor's threads.
+  kernel's code for NVIDIA GPUs (PTX) in it.
+- `par.gpu()` is the machine's first NVIDIA GPU, or `error.NoGpu`, on Linux and Windows. It needs NVIDIA's
+  driver and nothing else, and programs that use it still start without one. It has been tested only with a
+  stand-in for the driver, not on a real GPU, so `par.best()` is still the processor's threads.
 - `par.emulator()` is a slow, pretend GPU for tests. It runs the GPU code on the processor, so a test can
   compare a kernel's results there with the processor's.

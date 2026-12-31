@@ -72,7 +72,7 @@ allocator in `mem`; nothing allocates behind your back (a function that allocate
 | [`thread`](thread.ax) | `spawn(f, arg)` → `Thread[T]` with `join()` and `is_finished()`; `exit` (of the calling thread); `parallel_for`; `cpu_count`, `sleep_ms` |
 | [`sync`](sync.ax) | `Atomic[T: Int]`, `Mutex`, `Condvar` (with timeouts), `RwLock` (writer-preferring), `Semaphore`, `Once`, `Barrier`, `WaitGroup`, `Channel[T]` (bounded MPMC, closable) |
 | [`thread/pool`](thread/pool.ax) | A thread pool: `submit(f, arg)` → `Future[A, R]` (`join`, `done`), fire-and-forget `run`, `wait` for all |
-| [`par`](par.ax) | The same work on every element, on all cores: `each`, `each_chunk`, `reduce` over a `Device` (`best`, `cpu`, `serial`); results do not depend on the number of threads; kernels are checked to be fit for a GPU too |
+| [`par`](par.ax) | The same work on every element, on all cores: `each`, `each_chunk`, `reduce` over a `Device` (`best`, `cpu`, `serial`, `gpu`: an NVIDIA GPU); results do not depend on the number of threads; kernels are checked to be fit for a GPU too |
 
 ## Time
 

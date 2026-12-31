@@ -1,0 +1,343 @@
+// =============================================================================
+// std/internal/par/helper.ax - on Linux, the process that calls a GPU's driver.
+//
+// The driver is a shared library, and needs the system's C library and its
+// threads; a program of this compiler is static and has neither. So the program
+// starts a small one that does: an executable, made here in memory, that names the
+// driver and the C library as its libraries and the functions it wants of them, so
+// that the system's dynamic linker loads them; its code (helper_code.ax) calls
+// those functions as the program tells it, over two pipes. What the calls point
+// to is in memory that both have at the same addresses (the window).
+//
+// A machine without the driver has no such process: the dynamic linker ends it, and
+// open gives null. A driver that crashes ends that process, not the program.
+// =============================================================================
+
+@borrows;
+
+import "../../mem.ax" as mem;
+import "../../os.ax" as os;
+import "../../os/process.ax" as process;
+import "../../str.ax" as strs;
+import "helper_code.ax" as code;
+
+extern "C" {
+    fn ax_syscall(n: i64, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) isize;
+}
+
+/// A call: a function's place in the list that open got, and its arguments.
+pub struct Call {
+    pub f: u64,
+    pub args: [11]u64,
+}
+
+/// How many calls gave 0, and what the last one made gave.
+pub struct Done {
+    pub made: usize,
+    pub result: u64,
+}
+
+/// The most calls in one go: a message is at most 4096 bytes.
+pub const MOST: usize = 42;
+
+// The process's own functions, before the caller's in its table.
+let OWN: [3][]u8 = ["__libc_start_main", "open", "mmap"];
+const OPEN: u64 = 1;
+const MMAP: u64 = 2;
+
+// Where the window goes if it can, in both processes: away from where the system
+// puts programs, their heaps and their libraries.
+const HINT: u64 = 0x10_0000_0000;
+
+pub nocopy struct Helper {
+    child: process.Child,
+    window_at: usize,
+    window_len: usize,
+
+    /// The memory that both processes have.
+    pub fn window(self: *Helper) []mut u8 {
+        return unsafe(@slice_from_ptr(@ptr_from_int(*mut u8, self.window_at), self.window_len));
+    }
+
+    /// Makes the calls in order, up to the first that does not give 0; null if the
+    /// process is gone.
+    pub fn call(self: *mut Helper, calls: []Call) ?Done {
+        return self.send(calls, @as(u64, OWN.len));
+    }
+
+    fn send(self: *mut Helper, calls: []Call, first: u64) ?Done {
+        @expect(calls.len <= MOST);
+        let mut m: [4096]u8 = [0; 4096];
+        for k in 0..calls.len {
+            put(m[k * 96..], calls[k].f + first, 8);
+            for j in 0..@as(usize, 11) {
+                put(m[(k * 96) + 8 + (j * 8)..], calls[k].args[j], 8);
+            }
+        }
+        self.child.stdin.write_all(m[..calls.len * 96]) catch return .none;
+        let mut r: [16]u8 = [0; 16];
+        let mut n: usize = 0;
+        while n < 16 {
+            let got = self.child.stdout.read(r[n..]) catch return .none;
+            if got == 0 {
+                return .none;
+            }
+            n += got;
+        }
+        return Done.{ made: @int_cast(usize, get(r[0..8])), result: get(r[8..16]) };
+    }
+
+    pub fn deinit(self: *mut Helper) void {
+        // (it ends when its input does)
+        _ = self.child.wait() catch process.Status.{ code: 0, signal: 0 };
+        _ = system(MUNMAP, self.window_at, self.window_len, 0, 0, 0, 0);
+    }
+}
+
+// System calls, on x86-64 and on AArch64.
+let MEMFD_CREATE: [2]i64 = [319, 279];
+let FTRUNCATE: [2]i64 = [77, 46];
+let MMAP_: [2]i64 = [9, 222];
+let MUNMAP: [2]i64 = [11, 215];
+let WRITE: [2]i64 = [1, 64];
+let CLOSE: [2]i64 = [3, 57];
+
+fn system(n: [2]i64, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) isize {
+    // (only Linux's runtime has the function)
+    if @target_os("linux") {
+        return unsafe(ax_syscall(n[@as(usize, @target_arch("aarch64"))], a, b, c, d, e, f));
+    }
+    return -1;
+}
+
+fn put(d: []mut u8, x: u64, n: usize) void {
+    for i in 0..n {
+        d[i] = @truncate(u8, x >> @int_cast(u32, i * 8));
+    }
+}
+
+fn get(s: []u8) u64 {
+    let mut x: u64 = 0;
+    for i in 0..s.len {
+        x = x | (@as(u64, s[i]) << @int_cast(u32, i * 8));
+    }
+    return x;
+}
+
+// A file in memory, or -1.
+fn memory_file() isize {
+    let name = "axiom-gpu\0";
+    let r = system(MEMFD_CREATE, @int_from_ptr(name.ptr), 1, 0, 0, 0, 0);  // MFD_CLOEXEC
+    if r < 0 {
+        return -1;
+    }
+    return r;
+}
+
+fn close(fd: isize) void {
+    if fd >= 0 {
+        _ = system(CLOSE, @bit_cast(usize, fd), 0, 0, 0, 0, 0);
+    }
+}
+
+// The path of this process's file fd, for the other.
+fn path_of(fd: isize) !strs.String {
+    let mut s = strs.String.init();
+    errdefer s.deinit();
+    s.push_str("/proc/")!;
+    decimal(&mut s, @as(u64, @bit_cast(u32, os.pid())))!;
+    s.push_str("/fd/")!;
+    decimal(&mut s, @as(u64, @bit_cast(usize, fd)))!;
+    return s;
+}
+
+fn decimal(s: *mut strs.String, n: u64) { OutOfMemory }!void {
+    if n >= 10 {
+        decimal(s, n / 10)!;
+    }
+    s.push(@truncate(u8, n % 10) + '0')!;
+}
+
+/// Starts the process with these functions of a shared library, and a window of so
+/// many bytes (a multiple of 64 KiB). Null if it cannot run here.
+pub fn open(library: []u8, functions: [][]u8, len: usize) ?Helper {
+    let shared = memory_file();
+    let file = memory_file();
+    let h = start(library, functions, len, shared, file) catch .none;
+    close(file);
+    close(shared);
+    return h;
+}
+
+fn start(library: []u8, functions: [][]u8, len: usize, shared: isize, file: isize) !?Helper {
+    if (shared < 0) or (file < 0) {
+        return .none;
+    }
+    let fd = @bit_cast(usize, shared);
+    if system(FTRUNCATE, fd, len, 0, 0, 0, 0) < 0 {
+        return .none;
+    }
+    let at = system(MMAP_, @truncate(usize, HINT), len, 3, 1, fd, 0);  // PROT_READ | PROT_WRITE, MAP_SHARED
+    if (at < 0) and (at > -4096) {
+        return .none;
+    }
+    let window = @bit_cast(usize, at);
+    let mut mapped = true;
+    defer {
+        if mapped {
+            _ = system(MUNMAP, window, len, 0, 0, 0, 0);
+        }
+    }
+    let mut shared_path = path_of(shared)!;
+    defer shared_path.deinit();
+    let mut exe = executable(library, functions, shared_path.bytes())!;
+    defer exe.deinit();
+    let bytes = exe.items();
+    let mut off: usize = 0;
+    while off < bytes.len {
+        let r = system(WRITE, @bit_cast(usize, file), @int_from_ptr(bytes.ptr) + off, bytes.len - off, 0, 0, 0);
+        if r <= 0 {
+            return .none;
+        }
+        off += @bit_cast(usize, r);
+    }
+    let mut exe_path = path_of(file)!;
+    defer exe_path.deinit();
+    let mut cmd = process.Command.init(exe_path.bytes());
+    defer cmd.deinit();
+    cmd.stdin(process.Stdio.PIPE);
+    cmd.stdout(process.Stdio.PIPE);
+    cmd.stderr(process.Stdio.NULL);  // (the dynamic linker's, where there is no driver)
+    let mut h = Helper.{ child: cmd.spawn()!, window_at: window, window_len: len };
+    mapped = false;
+    if not share(&mut h) {
+        h.deinit();
+        return .none;
+    }
+    return h;
+}
+
+// Gives the process the window, at the same addresses.
+fn share(h: *mut Helper) bool {
+    let mut calls = [Call.{ f: OPEN, args: [0; 11] }];
+    calls[0].args[0] = PATH_AT;
+    calls[0].args[1] = 0x8_0002;  // O_RDWR | O_CLOEXEC
+    let fd = h.send(calls[..], 0) ?? return false;
+    if @truncate(i32, fd.result) < 0 {
+        return false;
+    }
+    let at = @as(u64, h.window_at);
+    calls[0].f = MMAP;
+    calls[0].args = [at, @as(u64, h.window_len), 3, 0x10_0001, fd.result, 0, 0, 0, 0, 0, 0];  // MAP_FIXED_NOREPLACE
+    let r = h.send(calls[..], 0) ?? return false;
+    return r.result == at;
+}
+
+// -----------------------------------------------------------------------------
+// The executable
+// -----------------------------------------------------------------------------
+// One page that is read and run, at BASE: the headers, the dynamic linker's path,
+// the symbols, relocations and names, the code, and the window's path; and one that
+// is written, at DATA (its offset in the file is the same as its address modulo
+// 64 KiB, the largest pages there are): the dynamic section and the functions'
+// addresses.
+const BASE: u64 = 0x40_0000;
+const DATA: u64 = 0x41_0000;
+const INTERP: usize = 0x180;
+const SYMS: usize = 0x200;
+const RELOCS: usize = 0x500;
+const NAMES: usize = 0x800;
+const CODE: usize = 0xB00;
+const PATH: usize = 0xE00;
+const PATH_AT: u64 = 0x40_0E00;
+const DATA_OFF: usize = 0x1_0000;
+const PAGE: usize = 0x1000;
+
+fn executable(library: []u8, functions: [][]u8, path: []u8) !mem.Buf.[u8] {
+    let arm = @target_arch("aarch64");
+    let mut b = mem.Buf.[u8].init(DATA_OFF + PAGE)!;
+    errdefer b.deinit();
+    let d = b.items_mut();
+    @mem_set(d, 0);
+    let mut interp = "/lib64/ld-linux-x86-64.so.2";
+    let mut machine: u64 = 62;
+    let mut glob_dat: u64 = 6;  // R_X86_64_GLOB_DAT
+    if arm {
+        interp = "/lib/ld-linux-aarch64.so.1";
+        machine = 183;
+        glob_dat = 1025;  // R_AARCH64_GLOB_DAT
+    }
+    @mem_copy(d[INTERP..INTERP + interp.len], interp);
+    @mem_copy(d[PATH..PATH + path.len], path);
+    if arm {
+        @mem_copy(d[CODE..CODE + code.AARCH64.len], code.AARCH64[..]);
+    } else {
+        @mem_copy(d[CODE..CODE + code.X86_64.len], code.X86_64[..]);
+    }
+
+    // the names, and for each function a symbol and where its address goes
+    let mut at: usize = NAMES + 1;
+    let lib_name = @as(u64, at - NAMES);
+    at = put_name(d, at, library);
+    let c_name = @as(u64, at - NAMES);
+    at = put_name(d, at, "libc.so.6");
+    let n = OWN.len + functions.len;
+    @expect((SYMS + ((n + 1) * 24) <= RELOCS) and (RELOCS + (n * 24) <= NAMES));
+    for k in 0..n {
+        let mut name: []u8 = "";
+        if k < OWN.len {
+            name = OWN[k];
+        } else {
+            name = functions[k - OWN.len];
+        }
+        let s = SYMS + ((k + 1) * 24);
+        put(d[s..], @as(u64, at - NAMES), 4);
+        put(d[s + 4..], 0x12, 1);  // STB_GLOBAL, STT_FUNC; undefined
+        at = put_name(d, at, name);
+        let r = RELOCS + (k * 24);
+        put(d[r..], code.TABLE + (@as(u64, k) * 8), 8);
+        put(d[r + 8..], (@as(u64, k + 1) << 32) | glob_dat, 8);
+    }
+    @expect(at <= CODE);
+
+    // ELF header
+    @mem_copy(d[0..7], "\x7FELF\x02\x01\x01");  // 64 bits, little-endian
+    put(d[16..], 2, 2);  // ET_EXEC
+    put(d[18..], machine, 2);
+    put(d[20..], 1, 4);
+    put(d[24..], BASE + @as(u64, CODE), 8);  // the entry
+    put(d[32..], 64, 8);
+    put(d[52..], 64, 2);
+    put(d[54..], 56, 2);
+    put(d[56..], 5, 2);
+    segment(d, 0, 3, 4, INTERP, BASE + @as(u64, INTERP), interp.len + 1, 1);  // PT_INTERP
+    segment(d, 1, 1, 5, 0, BASE, PAGE, 0x1_0000);         // PT_LOAD, read and run
+    segment(d, 2, 1, 6, DATA_OFF, DATA, PAGE, 0x1_0000);  // PT_LOAD, read and write
+    segment(d, 3, 2, 6, DATA_OFF, DATA, 0x200, 8);        // PT_DYNAMIC
+    segment(d, 4, 0x6474_E551, 6, 0, 0, 0, 16);           // PT_GNU_STACK: not run
+    // the dynamic section: NEEDED (twice), STRTAB, SYMTAB, STRSZ, SYMENT, RELA, RELASZ, RELAENT
+    let dyn = [[@as(u64, 1), lib_name], [1, c_name], [5, BASE + @as(u64, NAMES)], [6, BASE + @as(u64, SYMS)],
+               [10, @as(u64, at - NAMES)], [11, 24], [7, BASE + @as(u64, RELOCS)], [8, @as(u64, n) * 24], [9, 24]];
+    for k in 0..dyn.len {
+        put(d[DATA_OFF + (k * 16)..], dyn[k][0], 8);
+        put(d[DATA_OFF + (k * 16) + 8..], dyn[k][1], 8);
+    }
+    return b;
+}
+
+fn put_name(d: []mut u8, at: usize, s: []u8) usize {
+    @mem_copy(d[at..at + s.len], s);
+    return at + s.len + 1;
+}
+
+fn segment(d: []mut u8, k: usize, kind: u64, flags: u64, off: usize, addr: u64, size: usize, align: u64) void {
+    let h = d[64 + (k * 56)..];
+    put(h, kind, 4);
+    put(h[4..], flags, 4);
+    put(h[8..], @as(u64, off), 8);
+    put(h[16..], addr, 8);
+    put(h[24..], addr, 8);
+    put(h[32..], @as(u64, size), 8);
+    put(h[40..], @as(u64, size), 8);
+    put(h[48..], align, 8);
+}

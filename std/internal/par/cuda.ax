@@ -1,0 +1,378 @@
+// =============================================================================
+// std/internal/par/cuda.ax - NVIDIA GPUs, through their driver's library.
+//
+// On Windows the program loads the library (nvcuda.dll) and calls it; on Linux a
+// process of its own does, for the program (helper.ax). Either way what the calls
+// point to is in the window, memory that the caller of the driver has too, and bytes
+// go to the GPU and back through it.
+//
+// The driver compiles a kernel's PTX the first time it runs; the result is kept until
+// the device is closed.
+// =============================================================================
+
+@borrows;
+
+import "../../collections/vec.ax" as vec;
+import "../../fmt.ax" as fmt;
+import "../../mem.ax" as mem;
+import "driver.ax" as drv;
+import "helper.ax" as helper;
+
+// Windows. (Not `extern "C" "kernel32"`, which would have programs of other systems
+// linked with a kernel32 too; the linker knows whose these are.)
+extern "C" {
+    fn GetModuleHandleW(name: *u16) usize;
+    fn GetProcAddress(module: usize, name: *u8) usize;
+}
+
+// The driver's functions, each ending in 0 (for GetProcAddress), by their constants.
+const INIT: u64 = 0;
+const DEVICE_GET: u64 = 1;
+const DEVICE_ATTRIBUTE: u64 = 2;
+const CTX_RETAIN: u64 = 3;
+const CTX_SET: u64 = 4;
+const CTX_SYNC: u64 = 5;
+const ALLOC: u64 = 6;
+const FREE: u64 = 7;
+const TO_DEVICE: u64 = 8;
+const FROM_DEVICE: u64 = 9;
+const MODULE_LOAD: u64 = 10;
+const MODULE_FUNCTION: u64 = 11;
+const MODULE_GLOBAL: u64 = 12;
+const LAUNCH: u64 = 13;
+const NFUNCS: usize = 14;
+let FUNCTIONS: [NFUNCS][]u8 = [
+    "cuInit\0",
+    "cuDeviceGet\0",
+    "cuDeviceGetAttribute\0",
+    "cuDevicePrimaryCtxRetain\0",
+    "cuCtxSetCurrent\0",
+    "cuCtxSynchronize\0",
+    "cuMemAlloc_v2\0",
+    "cuMemFree_v2\0",
+    "cuMemcpyHtoD_v2\0",
+    "cuMemcpyDtoH_v2\0",
+    "cuModuleLoadDataEx\0",
+    "cuModuleGetFunction\0",
+    "cuModuleGetGlobal_v2\0",
+    "cuLaunchKernel\0",
+];
+
+const OUT_OF_MEMORY: u64 = 2;  // CUDA_ERROR_OUT_OF_MEMORY
+
+// What the window holds, by offsets: two words that the driver writes; a kernel's
+// arguments and their addresses; options and names for the compiler, and its messages;
+// then the bytes on their way to the GPU or back.
+const WINDOW: usize = 32 << 20;
+const OUT: usize = 0;
+const OUT2: usize = 8;
+const TRAP: usize = 16;
+const ARGS: usize = 64;
+const POINTERS: usize = 192;
+const OPTIONS: usize = 320;
+const VALUES: usize = 336;
+const ENTRY_NAME: usize = 384;
+const TRAP_NAME: usize = 448;
+const LOG: usize = 4096;
+const LOG_LEN: usize = 16384;
+const BYTES: usize = 65536;
+const ROOM: usize = WINDOW - BYTES;
+
+struct Kernel {
+    text: usize,  // its PTX's address, which is a constant of the program
+    entry: u64,
+    trapped: u64,
+}
+
+nocopy struct Cuda {
+    process: ?*mut helper.Helper,  // Linux
+    procs: [NFUNCS]usize,          // Windows
+    memory: ?mem.Buf.[u64],
+    ctx: u64,
+    kernels: vec.Vec.[Kernel],
+}
+
+/// The first NVIDIA GPU, or null: there is no driver, no GPU, or only one too old.
+pub fn create() ?*mut drv.Driver {
+    if not @target_os("linux") and not @target_os("windows") {
+        return .none;
+    }
+    let c = mem.create(Cuda.{ process: .none, procs: [0; NFUNCS], memory: .none, ctx: 0,
+                              kernels: vec.Vec.[Kernel].init() }) catch return .none;
+    if not connect(c) or not start(c) {
+        release(c);
+        return .none;
+    }
+    // (the driver's functions get the device back by this pointer: close frees both)
+    let state = unsafe(@ptr_cast(*mut void, c));
+    return mem.create(drv.Driver.{ state: state, alloc: alloc, free: free, upload: upload, download: download,
+                                   launch: launch, close: close }) catch {
+        release(c);
+        return .none;
+    };
+}
+
+// Loads the driver's library.
+fn connect(c: *mut Cuda) bool {
+    if @target_os("linux") {
+        let mut names: [NFUNCS][]u8 = [""; NFUNCS];
+        for k in 0..NFUNCS {
+            names[k] = FUNCTIONS[k][..FUNCTIONS[k].len - 1];
+        }
+        let h = helper.open("libcuda.so.1", names[..], WINDOW) ?? return false;
+        c.process = mem.create(h) catch return false;
+        return true;
+    }
+    if @target_os("windows") {
+        let system: [13]u16 = ['k', 'e', 'r', 'n', 'e', 'l', '3', '2', '.', 'd', 'l', 'l', 0];
+        let load = unsafe(GetProcAddress(unsafe(GetModuleHandleW(&system[0])), "LoadLibraryExW\0".ptr));
+        if load == 0 {
+            return false;
+        }
+        let name: [11]u16 = ['n', 'v', 'c', 'u', 'd', 'a', '.', 'd', 'l', 'l', 0];
+        // (from the system's directory only: LOAD_LIBRARY_SEARCH_SYSTEM32)
+        let m = unsafe(@bit_cast(fn(*u16, usize, u32) usize, load))(&name[0], 0, 0x800);
+        if m == 0 {
+            return false;
+        }
+        for k in 0..NFUNCS {
+            c.procs[k] = unsafe(GetProcAddress(m, FUNCTIONS[k].ptr));
+            if c.procs[k] == 0 {
+                return false;
+            }
+        }
+        c.memory = mem.Buf.[u64].init(WINDOW / 8) catch return false;
+        return true;
+    }
+    return false;
+}
+
+fn release(c: *mut Cuda) void {
+    match c.process {
+        .some(h) => {
+            h.deinit();
+            unsafe(mem.destroy(h));
+            c.process = .none;
+        }
+        .none => {}
+    }
+    match &mut c.memory {
+        .some(b) => { b.deinit(); }
+        .none => {}
+    }
+    c.kernels.deinit();
+    unsafe(mem.destroy(c));
+}
+
+// Finds the GPU and makes its context.
+fn start(c: *mut Cuda) bool {
+    let w = window(c);
+    let at = address(w);
+    @mem_set(w[..BYTES], 0);
+    make(c, [call(INIT, [0; 4]), call(DEVICE_GET, [at, 0, 0, 0])]) catch return false;
+    let dev = word(w, OUT) & 0xFFFF_FFFF;
+    // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: the PTX is for 7.0 and later
+    make(c, [call(DEVICE_ATTRIBUTE, [at + @as(u64, OUT2), 75, dev, 0])]) catch return false;
+    if (word(w, OUT2) & 0xFFFF_FFFF) < 7 {
+        return false;
+    }
+    make(c, [call(CTX_RETAIN, [at, dev, 0, 0])]) catch return false;
+    c.ctx = word(w, OUT);
+    let entry = "axiom_kernel";
+    let trapped = "axiom_trap";
+    @mem_copy(w[ENTRY_NAME..ENTRY_NAME + entry.len], entry);
+    @mem_copy(w[TRAP_NAME..TRAP_NAME + trapped.len], trapped);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Calls
+// -----------------------------------------------------------------------------
+fn window(c: *Cuda) []mut u8 {
+    match c.process {
+        .some(h) => { return h.window(); }
+        .none => {}
+    }
+    match &c.memory {
+        // (the block stays where it is until release)
+        .some(b) => { return unsafe(@slice_from_ptr(@ptr_from_int(*mut u8, @int_from_ptr(b.items().ptr)), WINDOW)); }
+        .none    => { return []; }
+    }
+}
+
+fn address(w: []u8) u64 {
+    return @as(u64, @int_from_ptr(w.ptr));
+}
+
+fn word(w: []u8, at: usize) u64 {
+    let mut x: u64 = 0;
+    for i in 0..@as(usize, 8) {
+        x = x | (@as(u64, w[at + i]) << @int_cast(u32, i * 8));
+    }
+    return x;
+}
+
+fn set_word(w: []mut u8, at: usize, x: u64) void {
+    for i in 0..@as(usize, 8) {
+        w[at + i] = @truncate(u8, x >> @int_cast(u32, i * 8));
+    }
+}
+
+fn call(f: u64, a: [4]u64) helper.Call {
+    return helper.Call.{ f: f, args: [a[0], a[1], a[2], a[3], 0, 0, 0, 0, 0, 0, 0] };
+}
+
+// Makes the calls in order, up to the first that fails.
+fn make[const N: usize](c: *mut Cuda, calls: [N]helper.Call) drv.DriverError!void {
+    let mut result: u64 = 0;
+    if @target_os("linux") {
+        let h = c.process ?? return error.Failed;
+        let r = h.call(calls[..]) ?? return error.Failed;
+        if r.made == N {
+            return;
+        }
+        result = r.result;
+    } else {
+        for k in calls {
+            let f = unsafe(@bit_cast(fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) i32,
+                                     c.procs[@int_cast(usize, k.f)]));
+            let a = k.args;
+            let r = f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
+            if r != 0 {
+                result = @as(u64, @bit_cast(u32, r));
+                break;
+            }
+        }
+        if result == 0 {
+            return;
+        }
+    }
+    if (result & 0xFFFF_FFFF) == OUT_OF_MEMORY {
+        return error.OutOfMemory;
+    }
+    return error.Failed;
+}
+
+// The context is each thread's, and the program may use a device on any of its own.
+fn current(c: *Cuda) helper.Call {
+    return call(CTX_SET, [c.ctx, 0, 0, 0]);
+}
+
+fn device(state: *mut void) *mut Cuda from state {
+    return unsafe(@ptr_cast(*mut Cuda, state));
+}
+
+// -----------------------------------------------------------------------------
+// The device
+// -----------------------------------------------------------------------------
+fn close(d: *mut drv.Driver) void {
+    let c = device(d.state);
+    release(c);
+    unsafe(mem.destroy(d));
+}
+
+fn alloc(state: *mut void, n: usize) drv.DriverError!u64 {
+    let c = device(state);
+    let w = window(c);
+    make(c, [current(c), call(ALLOC, [address(w), @as(u64, @max(n, 1)), 0, 0])])!;
+    return word(w, OUT);
+}
+
+fn free(state: *mut void, p: u64) void {
+    let c = device(state);
+    make(c, [current(c), call(FREE, [p, 0, 0, 0])]) catch {};
+}
+
+fn upload(state: *mut void, to: u64, s: []u8) drv.DriverError!void {
+    let c = device(state);
+    let w = window(c);
+    let mut off: usize = 0;
+    while off < s.len {
+        let n = @min(ROOM, s.len - off);
+        @mem_copy(w[BYTES..BYTES + n], s[off..off + n]);
+        make(c, [current(c), call(TO_DEVICE, [to + @as(u64, off), address(w) + @as(u64, BYTES), @as(u64, n), 0])])!;
+        off += n;
+    }
+}
+
+fn download(state: *mut void, to: []mut u8, from_: u64) drv.DriverError!void {
+    let c = device(state);
+    let w = window(c);
+    let mut off: usize = 0;
+    while off < to.len {
+        let n = @min(ROOM, to.len - off);
+        make(c, [current(c), call(FROM_DEVICE, [address(w) + @as(u64, BYTES), from_ + @as(u64, off), @as(u64, n),
+                                                0])])!;
+        @mem_copy(to[off..off + n], w[BYTES..BYTES + n]);
+        off += n;
+    }
+}
+
+fn launch(state: *mut void, text: []u8, args: []u64, blocks: usize) drv.DriverError!u64 {
+    let c = device(state);
+    // (the driver takes the number of blocks as an int)
+    if (blocks > 0x7FFF_FFFF) or (args.len > 16) {
+        return error.Failed;
+    }
+    let k = kernel(c, text)!;
+    let w = window(c);
+    let at = address(w);
+    for i in 0..args.len {
+        set_word(w, ARGS + (i * 8), args[i]);
+        set_word(w, POINTERS + (i * 8), at + @as(u64, ARGS + (i * 8)));
+    }
+    set_word(w, TRAP, drv.NO_TRAP);
+    let trap = at + @as(u64, TRAP);
+    let mut run = call(LAUNCH, [k.entry, @as(u64, blocks), 1, 1]);
+    run.args[4] = @as(u64, drv.BLOCK);
+    run.args[5] = 1;
+    run.args[6] = 1;
+    run.args[9] = at + @as(u64, POINTERS);
+    make(c,
+         [current(c), call(TO_DEVICE, [k.trapped, trap, 8, 0]), run, call(CTX_SYNC, [0; 4]), call(FROM_DEVICE, [trap,
+                                                                                                                k.trapped,
+                                                                                                                8,
+                                                                                                                0])])!;
+    return word(w, TRAP);
+}
+
+// The kernel of a PTX module, compiled by the driver if this is its first run.
+fn kernel(c: *mut Cuda, text: []u8) drv.DriverError!Kernel {
+    let id = @int_from_ptr(text.ptr);
+    for k in c.kernels.items() {
+        if k.text == id {
+            return k;
+        }
+    }
+    let w = window(c);
+    let at = address(w);
+    if text.len >= ROOM {
+        return error.Failed;
+    }
+    @mem_copy(w[BYTES..BYTES + text.len], text);
+    w[BYTES + text.len] = 0;
+    // CU_JIT_ERROR_LOG_BUFFER and CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES
+    set_word(w, OPTIONS, 5 | (6 << 32));
+    set_word(w, VALUES, at + @as(u64, LOG));
+    set_word(w, VALUES + 8, @as(u64, LOG_LEN));
+    w[LOG] = 0;
+    let mut load = call(MODULE_LOAD, [at, at + @as(u64, BYTES), 2, at + @as(u64, OPTIONS)]);
+    load.args[4] = at + @as(u64, VALUES);
+    make(c, [current(c), load]) catch |e| {
+        // (a fault of this library or of the compiler: say what)
+        let mut n: usize = 0;
+        while (n < LOG_LEN - 1) and (w[LOG + n] != 0) {
+            n += 1;
+        }
+        fmt.eprint("std/par: the GPU's driver refused a kernel: {}\n", [fmt.str(w[LOG..LOG + n])]) catch {};
+        return e;
+    };
+    let module = word(w, OUT);
+    let mut k = Kernel.{ text: id, entry: 0, trapped: 0 };
+    make(c, [call(MODULE_FUNCTION, [at, module, at + @as(u64, ENTRY_NAME), 0])])!;
+    k.entry = word(w, OUT);
+    make(c, [call(MODULE_GLOBAL, [at, at + @as(u64, OUT2), module, at + @as(u64, TRAP_NAME)])])!;
+    k.trapped = word(w, OUT);
+    c.kernels.push(k)!;
+    return k;
+}

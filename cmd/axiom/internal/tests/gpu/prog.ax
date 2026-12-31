@@ -1,0 +1,118 @@
+// Kernels on par.gpu(), for sections/gpu.mjs. The argument chooses what to do; each
+// prints what a correct run gives.
+import "std/fmt" as fmt;
+import "std/mem" as mem;
+import "std/os" as os;
+import "std/par" as par;
+import "std/str" as strs;
+
+struct Saxpy {
+    a: f32,
+    x: []f32,
+}
+
+fn saxpy(c: *Saxpy, i: usize, y: *mut f32) void {
+    y.* += c.a * c.x[i];
+}
+
+struct Bytes {
+    x: []u8,
+}
+
+fn invert(c: *Bytes, i: usize, y: *mut u8) void {
+    y.* = c.x[i] ^ 0xFF;
+}
+
+fn check(d: *mut par.Device, n: usize) !bool {
+    let mut x = mem.Buf.[f32].init(n)!;
+    defer x.deinit();
+    let mut y = mem.Buf.[f32].init(n)!;
+    defer y.deinit();
+    for i in 0..n {
+        x.items_mut()[i] = @float_from_int(f32, i % 1000);
+        y.items_mut()[i] = 1.0;
+    }
+    let c = Saxpy.{ a: 2.0, x: x.items() };
+    par.each.[Saxpy, f32, saxpy](d, &c, y.items_mut())!;
+    par.each.[Saxpy, f32, saxpy](d, &c, y.items_mut())!;
+    for i in 0..n {
+        if y.items()[i] != 1.0 + (4.0 * @float_from_int(f32, i % 1000)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// More than the 32 MiB that go to the GPU at a time.
+fn large(d: *mut par.Device) !bool {
+    let n: usize = (33 << 20) + 12345;
+    let mut x = mem.Buf.[u8].init(n)!;
+    defer x.deinit();
+    let mut y = mem.Buf.[u8].init(300)!;
+    defer y.deinit();
+    for i in 0..n {
+        x.items_mut()[i] = @truncate(u8, (i * 7) ^ (i >> 16));
+    }
+    // (the last bytes, which went in the second part)
+    let c = Tail.{ x: x.items() };
+    par.each.[Tail, u8, tail](d, &c, y.items_mut())!;
+    for i in 0..@as(usize, 300) {
+        if y.items()[i] != x.items()[n - 1 - i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Tail {
+    x: []u8,
+}
+
+fn tail(c: *Tail, i: usize, y: *mut u8) void {
+    y.* = c.x[c.x.len - 1 - i];
+}
+
+fn say(name: []u8, ok: bool) void {
+    let mut s: []u8 = "wrong";
+    if ok {
+        s = "ok";
+    }
+    fmt.print("{}: {}\n", [fmt.str(name), fmt.str(s)]) catch {};
+}
+
+fn run() !void {
+    let mut args = os.args()!;
+    defer args.deinit();
+    let mode = args.items.items()[1];
+    let mut d = par.gpu()!;
+    defer d.deinit();
+    say("a GPU", d.is_gpu());
+    if strs.eq(mode, "all") {
+        for n in [@as(usize, 1), 255, 256, 257, 5000] {
+            say("saxpy", check(&mut d, n)!);
+        }
+        say("nothing", check(&mut d, 0)!);
+        say("large", large(&mut d)!);
+        let mut e = par.gpu()!;
+        errdefer e.deinit();
+        say("a second device", check(&mut e, 700)!);
+        say("the first again", check(&mut d, 700)!);
+        e.deinit();
+        say("without the second", check(&mut d, 300)!);
+    } else if strs.eq(mode, "trap") {
+        let x = [@as(u8, 1), 2, 3];
+        let mut y: [600]u8 = [0; 600];
+        let c = Bytes.{ x: x[..] };
+        par.each.[Bytes, u8, invert](&mut d, &c, y[..])!;
+    } else {
+        say("saxpy", check(&mut d, 1000)!);
+    }
+}
+
+export fn main() i32 {
+    run() catch |e| {
+        fmt.print("error {}\n", [fmt.str(@error_name(e))]) catch {};
+        return 1;
+    };
+    return 0;
+}

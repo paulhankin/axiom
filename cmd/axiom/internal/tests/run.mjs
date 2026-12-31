@@ -55,6 +55,7 @@ import { Worker } from 'worker_threads';
 import { createHost } from '../../../../std/internal/runtime/host.mjs';
 import { createSuite, directives, files, hostCpuHas, spawnAsync } from './harness.mjs';
 import debugSection from './sections/debug.mjs';
+import gpuSection from './sections/gpu.mjs';
 import hostSection from './sections/host.mjs';
 import lspSection from './sections/lsp.mjs';
 import macosSection from './sections/macos.mjs';
@@ -3395,13 +3396,14 @@ const platformC = (n) => {
   return [a, b];
 };
 
-// macos, windows, objfmt, packages, axiom lsp, host: sections/*.mjs
+// macos, windows, objfmt, packages, axiom lsp, host, gpu: sections/*.mjs
 await macosSection({ root, compiler, tmp, skipPlatform, platformC, section });
 await windowsSection({ root, compiler, tmp, skipPlatform, platformC, section, peLayout });
 await objfmtSection({ root, compiler, tmp, skipPlatform, native, buildOnly, compileTimeout, runTimeout, extraFlags, section });
 await packagesSection({ root, compiler, tmp, native, nativeTarget, extraFlags, runNative, runWasm, section });
 await lspSection({ compiler, tmp, jobs, section });
 await hostSection({ native, section });
+if (!native) await gpuSection({ root, compiler, tmp, skipPlatform, compileTimeout, section });
 
 if (listOnly) process.exit(0);
 process.exit(summary(() => {
