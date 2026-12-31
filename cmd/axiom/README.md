@@ -257,6 +257,8 @@ $ AXIOM=cmd/axiom/build/axiom AXIOM_NATIVE_TARGET=aarch64-windows AXIOM_NATIVE_E
 | `unroll.ax` | Full unrolling of loops with a small constant trip count (after inlining), partial unrolling (up to four times, the leftover iterations peeled) of larger ones, and chains of `x == k` tests storing one value at addresses linear in `k` made one range check and one store |
 | `inline.ax` | Inlining bottom-up over the call graph (and the calls inlining brings in), interprocedural constant propagation, dead functions |
 | `outline.ax` | Cold region outlining: the uncommon path of a small function that makes calls moves into a function of its own (not from a branch inside a loop, where neither side is known to be uncommon) |
+| `kernel.ax` | What `std/par` needs (spec §12.11): the check that kernels and what they call can run on a GPU, and the list of them |
+| `ptx.ax` | NVIDIA GPUs: a kernel's optimized IR as PTX text, which the program has as a constant (`cgmain.ax`, `compile_kernels`; `AXIOM_DUMP_KERNEL_IR=<file>` writes the IR). The tests run it in `std/internal/par/emulator.ax` |
 | `wasm.ax`, `wobj.ax` | WebAssembly: structured control flow from the CFG, stackification, the encoder, relocatable object files (the same format as LLVM's) |
 | `wlink.ax` | The wasm linker: memory layout, function table, exports, shared memory for threads |
 | `ftab.ax` | Native frame tables: each call's return address mapped to its call-site records (below) |

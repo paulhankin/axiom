@@ -14,6 +14,7 @@ import "ir.ax" as ir;
 import "kernel.ax" as kernel;
 import "lexer.ax" as lx;
 import "modload.ax" as modl;
+import "ptx.ax" as ptx;
 import "sema.ax" as sema;
 import "semapost.ax" as spost;
 import "target.ax" as tg;
@@ -485,19 +486,24 @@ fn mem_eq(x: *mut ir.Value, y: *mut ir.Value, same: *mut ir.Value, n: *mut ir.Va
     let w1 = cx.new_bb("memeq.w1".ptr);
     let neq = cx.new_bb("memeq.ne".ptr);
     let end = cx.new_bb("memeq.end".ptr);
-    let v16 = ir.t_vec(cx.T_i8, 16);
+    let mut block: i64 = 16;
+    let mut v16 = ir.t_vec(cx.T_i8, 16);
+    if tg.g_arch == tg.ARCH_PTX {  // (no vectors)
+        block = 8;
+        v16 = cx.T_i64;
+    }
     cx.condbr(same, sized, end);
     cx.at_end(sized);
-    cx.condbr(cx.icmp(ir.IntUGE, n, cx.usz(16)), big, small);
+    cx.condbr(cx.icmp(ir.IntUGE, n, cx.usz(block)), big, small);
     cx.at_end(big);
-    let tail = cx.b_sub(n, cx.usz(16));
+    let tail = cx.b_sub(n, cx.usz(block));
     cx.br(cond);
     cx.at_end(cond);
     let i = cx.ld(cx.T_isz, iv);
     cx.condbr(cx.icmp(ir.IntULT, i, tail), body, last);
     cx.at_end(body);
     let d = mem_eq_differ(v16, x, y, i);
-    _ = cx.st(cx.b_add(i, cx.usz(16)), iv);
+    _ = cx.st(cx.b_add(i, cx.usz(block)), iv);
     cx.condbr(d, neq, cond);
     cx.at_end(last);
     cx.condbr(mem_eq_differ(v16, x, y, tail), neq, end);
@@ -1333,6 +1339,21 @@ fn gen_vector_builtin(e: *mut ast.Expr, id: ast.BuiltinId, rt: *mut ast.Type) *m
     return builtin_missing(e);
 }
 
+// @kernel(F): the PTX of F (cgmain.compile_kernels).
+fn kernel_text(e: *mut ast.Expr, rt: *mut ast.Type) *mut ir.Value {
+    let f = cx.ct(ast.tval_of(barg(e, 0)));
+    if f.kind == ast.TY_CONSTFN {
+        let name = cgb.kernel_name(f.decl, f.args);
+        for i in 0..kernel.g_texts.len {
+            if u.str_eq(kernel.g_texts.at(i).name, name) {
+                let text = kernel.g_texts.at(i).text;
+                return cgb.const_slice(cgb.string_ptr(text), @int_cast(i64, text.len));
+            }
+        }
+    }
+    return cgb.empty_slice_val(rt);
+}
+
 // @kernel_views(T): for each slice in a T, its offset and its elements' size.
 fn kernel_views(t: *mut ast.Type) *mut ir.Value {
     let mut vs = u.List.[kernel.View].empty();
@@ -1363,13 +1384,21 @@ fn gen_system_builtin(e: *mut ast.Expr, id: ast.BuiltinId, rt: *mut ast.Type) *m
         return cx.vnil();
     }
     if id == ast.BI_KERNEL {
-        return cgb.empty_slice_val(rt);
+        return kernel_text(e, rt);
     }
     if id == ast.BI_KERNEL_VIEWS {
         return kernel_views(cx.ct(ast.tval_of(e)));
     }
     if id == ast.BI_KERNEL_INDEX {
-        return cx.usz(0);  // (the processor's kernels are given their index)
+        if tg.g_arch != tg.ARCH_PTX {
+            return cx.usz(0);  // (the processor's kernels are given their index)
+        }
+        let fty = ir.t_fn(cx.T_isz, cx.no_tys(), false);
+        let mut f = cgrt.named_fn(ptx.INDEX_FN);
+        if u.isnil(f) {
+            f = ir.add_function(cx.M, ptx.INDEX_FN, fty).val;
+        }
+        return cx.call(fty, f, cx.no_vals());
     }
     if id == ast.BI_SANITIZE_ADDRESS {
         if cx.O.sanitize_address {

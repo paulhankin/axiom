@@ -14,7 +14,9 @@ import "cgrt.ax" as cgrt;
 import "codegen.ax" as cg;
 import "diag.ax" as dg;
 import "ir.ax" as ir;
+import "kernel.ax" as kernel;
 import "modload.ax" as modl;
+import "std/thread" as thread;
 import "target.ax" as tg;
 import "types.ax" as ty;
 import "util.ax" as u;
@@ -349,19 +351,13 @@ fn link_lazy_exports() void {
 
 // Generates code for the checked program. False on failure (errors reported
 // through diag or printed to stderr).
-pub fn codegen_program(o: *mut cx.CgOptions) bool {
-    // (what is allocated for the IR is ir.ax's, kept; the rest is given
-    // back with the syntax tree once the IR is made)
-    u.tree_default = true;
-    defer {
-        u.tree_default = false;
-    }
+// The code generator's state, for a module with nothing in it yet.
+fn begin_module(o: *mut cx.CgOptions) void {
     cx.O = o;
     cx.S.build_features = tg.g_features;
     cx.S.sanitize_main = o.sanitize_address;
-    let P = modl.g_prog;
     ir.init_types(@int_cast(u64, ty.g_target.ptr_bits / 8));
-    cx.M = ir.new_module(u.file_of(P.root.file.id).display);
+    cx.M = ir.new_module(u.file_of(modl.g_prog.root.file.id).display);
     cx.M.frame_tables = cgrt.frame_tables();
     cx.B = ir.new_builder();
     cx.T_i1 = ir.t_int(1);
@@ -375,6 +371,103 @@ pub fn codegen_program(o: *mut cx.CgOptions) bool {
     cx.T_f32 = ir.t_float(32);
     cx.T_f64 = ir.t_float(64);
     cx.T_v128 = ir.t_vec(cx.T_i32, 4);
+}
+
+// ---------------------------------------------------------------------------
+// Kernels (spec §12.11): each compiled for a GPU, on a thread of its own (whose
+// code generator's state is new), before the program is. Its text is a string
+// the program has (cgbuiltin.kernel_text).
+// ---------------------------------------------------------------------------
+struct KernelJob {
+    k: *mut kernel.Kernel,
+    base: *cx.CgOptions,
+    us: u.WorkerStart,
+    ts: ty.WorkerStart,
+    ss: modl.WorkerStart,
+    name: []u8,
+    text: []u8,
+    diags: []u8,
+    ok: bool,
+}
+
+// Unsafe: as units.run_job; the main thread waits meanwhile, and there is one at
+// a time.
+unsafe fn compile_kernel(j: *mut KernelJob) void {
+    u.worker_begin(&j.us);
+    ty.worker_begin(&j.ts);
+    modl.worker_begin(&mut j.ss);
+    let co = u.new.[cx.CgOptions]();
+    co.* = j.base.*;
+    co.unit = cx.CG_WHOLE;
+    co.opt_level = 2;
+    if co.overflow == cx.OVF_REPORT {
+        co.overflow = cx.OVF_TRAP;
+    }
+    co.stack_traces = false;
+    co.profile = false;
+    co.sanitize_address = false;
+    co.coverage = false;
+    begin_module(co);
+    let fi = cgb.get_inst(j.k.d, j.k.args);
+    gen_pending();
+    j.name = u.keep_dup(cgb.kernel_name(j.k.d, j.k.args));
+    if dg.error_count() != 0 {
+        j.diags = u.keep_dup(dg.save(0));
+    } else {
+        let f = ir.fnp_of(fi.fnv);
+        f.noinline = true;
+        f.linkage = ir.LINK_EXTERNAL;  // (nothing here calls it: it stays)
+        j.text = u.keep_dup(be.kernel_text(cx.M, f));
+        j.ok = j.text.len > 0;
+    }
+    u.worker_end();
+}
+
+/// Compiles the program's kernels, for a program that can use a GPU; false if
+/// that failed.
+pub fn compile_kernels(o: *mut cx.CgOptions) bool {
+    kernel.g_texts.len = 0;
+    if (kernel.g_kernels.len == 0) or ty.g_target.is_wasm {
+        return true;
+    }
+    let arch = tg.g_arch;
+    let features = tg.g_features;
+    let debug = tg.g_debug;
+    tg.g_arch = tg.ARCH_PTX;
+    tg.g_features = 0;
+    tg.g_debug = tg.DEBUG_NONE;
+    defer {
+        tg.g_arch = arch;
+        tg.g_features = features;
+        tg.g_debug = debug;
+    }
+    for i in 0..kernel.g_kernels.len {
+        let mut j = KernelJob.{ k: kernel.g_kernels.at_mut(i), base: o, us: u.worker_start(), ts: ty.worker_start(),
+                                ss: modl.worker_start(), name: "", text: "", diags: u.nosym(), ok: false };
+        let mut t = unsafe(thread.spawn(compile_kernel, &mut j)) catch {
+            return true;  // (no threads: the program has no GPU code)
+        };
+        t.join();
+        if not j.ok {
+            if not u.isnos(j.diags) {
+                dg.load(j.diags);
+            }
+            return false;
+        }
+        kernel.g_texts.push(kernel.Text.{ name: j.name, text: j.text });
+    }
+    return true;
+}
+
+pub fn codegen_program(o: *mut cx.CgOptions) bool {
+    // (what is allocated for the IR is ir.ax's, kept; the rest is given
+    // back with the syntax tree once the IR is made)
+    u.tree_default = true;
+    defer {
+        u.tree_default = false;
+    }
+    begin_module(o);
+    let P = modl.g_prog;
 
     if cx.O.coverage {
         cx.M.cov_area = cgb.cov_global("area");

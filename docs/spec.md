@@ -2558,7 +2558,14 @@ no pointers; and a context, a `*C` that it only reads. A context holds numbers, 
 and arrays (of at most 64 elements if they hold slices), and slices `[]T` of elements without pointers. Other
 types are `E0833`.
 
-`@kernel(F)` gives a `[]u8`: the kernel's code for a GPU, empty in this version. `@kernel_views(C)` gives a
+Memory accesses in a GPU's version must be aligned to their size, unlike elsewhere (§12.5): one that
+`unsafe` code makes otherwise has no defined result there. Slices given to `std/par` may be anywhere, since
+a GPU gets copies.
+
+`@kernel(F)` gives a `[]u8`: the kernel's code for NVIDIA GPUs, as PTX text; it is empty in a WebAssembly
+program. The code gives the same results as the processor's: floating-point operations round as §7 says and
+are never fused, overflow and bounds are checked, and a run that traps records its number and ends.
+`@kernel_views(C)` gives a
 `[]u32`: for each slice in a `C`, its offset and the size of its elements. `@kernel_index()` is the number of
 the run on a GPU, and 0 elsewhere. They are for `std/par`; programs use that.
 

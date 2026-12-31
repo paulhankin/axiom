@@ -1,0 +1,1479 @@
+// =============================================================================
+// std/internal/par/emulator.ax - a GPU for programs' tests: runs PTX on the
+// processor, one thread after another, slowly.
+//
+// It reads the PTX that the compiler makes for kernels (cmd/axiom/src/ptx.ax), not
+// all of the language, and refuses the rest. It is strict about what it runs: an
+// instruction's registers must have its type's size and kind, and a kernel may
+// touch only the device's memory, its constants and its own frame, aligned; what
+// is wrong ends the launch with a message on standard error.
+//
+// An address of the emulated device is an address of the process.
+// =============================================================================
+
+@borrows;
+
+import "../../collections/vec.ax" as vec;
+import "../../fmt.ax" as fmt;
+import "../../mem.ax" as mem;
+import "../../str.ax" as strs;
+import "driver.ax" as drv;
+
+const POISON: u64 = 0xA5A5_A5A5_A5A5_A5A5;
+/// The registers and the memory of the frames of a thread's calls.
+const SLOTS: usize = 1 << 16;
+const FRAMES: usize = 1 << 20;
+
+// -----------------------------------------------------------------------------
+// The program
+// -----------------------------------------------------------------------------
+enum Op: u8 {
+    MOV,
+    ADD,
+    SUB,
+    MUL_LO,
+    MUL_HI,
+    MUL_WIDE,
+    DIV,
+    REM,
+    AND,
+    OR,
+    XOR,
+    NOT,
+    SHL,
+    SHR,
+    MIN,
+    MAX,
+    ABS,
+    NEG,
+    FMA,
+    SQRT,
+    SETP,
+    SELP,
+    CVT,
+    BFE,
+    CLZ,
+    POPC,
+    BREV,
+    LD,
+    ST,
+    ATOM_MIN,
+    BRA,
+    CALL,
+    RET,
+    EXIT,
+}
+
+enum Kind: u8 {
+    PRED,
+    BITS,
+    SIGNED,
+    UNSIGNED,
+    FLOAT,
+}
+
+struct Type {
+    kind: Kind,
+    bits: u8,
+}
+
+const NO_TYPE: Type = Type.{ kind: Kind.BITS, bits: 0 };
+
+/// An operand: a register's slot in the frame, or a constant.
+struct Arg {
+    slot: i32,  // -1: imm
+    imm: u64,
+}
+
+const NOTHING: Arg = Arg.{ slot: -1, imm: 0 };
+
+struct Ins {
+    op: Op,
+    how: u8,  // SETP: the comparison; CVT: the rounding
+    t: Type,
+    from: Type,  // CVT: the source's
+    guard: i32,  // the slot of the predicate it depends on, or -1
+    unless: bool,
+    d: i32,  // the destination's slot
+    a: Arg,
+    b: Arg,
+    c: Arg,
+    target: usize,  // BRA: the instruction; CALL: the function; its arguments are args[args_at..]
+    args_at: usize,
+    nargs: usize,
+}
+
+struct Func {
+    name: []u8,
+    code: usize,  // its first instruction
+    slots: usize,
+    params: usize,  // its parameters' first slot
+    nparams: usize,
+    ret: i32,    // its result's slot, or -1
+    frame: i32,  // the slot with its frame's address, or -1
+    frame_size: usize,
+}
+
+// Comparisons and roundings (Ins.how).
+const EQ: u8 = 0;
+const NE: u8 = 1;
+const LT: u8 = 2;
+const LE: u8 = 3;
+const GT: u8 = 4;
+const GE: u8 = 5;
+const NEU: u8 = 6;
+const NAN: u8 = 7;
+const NEAREST: u8 = 1;
+const DOWN: u8 = 2;
+const UP: u8 = 3;
+const ZERO: u8 = 4;
+
+struct Name {
+    text: []u8,
+    value: u64,
+}
+
+struct Regs {
+    prefix: []u8,
+    type_: Type,
+    base: usize,
+    n: usize,
+}
+
+nocopy struct Program {
+    code: vec.Vec.[Ins],
+    funcs: vec.Vec.[Func],
+    args: vec.Vec.[i32],
+    // the constants, at addresses that stay
+    data: vec.Vec.[mem.Buf.[u64]],
+    globals: vec.Vec.[Name],
+    trapped: u64,
+
+    fn init() Program {
+        return Program.{ code: vec.Vec.[Ins].init(), funcs: vec.Vec.[Func].init(), args: vec.Vec.[i32].init(),
+                         data: vec.Vec.[mem.Buf.[u64]].init(), globals: vec.Vec.[Name].init(), trapped: 0 };
+    }
+
+    fn deinit(self: *mut Program) void {
+        self.code.deinit();
+        self.funcs.deinit();
+        self.args.deinit();
+        for i in 0..self.data.len() {
+            self.data.items_mut()[i].deinit();
+        }
+        self.data.deinit();
+        self.globals.deinit();
+    }
+}
+
+error ParseError { Bad, OutOfMemory }
+
+// -----------------------------------------------------------------------------
+// Reading
+// -----------------------------------------------------------------------------
+struct Parser {
+    s: []u8,
+    at: usize,
+    tok: []u8,  // the token at hand; empty at the end
+}
+
+fn word_char(c: u8) bool {
+    return ((c >= 'a') and (c <= 'z')) or ((c >= 'A') and (c <= 'Z')) or ((c >= '0') and (c <= '9')) or (c == '_') or
+           (c == '.') or (c == '$') or (c == '%') or (c == '@') or (c == '!') or (c == '-');
+}
+
+fn bump(p: *mut Parser) void {
+    while (p.at < p.s.len) and ((p.s[p.at] == ' ') or (p.s[p.at] == '\n')) {
+        p.at += 1;
+    }
+    let lo = p.at;
+    while (p.at < p.s.len) and word_char(p.s[p.at]) {
+        p.at += 1;
+    }
+    if (p.at == lo) and (lo < p.s.len) {
+        p.at += 1;
+    }
+    p.tok = p.s[lo..p.at];
+}
+
+fn bad(p: *Parser, what: []u8) ParseError {
+    let mut line: usize = 1;
+    for c in p.s[0..p.at] {
+        if c == '\n' {
+            line += 1;
+        }
+    }
+    fmt.eprint("std/par emulator: line {}: {}, at '{}'\n", [fmt.int(line), fmt.str(what), fmt.str(p.tok)]) catch {};
+    return error.Bad;
+}
+
+fn is(p: *Parser, t: []u8) bool {
+    return strs.eq(p.tok, t);
+}
+
+fn eat(p: *mut Parser, t: []u8) bool {
+    if not is(p, t) {
+        return false;
+    }
+    bump(p);
+    return true;
+}
+
+fn expect(p: *mut Parser, t: []u8) ParseError!void {
+    if not eat(p, t) {
+        fmt.eprint("std/par emulator: expected '{}'\n", [fmt.str(t)]) catch {};
+        return bad(p, "unexpected text");
+    }
+}
+
+fn number(s: []u8) ?u64 {
+    if (s.len > 2) and (s[0] == '0') and ((s[1] == 'f') or (s[1] == 'd')) {
+        let mut x: u64 = 0;
+        for c in s[2..] {
+            let mut d: u8 = 0;
+            if (c >= '0') and (c <= '9') {
+                d = c - '0';
+            } else if (c >= 'A') and (c <= 'F') {
+                d = c - 'A' + 10;
+            } else {
+                return .none;
+            }
+            x = (x << 4) | @as(u64, d);
+        }
+        return x;
+    }
+    let neg = (s.len > 0) and (s[0] == '-');
+    let digits = s[@as(usize, neg)..];
+    if digits.len == 0 {
+        return .none;
+    }
+    let mut x: u64 = 0;
+    for c in digits {
+        if (c < '0') or (c > '9') {
+            return .none;
+        }
+        x = (x *% 10) +% @as(u64, c - '0');
+    }
+    if neg {
+        x = 0 -% x;
+    }
+    return x;
+}
+
+fn count(p: *mut Parser) ParseError!usize {
+    let n = number(p.tok) ?? return bad(p, "a number is missing");
+    bump(p);
+    return @int_cast(usize, n);
+}
+
+fn type_of(s: []u8) ?Type {
+    if strs.eq(s, "pred") {
+        return Type.{ kind: Kind.PRED, bits: 1 };
+    }
+    if (s.len < 2) or (s.len > 3) {
+        return .none;
+    }
+    let bits = number(s[1..]) ?? return .none;
+    if (bits != 8) and (bits != 16) and (bits != 32) and (bits != 64) {
+        return .none;
+    }
+    let mut k = Kind.BITS;
+    match s[0] {
+        'b' => {}
+        's'  => { k = Kind.SIGNED; }
+        'u'  => { k = Kind.UNSIGNED; }
+        'f'  => { k = Kind.FLOAT; }
+        else => { return .none; }
+    }
+    return Type.{ kind: k, bits: @int_cast(u8, bits) };
+}
+
+fn directive_type(p: *mut Parser) ParseError!Type {
+    if (p.tok.len < 2) or (p.tok[0] != '.') {
+        return bad(p, "a type is missing");
+    }
+    let t = type_of(p.tok[1..]) ?? return bad(p, "a type is missing");
+    bump(p);
+    return t;
+}
+
+// A function as it is read: its names, and what refers to labels not read yet.
+nocopy struct Scope {
+    regs: vec.Vec.[Regs],
+    names: vec.Vec.[Name],  // parameters and frames: their slots
+    labels: vec.Vec.[Name],
+    jumps: vec.Vec.[Name],
+    slots: usize,
+
+    fn init() Scope {
+        // (slots 0, 1 and 2: %tid.x, %ctaid.x and %ntid.x)
+        return Scope.{ regs: vec.Vec.[Regs].init(), names: vec.Vec.[Name].init(), labels: vec.Vec.[Name].init(),
+                       jumps: vec.Vec.[Name].init(), slots: 3 };
+    }
+
+    fn deinit(self: *mut Scope) void {
+        self.regs.deinit();
+        self.names.deinit();
+        self.labels.deinit();
+        self.jumps.deinit();
+    }
+}
+
+fn find(names: []Name, s: []u8) ?u64 {
+    let mut i = names.len;
+    while i > 0 {
+        i -= 1;
+        if strs.eq(names[i].text, s) {
+            return names[i].value;
+        }
+    }
+    return .none;
+}
+
+fn fits(r: Type, t: Type) bool {
+    if r.bits != t.bits {
+        return false;
+    }
+    return (r.kind == Kind.BITS) or (t.kind == Kind.BITS) or (r.kind == t.kind);
+}
+
+// The slot of register s, which an instruction uses as a t.
+fn register(p: *mut Parser, sc: *Scope, s: []u8, t: Type) ParseError!i32 {
+    let u32_ = Type.{ kind: Kind.UNSIGNED, bits: 32 };
+    if strs.eq(s, "%tid.x") or strs.eq(s, "%ctaid.x") or strs.eq(s, "%ntid.x") {
+        if not fits(u32_, t) {
+            return bad(p, "a register of another type");
+        }
+        if s[1] == 't' {
+            return 0;
+        }
+        if s[1] == 'c' {
+            return 1;
+        }
+        return 2;
+    }
+    let mut k = s.len;
+    while (k > 0) and (s[k - 1] >= '0') and (s[k - 1] <= '9') {
+        k -= 1;
+    }
+    for r in sc.regs.items() {
+        if strs.eq(r.prefix, s[0..k]) {
+            let mut n: usize = 0;
+            if k < s.len {
+                n = @int_cast(usize, number(s[k..]) ?? 0);
+            }
+            if n >= r.n {
+                return bad(p, "a register that is not declared");
+            }
+            if (t.bits != 0) and not fits(r.type_, t) {
+                return bad(p, "a register of another type");
+            }
+            return @int_cast(i32, r.base + n);
+        }
+    }
+    return bad(p, "a register that is not declared");
+}
+
+fn operand(p: *mut Parser, sc: *Scope, g: *Program, t: Type) ParseError!Arg {
+    let s = p.tok;
+    if s.len == 0 {
+        return bad(p, "an operand is missing");
+    }
+    let mut r = NOTHING;
+    if s[0] == '%' {
+        r.slot = register(p, sc, s, t)!;
+    } else {
+        match number(s) {
+            .some(x) => {
+                r.imm = x;
+                if t.bits == 32 {
+                    r.imm = x & 0xFFFF_FFFF;
+                }
+            }
+            .none => {
+                match find(sc.names.items(), s) {
+                    .some(k) => { r.slot = @int_cast(i32, k); }
+                    .none    => { r.imm = find(g.globals.items(), s) ?? return bad(p, "a name that is not declared"); }
+                }
+            }
+        }
+    }
+    bump(p);
+    return r;
+}
+
+// [base + offset]: the base, and the offset (in b).
+fn address(p: *mut Parser, sc: *Scope, g: *Program, i: *mut Ins) ParseError!void {
+    expect(p, "[")!;
+    i.a = operand(p, sc, g, Type.{ kind: Kind.BITS, bits: 64 })!;
+    if eat(p, "+") {
+        i.b = operand(p, sc, g, Type.{ kind: Kind.BITS, bits: 64 })!;
+    }
+    expect(p, "]")!;
+}
+
+fn piece(s: *mut []u8) []u8 {
+    let mut k: usize = 0;
+    let whole = s.*;
+    while (k < whole.len) and (whole[k] != '.') {
+        k += 1;
+    }
+    s.* = whole[@min(k + 1, whole.len)..];
+    return whole[0..k];
+}
+
+fn op_of(s: []u8) ?Op {
+    let names = ["mov", "add", "sub", "div", "rem", "and", "or", "xor", "not", "shl", "shr", "min", "max", "abs", "neg",
+                 "fma", "sqrt", "setp", "selp", "cvt", "bfe", "clz", "popc", "brev", "ld", "st", "bra", "call", "ret",
+                 "exit"];
+    let ops = [Op.MOV, Op.ADD, Op.SUB, Op.DIV, Op.REM, Op.AND, Op.OR, Op.XOR, Op.NOT, Op.SHL, Op.SHR, Op.MIN, Op.MAX,
+               Op.ABS, Op.NEG, Op.FMA, Op.SQRT, Op.SETP, Op.SELP, Op.CVT, Op.BFE, Op.CLZ, Op.POPC, Op.BREV, Op.LD,
+               Op.ST, Op.BRA, Op.CALL, Op.RET, Op.EXIT];
+    for i in 0..names.len {
+        if strs.eq(names[i], s) {
+            return ops[i];
+        }
+    }
+    return .none;
+}
+
+fn rounding(s: []u8) u8 {
+    if strs.eq(s, "rn") or strs.eq(s, "rni") {
+        return NEAREST;
+    }
+    if strs.eq(s, "rmi") {
+        return DOWN;
+    }
+    if strs.eq(s, "rpi") {
+        return UP;
+    }
+    if strs.eq(s, "rzi") {
+        return ZERO;
+    }
+    return 0;
+}
+
+fn comparison(s: []u8) ?u8 {
+    let names = ["eq", "ne", "lt", "le", "gt", "ge", "neu", "nan"];
+    for i in 0..names.len {
+        if strs.eq(names[i], s) {
+            return @truncate(u8, i);
+        }
+    }
+    return .none;
+}
+
+fn new_ins(op: Op) Ins {
+    return Ins.{ op: op, how: 0, t: NO_TYPE, from: NO_TYPE, guard: -1, unless: false, d: -1, a: NOTHING, b: NOTHING,
+                 c: NOTHING, target: 0, args_at: 0, nargs: 0 };
+}
+
+fn instruction(p: *mut Parser, sc: *mut Scope, g: *mut Program) ParseError!void keeps *p in sc {
+    let mut guard: i32 = -1;
+    let mut unless = false;
+    let pred = Type.{ kind: Kind.PRED, bits: 1 };
+    let b32 = Type.{ kind: Kind.BITS, bits: 32 };
+    let b64 = Type.{ kind: Kind.BITS, bits: 64 };
+    if (p.tok.len > 1) and (p.tok[0] == '@') {
+        let mut s = p.tok[1..];
+        if s[0] == '!' {
+            unless = true;
+            s = s[1..];
+        }
+        guard = register(p, sc, s, pred)!;
+        bump(p);
+    }
+    let full = p.tok;
+    let mut rest = full;
+    let head = piece(&mut rest);
+    let mut i = new_ins(Op.MOV);
+    if strs.eq(full, "atom.global.min.u64") {
+        i = new_ins(Op.ATOM_MIN);
+        bump(p);
+        i.d = operand(p, sc, g, b64)!.slot;
+        expect(p, ",")!;
+        address(p, sc, g, &mut i)!;
+        expect(p, ",")!;
+        i.c = operand(p, sc, g, b64)!;
+        expect(p, ";")!;
+        g.code.push(i)!;
+        return;
+    }
+    if strs.eq(full, "cvta.global.u64") or strs.eq(full, "cvta.local.u64") {
+        // (every address is one of the process)
+        rest = "b64";
+    } else if strs.eq(head, "mul") {
+        let how = piece(&mut rest);
+        if strs.eq(how, "lo") {
+            i.op = Op.MUL_LO;
+        } else if strs.eq(how, "hi") {
+            i.op = Op.MUL_HI;
+        } else if strs.eq(how, "wide") {
+            i.op = Op.MUL_WIDE;
+        } else if strs.eq(how, "rn") {
+            i.op = Op.MUL_LO;
+            i.how = NEAREST;
+        } else {
+            return bad(p, "an instruction the emulator does not have");
+        }
+    } else {
+        i.op = op_of(head) ?? return bad(p, "an instruction the emulator does not have");
+    }
+    i.guard = guard;
+    i.unless = unless;
+    match i.op {
+        .BRA => {
+            bump(p);
+            sc.jumps.push(Name.{ text: p.tok, value: @as(u64, g.code.len()) })!;
+            bump(p);
+            expect(p, ";")!;
+            g.code.push(i)!;
+            return;
+        }
+        .RET, .EXIT => {
+            bump(p);
+            expect(p, ";")!;
+            g.code.push(i)!;
+            return;
+        }
+        .CALL => {
+            bump(p);
+            if eat(p, "(") {
+                i.d = operand(p, sc, g, NO_TYPE)!.slot;
+                expect(p, ")")!;
+                expect(p, ",")!;
+            }
+            let mut found = false;
+            for k in 0..g.funcs.len() {
+                if strs.eq(g.funcs.items()[k].name, p.tok) {
+                    i.target = k;
+                    found = true;
+                }
+            }
+            if not found {
+                return bad(p, "a call of a function that is not declared");
+            }
+            bump(p);
+            expect(p, ",")!;
+            expect(p, "(")!;
+            i.args_at = g.args.len();
+            while not is(p, ")") {
+                g.args.push(operand(p, sc, g, NO_TYPE)!.slot)!;
+                i.nargs += 1;
+                if not eat(p, ",") {
+                    break;
+                }
+            }
+            expect(p, ")")!;
+            expect(p, ";")!;
+            let f = &g.funcs.items()[i.target];
+            if (f.nparams != i.nargs) or ((i.d >= 0) != (f.ret >= 0)) {
+                return bad(p, "a call that its function does not take");
+            }
+            g.code.push(i)!;
+            return;
+        }
+        else => {}
+    }
+    let mut param = false;
+    if (i.op == Op.LD) or (i.op == Op.ST) {
+        if (rest.len > 6) and strs.eq(rest[0..6], "param.") {
+            param = true;
+            _ = piece(&mut rest);
+        }
+    }
+    if i.op == Op.SETP {
+        i.how = comparison(piece(&mut rest)) ?? return bad(p, "an instruction the emulator does not have");
+    }
+    let mut ps = rest;
+    let r = rounding(piece(&mut ps));
+    if r != 0 {
+        i.how = r;
+        rest = ps;
+    }
+    i.t = type_of(piece(&mut rest)) ?? return bad(p, "an instruction the emulator does not have");
+    if i.op == Op.CVT {
+        i.from = type_of(piece(&mut rest)) ?? return bad(p, "an instruction the emulator does not have");
+    }
+    if rest.len != 0 {
+        return bad(p, "an instruction the emulator does not have");
+    }
+    // floating-point arithmetic must say how it rounds: PTX may change what does not
+    let rounds = (i.op == Op.ADD) or (i.op == Op.SUB) or (i.op == Op.MUL_LO) or (i.op == Op.DIV) or (i.op == Op.FMA) or
+                 (i.op == Op.SQRT);
+    if (i.op != Op.CVT) and ((i.how == NEAREST) != (rounds and (i.t.kind == Kind.FLOAT))) and (i.op != Op.SETP) {
+        return bad(p, "an instruction rounded wrongly");
+    }
+    bump(p);
+    // what each operand is
+    let mut dt = i.t;
+    let mut at_ = i.t;
+    let mut bt = i.t;
+    let mut ct = i.t;
+    let mut n: usize = 2;
+    match i.op {
+        .LD, .ST => {
+            if param {
+                // (a parameter is a register here)
+                i.op = Op.MOV;
+                if strs.eq(full[0..2], "ld") {
+                    i.d = register(p, sc, p.tok, i.t)!;
+                    bump(p);
+                    expect(p, ",")!;
+                    address(p, sc, g, &mut i)!;
+                } else {
+                    let mut to = i;
+                    address(p, sc, g, &mut to)!;
+                    i.d = to.a.slot;
+                    expect(p, ",")!;
+                    i.a = operand(p, sc, g, i.t)!;
+                }
+                i.b = NOTHING;
+                expect(p, ";")!;
+                g.code.push(i)!;
+                return;
+            }
+            // (a register may be wider than what is in memory)
+            let mut rt = i.t;
+            if i.t.kind != Kind.FLOAT {
+                rt = NO_TYPE;
+            }
+            if i.op == Op.LD {
+                i.d = register(p, sc, p.tok, rt)!;
+                bump(p);
+                expect(p, ",")!;
+                address(p, sc, g, &mut i)!;
+            } else {
+                address(p, sc, g, &mut i)!;
+                expect(p, ",")!;
+                i.c = operand(p, sc, g, rt)!;
+            }
+            expect(p, ";")!;
+            g.code.push(i)!;
+            return;
+        }
+        .MOV, .NOT, .ABS, .NEG, .SQRT, .BREV => { n = 1; }
+        .CLZ, .POPC => {
+            n = 1;
+            dt = b32;
+        }
+        .CVT => {
+            n = 1;
+            at_ = i.from;
+        }
+        .MUL_WIDE  => { dt = Type.{ kind: i.t.kind, bits: 64 }; }
+        .SHL, .SHR => { bt = b32; }
+        .SETP      => { dt = pred; }
+        .FMA       => { n = 3; }
+        .SELP => {
+            n = 3;
+            ct = pred;
+        }
+        .BFE => {
+            n = 3;
+            bt = b32;
+            ct = b32;
+        }
+        else => {}
+    }
+    i.d = register(p, sc, p.tok, dt)!;
+    bump(p);
+    expect(p, ",")!;
+    i.a = operand(p, sc, g, at_)!;
+    if n > 1 {
+        expect(p, ",")!;
+        i.b = operand(p, sc, g, bt)!;
+    }
+    if n > 2 {
+        expect(p, ",")!;
+        i.c = operand(p, sc, g, ct)!;
+    }
+    expect(p, ";")!;
+    g.code.push(i)!;
+}
+
+// .param .b64 name: a register here.
+fn parameter(p: *mut Parser, sc: *mut Scope) ParseError!i32 keeps *p in sc {
+    expect(p, ".param")!;
+    _ = directive_type(p)!;
+    sc.names.push(Name.{ text: p.tok, value: @as(u64, sc.slots) })!;
+    bump(p);
+    sc.slots += 1;
+    return @int_cast(i32, sc.slots - 1);
+}
+
+fn function(p: *mut Parser, g: *mut Program) ParseError!void keeps *p in g {
+    let mut sc = Scope.init();
+    defer sc.deinit();
+    let mut f = Func.{ name: "", code: g.code.len(), slots: 0, params: 0, nparams: 0, ret: -1, frame: -1,
+                       frame_size: 0 };
+    if eat(p, "(") {
+        f.ret = parameter(p, &mut sc)!;
+        expect(p, ")")!;
+    }
+    f.name = p.tok;
+    bump(p);
+    expect(p, "(")!;
+    f.params = sc.slots;
+    while not is(p, ")") {
+        _ = parameter(p, &mut sc)!;
+        f.nparams += 1;
+        if not eat(p, ",") {
+            break;
+        }
+    }
+    expect(p, ")")!;
+    expect(p, "{")!;
+    let mut depth: usize = 1;
+    while depth > 0 {
+        if p.tok.len == 0 {
+            return bad(p, "the text ends in a function");
+        }
+        if eat(p, "{") {
+            depth += 1;
+        } else if eat(p, "}") {
+            depth -= 1;
+        } else if is(p, ".param") {
+            _ = parameter(p, &mut sc)!;
+            expect(p, ";")!;
+        } else if eat(p, ".local") {
+            expect(p, ".align")!;
+            let al = count(p)!;
+            if al > 16 {
+                return bad(p, "a frame aligned to more than 16 bytes");
+            }
+            expect(p, ".b8")!;
+            f.frame = @int_cast(i32, sc.slots);
+            sc.names.push(Name.{ text: p.tok, value: @as(u64, sc.slots) })!;
+            sc.slots += 1;
+            bump(p);
+            expect(p, "[")!;
+            f.frame_size = (count(p)! + 15) & ~@as(usize, 15);
+            expect(p, "]")!;
+            expect(p, ";")!;
+        } else if eat(p, ".reg") {
+            let t = directive_type(p)!;
+            let name = p.tok;
+            bump(p);
+            let mut n: usize = 1;
+            if eat(p, "<") {
+                n = count(p)!;
+                expect(p, ">")!;
+            }
+            expect(p, ";")!;
+            sc.regs.push(Regs.{ prefix: name, type_: t, base: sc.slots, n: n })!;
+            sc.slots += n;
+        } else if p.tok[0] == '$' {
+            sc.labels.push(Name.{ text: p.tok, value: @as(u64, g.code.len()) })!;
+            bump(p);
+            expect(p, ":")!;
+        } else {
+            instruction(p, &mut sc, g)!;
+        }
+    }
+    for j in sc.jumps.items() {
+        let to = find(sc.labels.items(), j.text) ?? return bad(p, "a label is missing");
+        g.code.items_mut()[@int_cast(usize, j.value)].target = @int_cast(usize, to);
+    }
+    // (nothing runs off the end)
+    g.code.push(new_ins(Op.EXIT))!;
+    f.slots = sc.slots;
+    g.funcs.push(f)!;
+}
+
+fn global(p: *mut Parser, g: *mut Program) ParseError!void keeps *p in g {
+    expect(p, ".align")!;
+    let al = count(p)!;
+    if al > 8 {
+        return bad(p, "a constant aligned to more than 8 bytes");
+    }
+    let t = directive_type(p)!;
+    let name = p.tok;
+    bump(p);
+    let mut n: usize = 1;
+    if eat(p, "[") {
+        n = count(p)!;
+        expect(p, "]")!;
+    }
+    let size = @as(usize, t.bits / 8);
+    g.data.push(mem.Buf.[u64].init(((n * size) + 7) / 8)!)!;
+    let k = g.data.len() - 1;
+    @mem_set(bytes_mut(g.data.items_mut()[k].items_mut()), 0);
+    let at_ = @as(u64, @int_from_ptr(g.data.items()[k].items().ptr));
+    if eat(p, "=") {
+        let list = eat(p, "{");
+        let mut i: usize = 0;
+        while not is(p, "}") and not is(p, ";") {
+            let mut x: u64 = 0;
+            if eat(p, "generic") {
+                expect(p, "(")!;
+                x = find(g.globals.items(), p.tok) ?? return bad(p, "a name that is not declared");
+                bump(p);
+                expect(p, ")")!;
+            } else {
+                x = number(p.tok) ?? return bad(p, "a number is missing");
+                bump(p);
+            }
+            if i >= n {
+                return bad(p, "a constant with too many elements");
+            }
+            write(bytes_mut(g.data.items_mut()[k].items_mut())[i * size..(i + 1) * size], x);
+            i += 1;
+            if not eat(p, ",") {
+                break;
+            }
+        }
+        if list {
+            expect(p, "}")!;
+        }
+    }
+    expect(p, ";")!;
+    if strs.eq(name, "axiom_trap") {
+        g.trapped = at_;
+    }
+    g.globals.push(Name.{ text: name, value: at_ })!;
+}
+
+fn bytes_mut(s: []mut u64) []mut u8 {
+    return unsafe(@slice_from_ptr(@ptr_cast(*mut u8, s.ptr), s.len * 8));
+}
+
+fn write(d: []mut u8, x: u64) void {
+    for i in 0..d.len {
+        d[i] = @truncate(u8, x >> @int_cast(u32, i * 8));
+    }
+}
+
+fn read(d: []u8) u64 {
+    let mut x: u64 = 0;
+    for i in 0..d.len {
+        x = x | (@as(u64, d[i]) << @int_cast(u32, i * 8));
+    }
+    return x;
+}
+
+fn parse(text: []u8, g: *mut Program) ParseError!void keeps text in g {
+    let mut p = Parser.{ s: text, at: 0, tok: "" };
+    bump(&mut p);
+    while p.tok.len > 0 {
+        if eat(&mut p, ".version") or eat(&mut p, ".target") or eat(&mut p, ".address_size") {
+            bump(&mut p);
+            continue;
+        }
+        _ = eat(&mut p, ".visible");
+        if eat(&mut p, ".global") {
+            global(&mut p, g)!;
+        } else if eat(&mut p, ".entry") or eat(&mut p, ".func") {
+            function(&mut p, g)!;
+        } else {
+            return bad(&p, "unexpected text");
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The device
+// -----------------------------------------------------------------------------
+struct Range {
+    lo: u64,
+    hi: u64,
+    writable: bool,
+}
+
+nocopy struct Device {
+    blocks: vec.Vec.[mem.Buf.[u64]],
+    ranges: vec.Vec.[Range],  // what a kernel may touch: the blocks', in their order
+}
+
+/// An emulated GPU, or null if there is no memory for one; close gives it back.
+pub fn create() ?*mut drv.Driver {
+    let d = mem.create(Device.{ blocks: vec.Vec.[mem.Buf.[u64]].init(),
+                                ranges: vec.Vec.[Range].init() }) catch return .none;
+    // (the driver's functions get the device back by this pointer: close frees both)
+    let state = unsafe(@ptr_cast(*mut void, d));
+    return mem.create(drv.Driver.{ state: state, alloc: alloc, free: free, upload: upload, download: download,
+                                   launch: launch, close: close }) catch {
+        unsafe(mem.destroy(d));
+        return .none;
+    };
+}
+
+fn device(state: *mut void) *mut Device from state {
+    return unsafe(@ptr_cast(*mut Device, state));
+}
+
+fn close(d: *mut drv.Driver) void {
+    let v = device(d.state);
+    for i in 0..v.blocks.len() {
+        v.blocks.items_mut()[i].deinit();
+    }
+    v.blocks.deinit();
+    v.ranges.deinit();
+    unsafe(mem.destroy(v));
+    unsafe(mem.destroy(d));
+}
+
+fn alloc(state: *mut void, n: usize) drv.DriverError!u64 {
+    let d = device(state);
+    let mut b = mem.Buf.[u64].init((@max(n, 1) + 7) / 8)!;
+    let at_ = @as(u64, @int_from_ptr(b.items().ptr));
+    @mem_set(bytes_mut(b.items_mut()), 0xA5);
+    d.ranges.push(Range.{ lo: at_, hi: at_ + @as(u64, n), writable: true }) catch |e| {
+        b.deinit();
+        return e;
+    };
+    d.blocks.push(b) catch |e| {
+        _ = d.ranges.pop();
+        return e;
+    };
+    return at_;
+}
+
+fn free(state: *mut void, p: u64) void {
+    let d = device(state);
+    for i in 0..d.ranges.len() {
+        if d.ranges.items()[i].lo == p {
+            let mut b = d.blocks.swap_remove(i);
+            _ = d.ranges.swap_remove(i);
+            b.deinit();
+            return;
+        }
+    }
+}
+
+// The device's bytes from p on, if a kernel may touch (and write) them.
+fn inside(rs: []Range, p: u64, n: u64, writing: bool) bool {
+    for r in rs {
+        if (p >= r.lo) and (p <= r.hi) and ((r.hi - p) >= n) {
+            return r.writable or not writing;
+        }
+    }
+    return false;
+}
+
+fn upload(state: *mut void, to: u64, s: []u8) drv.DriverError!void {
+    if not inside(device(state).ranges.items(), to, @as(u64, s.len), true) {
+        return error.Failed;
+    }
+    @mem_copy(unsafe(@slice_from_ptr(@ptr_from_int(*mut u8, @int_cast(usize, to)), s.len)), s);
+}
+
+fn download(state: *mut void, to: []mut u8, from_: u64) drv.DriverError!void {
+    if not inside(device(state).ranges.items(), from_, @as(u64, to.len), false) {
+        return error.Failed;
+    }
+    @mem_copy(to, unsafe(@slice_from_ptr(@ptr_from_int(*u8, @int_cast(usize, from_)), to.len)));
+}
+
+// -----------------------------------------------------------------------------
+// Running
+// -----------------------------------------------------------------------------
+error Fault { Fault }
+
+fn launch(state: *mut void, text: []u8, args: []u64, blocks: usize) drv.DriverError!u64 {
+    let d = device(state);
+    let mut g = Program.init();
+    defer g.deinit();
+    parse(text, &mut g) catch |e| {
+        if e == error.OutOfMemory {
+            return error.OutOfMemory;
+        }
+        return error.Failed;
+    };
+    let mut entry = g.funcs.len();
+    for k in 0..g.funcs.len() {
+        if strs.eq(g.funcs.items()[k].name, "axiom_kernel") {
+            entry = k;
+        }
+    }
+    if (entry == g.funcs.len()) or (g.trapped == 0) or (g.funcs.items()[entry].nparams != args.len) {
+        fmt.eprint("std/par emulator: the kernel's entry is missing, or takes other arguments{}\n",
+                   [fmt.str("")]) catch {};
+        return error.Failed;
+    }
+    let mut slots = mem.Buf.[u64].init(SLOTS)!;
+    defer slots.deinit();
+    let mut frames = mem.Buf.[u64].init((FRAMES / 8) + 2)!;
+    defer frames.deinit();
+    let mut rs = vec.Vec.[Range].init();
+    defer rs.deinit();
+    // (frames aligned to 16 bytes)
+    let base = (@as(u64, @int_from_ptr(frames.items().ptr)) + 15) & ~@as(u64, 15);
+    rs.push(Range.{ lo: base, hi: base + @as(u64, FRAMES), writable: true })!;
+    rs.extend(d.ranges.items())!;
+    for i in 0..g.data.len() {
+        let b = g.data.items()[i].items();
+        let lo = @as(u64, @int_from_ptr(b.ptr));
+        rs.push(Range.{ lo: lo, hi: lo + (@as(u64, b.len) * 8), writable: false })!;
+    }
+    let f = g.funcs.items()[entry];
+    for b in 0..blocks {
+        for t in 0..drv.BLOCK {
+            let s = slots.items_mut();
+            @mem_set(bytes_mut(s[0..f.slots]), 0xA5);
+            s[0] = @as(u64, t);
+            s[1] = @as(u64, b);
+            s[2] = @as(u64, drv.BLOCK);
+            for k in 0..args.len {
+                s[f.params + k] = args[k];
+            }
+            if f.frame >= 0 {
+                s[@int_cast(usize, f.frame)] = base;
+            }
+            thread(&g, &f, s, rs.items(), base) catch {
+                fmt.eprint("std/par emulator: in thread {}\n", [fmt.int((b * drv.BLOCK) + t)]) catch {};
+                return error.Failed;
+            };
+        }
+    }
+    return word(g.trapped, 8);
+}
+
+fn word(p: u64, n: u64) u64 {
+    let at_ = @int_cast(usize, p);
+    // (the caller has checked the address)
+    if n == 1 {
+        return @as(u64, unsafe(@ptr_from_int(*u8, at_)).*);
+    }
+    if n == 2 {
+        return @as(u64, unsafe(@ptr_from_int(*u16, at_)).*);
+    }
+    if n == 4 {
+        return @as(u64, unsafe(@ptr_from_int(*u32, at_)).*);
+    }
+    return unsafe(@ptr_from_int(*u64, at_)).*;
+}
+
+fn set_word(p: u64, n: u64, x: u64) void {
+    let at_ = @int_cast(usize, p);
+    if n == 1 {
+        unsafe(@ptr_from_int(*mut u8, at_)).* = @truncate(u8, x);
+    } else if n == 2 {
+        unsafe(@ptr_from_int(*mut u16, at_)).* = @truncate(u16, x);
+    } else if n == 4 {
+        unsafe(@ptr_from_int(*mut u32, at_)).* = @truncate(u32, x);
+    } else {
+        unsafe(@ptr_from_int(*mut u64, at_)).* = x;
+    }
+}
+
+struct Return {
+    pc: usize,
+    base: usize,
+    func: usize,
+    frame: u64,
+}
+
+// Runs one thread, from the start of f, whose registers are at the start of regs.
+fn thread(g: *Program, f: *Func, regs: []mut u64, rs: []Range, frames: u64) Fault!void {
+    let code = g.code.items();
+    let mut calls: [64]Return = [Return.{ pc: 0, base: 0, func: 0, frame: 0 }; 64];
+    let mut ncalls: usize = 0;
+    let mut base: usize = 0;
+    let mut frame = frames;
+    let mut slots = f.slots;
+    let mut frame_size = f.frame_size;
+    let mut func: usize = 0;
+    let mut pc = f.code;
+    let mut steps: usize = 0;
+    loop {
+        steps += 1;
+        if steps > 1_000_000_000 {
+            return fault("a thread that does not end");
+        }
+        let i = &code[pc];
+        pc += 1;
+        let r = regs[base..];
+        if (i.guard >= 0) and ((r[@int_cast(usize, i.guard)] != 0) == i.unless) {
+            continue;
+        }
+        match i.op {
+            .BRA  => { pc = i.target; }
+            .EXIT => { return; }
+            .RET => {
+                if ncalls == 0 {
+                    return;
+                }
+                ncalls -= 1;
+                let c = calls[ncalls];
+                let done = &g.funcs.items()[func];
+                let site = &code[c.pc - 1];
+                let mut x: u64 = 0;
+                if done.ret >= 0 {
+                    x = r[@int_cast(usize, done.ret)];
+                    regs[c.base + @int_cast(usize, site.d)] = x;
+                }
+                pc = c.pc;
+                base = c.base;
+                func = c.func;
+                frame = c.frame;
+                slots = g.funcs.items()[func].slots;
+                frame_size = g.funcs.items()[func].frame_size;
+                if ncalls == 0 {
+                    slots = f.slots;
+                    frame_size = f.frame_size;
+                }
+            }
+            .CALL => {
+                let to = &g.funcs.items()[i.target];
+                let nb = base + slots;
+                let nf = frame + @as(u64, frame_size);
+                if (ncalls == calls.len) or ((nb + to.slots) > regs.len) or
+                   ((nf - frames) + @as(u64, to.frame_size) > @as(u64, FRAMES)) {
+                    return fault("calls too deep");
+                }
+                @mem_set(bytes_mut(regs[nb..nb + to.slots]), 0xA5);
+                for k in 0..@as(usize, 3) {
+                    regs[nb + k] = r[k];
+                }
+                for k in 0..i.nargs {
+                    regs[nb + to.params + k] = r[@int_cast(usize, g.args.items()[i.args_at + k])];
+                }
+                if to.frame >= 0 {
+                    regs[nb + @int_cast(usize, to.frame)] = nf;
+                }
+                calls[ncalls] = Return.{ pc: pc, base: base, func: func, frame: frame };
+                ncalls += 1;
+                base = nb;
+                func = i.target;
+                frame = nf;
+                slots = to.slots;
+                frame_size = to.frame_size;
+                pc = to.code;
+            }
+            .LD, .ST => {
+                let p = get(r, i.a) +% get(r, i.b);
+                let n = @as(u64, i.t.bits / 8);
+                if (p % n) != 0 {
+                    return fault("an address that is not aligned");
+                }
+                if not inside(rs, p, n, i.op == Op.ST) {
+                    return fault("an address outside the device's memory");
+                }
+                if i.op == Op.LD {
+                    r[@int_cast(usize, i.d)] = word(p, n);
+                } else {
+                    set_word(p, n, get(r, i.c));
+                }
+            }
+            .ATOM_MIN => {
+                let p = get(r, i.a);
+                if p != g.trapped {
+                    return fault("an atomic operation on other memory");
+                }
+                let old = word(p, 8);
+                r[@int_cast(usize, i.d)] = old;
+                set_word(p, 8, @min(old, get(r, i.c)));
+            }
+            else => {
+                let x = get(r, i.a);
+                let y = get(r, i.b);
+                let z = get(r, i.c);
+                let v = compute(i, x, y, z)!;
+                r[@int_cast(usize, i.d)] = v;
+            }
+        }
+    }
+}
+
+fn fault(what: []u8) Fault {
+    fmt.eprint("std/par emulator: {}\n", [fmt.str(what)]) catch {};
+    return error.Fault;
+}
+
+fn get(r: []u64, a: Arg) u64 {
+    if a.slot < 0 {
+        return a.imm;
+    }
+    return r[@int_cast(usize, a.slot)];
+}
+
+// x's low bits, extended with their sign.
+fn signed(x: u64, bits: u8) i64 {
+    let k = 64 - @as(u32, bits);
+    return @bit_cast(i64, x << k) >> k;
+}
+
+fn low(x: u64, bits: u8) u64 {
+    if bits >= 64 {
+        return x;
+    }
+    return x & ((@as(u64, 1) << @as(u32, bits)) - 1);
+}
+
+fn f32_(x: u64) f32 {
+    return @bit_cast(f32, @truncate(u32, x));
+}
+
+fn f64_(x: u64) f64 {
+    return @bit_cast(f64, x);
+}
+
+fn of32(x: f32) u64 {
+    return @as(u64, @bit_cast(u32, x));
+}
+
+fn of64(x: f64) u64 {
+    return @bit_cast(u64, x);
+}
+
+// The value of an instruction that only computes.
+fn compute(i: *Ins, x: u64, y: u64, z: u64) Fault!u64 {
+    if i.op == Op.CVT {
+        return convert(i, x);
+    }
+    if i.op == Op.SETP {
+        return @as(u64, compare(i, x, y));
+    }
+    if i.op == Op.SELP {
+        if z != 0 {
+            return x;
+        }
+        return y;
+    }
+    if i.op == Op.MOV {
+        return x;
+    }
+    if i.t.kind == Kind.PRED {
+        match i.op {
+            .AND => { return x & y; }
+            .OR  => { return x | y; }
+            .XOR => { return x ^ y; }
+            .NOT => { return x ^ 1; }
+            else => { return fault("an instruction that has no such type"); }
+        }
+    }
+    if i.t.kind == Kind.FLOAT {
+        if i.t.bits == 32 {
+            return float32(i.op, f32_(x), f32_(y), f32_(z));
+        }
+        return float64(i.op, f64_(x), f64_(y), f64_(z));
+    }
+    let b = i.t.bits;
+    let is_signed = i.t.kind == Kind.SIGNED;
+    let sx = signed(x, b);
+    let sy = signed(y, b);
+    let mut v: u64 = 0;
+    match i.op {
+        .ADD    => { v = x +% y; }
+        .SUB    => { v = x -% y; }
+        .MUL_LO => { v = x *% y; }
+        .MUL_WIDE => {
+            if is_signed {
+                return @bit_cast(u64, sx *% sy);
+            }
+            return x *% y;
+        }
+        .MUL_HI => {
+            if b != 64 {
+                return fault("mul.hi of 32 bits");
+            }
+            if is_signed {
+                return @bit_cast(u64, @mul_high(sx, sy));
+            }
+            return @mul_high(x, y);
+        }
+        .DIV, .REM => {
+            // (PTX leaves these undefined: a kernel checks first)
+            if (y == 0) or (is_signed and (sy == -1) and (sx == signed(@as(u64, 1) << @as(u32, b - 1), b))) {
+                return fault("a division by zero, or that overflows");
+            }
+            if i.op == Op.DIV {
+                if is_signed {
+                    v = @bit_cast(u64, sx / sy);
+                } else {
+                    v = x / y;
+                }
+            } else if is_signed {
+                v = @bit_cast(u64, sx % sy);
+            } else {
+                v = x % y;
+            }
+        }
+        .AND => { v = x & y; }
+        .OR  => { v = x | y; }
+        .XOR => { v = x ^ y; }
+        .NOT => { v = ~x; }
+        .SHL => {
+            if y < @as(u64, b) {
+                v = x << @truncate(u32, y);
+            }
+        }
+        .SHR => {
+            let k = @truncate(u32, @min(y, 63));
+            if is_signed {
+                v = @bit_cast(u64, sx >> k);
+            } else if y < @as(u64, b) {
+                v = x >> k;
+            }
+        }
+        .MIN => {
+            v = @min(x, y);
+            if is_signed {
+                v = @bit_cast(u64, @min(sx, sy));
+            }
+        }
+        .MAX => {
+            v = @max(x, y);
+            if is_signed {
+                v = @bit_cast(u64, @max(sx, sy));
+            }
+        }
+        .ABS => {
+            v = x;
+            if sx < 0 {
+                v = 0 -% x;
+            }
+        }
+        .NEG => { v = 0 -% x; }
+        .BFE => {
+            if not is_signed or (y != 0) or (z == 0) or (z > @as(u64, b)) {
+                return fault("bfe of other bits");
+            }
+            v = @bit_cast(u64, signed(x, @truncate(u8, z)));
+        }
+        .CLZ  => { v = @as(u64, @clz(x)) - (64 - @as(u64, b)); }
+        .POPC => { v = @as(u64, @popcount(x)); }
+        .BREV => {
+            for k in 0..@as(u32, b) {
+                v = v | (((x >> k) & 1) << (@as(u32, b) - 1 - k));
+            }
+        }
+        else => { return fault("an instruction that has no such type"); }
+    }
+    return low(v, b);
+}
+
+fn float32(op: Op, x: f32, y: f32, z: f32) Fault!u64 {
+    match op {
+        .ADD    => { return of32(x + y); }
+        .SUB    => { return of32(x - y); }
+        .MUL_LO => { return of32(x * y); }
+        .DIV    => { return of32(x / y); }
+        .FMA    => { return of32(@fma(x, y, z)); }
+        .SQRT   => { return of32(@sqrt(x)); }
+        .ABS    => { return of32(@abs(x)); }
+        .NEG    => { return of32(-x); }
+        else    => { return fault("an instruction that has no such type"); }
+    }
+}
+
+fn float64(op: Op, x: f64, y: f64, z: f64) Fault!u64 {
+    match op {
+        .ADD    => { return of64(x + y); }
+        .SUB    => { return of64(x - y); }
+        .MUL_LO => { return of64(x * y); }
+        .DIV    => { return of64(x / y); }
+        .FMA    => { return of64(@fma(x, y, z)); }
+        .SQRT   => { return of64(@sqrt(x)); }
+        .ABS    => { return of64(@abs(x)); }
+        .NEG    => { return of64(-x); }
+        else    => { return fault("an instruction that has no such type"); }
+    }
+}
+
+fn compare(i: *Ins, x: u64, y: u64) bool {
+    if i.t.kind == Kind.FLOAT {
+        let mut a = f64_(x);
+        let mut b = f64_(y);
+        if i.t.bits == 32 {
+            a = @as(f64, f32_(x));
+            b = @as(f64, f32_(y));
+        }
+        match i.how {
+            0    => { return a == b; }
+            1    => { return (a < b) or (a > b); }
+            2    => { return a < b; }
+            3    => { return a <= b; }
+            4    => { return a > b; }
+            5    => { return a >= b; }
+            6    => { return a != b; }
+            else => { return (a != a) or (b != b); }
+        }
+    }
+    if i.t.kind == Kind.SIGNED {
+        return order(signed(x, i.t.bits), signed(y, i.t.bits), i.how);
+    }
+    return order(x, y, i.how);
+}
+
+fn order[T: Int](a: T, b: T, how: u8) bool {
+    match how {
+        0    => { return a == b; }
+        1    => { return a != b; }
+        2    => { return a < b; }
+        3    => { return a <= b; }
+        4    => { return a > b; }
+        else => { return a >= b; }
+    }
+}
+
+fn convert(i: *Ins, x: u64) Fault!u64 {
+    let from_float = i.from.kind == Kind.FLOAT;
+    let to_float = i.t.kind == Kind.FLOAT;
+    if not from_float and not to_float {
+        if i.from.kind == Kind.SIGNED {
+            return low(@bit_cast(u64, signed(x, i.from.bits)), i.t.bits);
+        }
+        return low(x, i.t.bits);
+    }
+    if not from_float {
+        if i.how != NEAREST {
+            return fault("a conversion that does not say how it rounds");
+        }
+        if i.from.kind == Kind.SIGNED {
+            let s = signed(x, i.from.bits);
+            if i.t.bits == 32 {
+                return of32(@float_from_int(f32, s));
+            }
+            return of64(@float_from_int(f64, s));
+        }
+        if i.t.bits == 32 {
+            return of32(@float_from_int(f32, x));
+        }
+        return of64(@float_from_int(f64, x));
+    }
+    let mut v = f64_(x);
+    if i.from.bits == 32 {
+        v = @as(f64, f32_(x));
+    }
+    if to_float and (i.t.bits != i.from.bits) {
+        if i.t.bits == 64 {
+            return of64(v);
+        }
+        if i.how != NEAREST {
+            return fault("a conversion that does not say how it rounds");
+        }
+        return of32(@float_cast(f32, v));
+    }
+    match i.how {
+        1    => { v = @nearest(v); }
+        2    => { v = @floor(v); }
+        3    => { v = @ceil(v); }
+        4    => { v = @trunc(v); }
+        else => { return fault("a conversion that does not say how it rounds"); }
+    }
+    if to_float {
+        if i.t.bits == 32 {
+            return of32(@float_cast(f32, v));
+        }
+        return of64(v);
+    }
+    if v != v {
+        // (PTX: 0, or for 64 bits only the top one)
+        if (i.t.bits == 64) or (i.from.bits == 64) {
+            return @as(u64, 1) << @as(u32, i.t.bits - 1);
+        }
+        return 0;
+    }
+    if i.t.kind == Kind.SIGNED {
+        if i.t.bits == 32 {
+            return low(@bit_cast(u64, @as(i64, @int_from_float(i32, v))), 32);
+        }
+        return @bit_cast(u64, @int_from_float(i64, v));
+    }
+    if i.t.bits == 32 {
+        return @as(u64, @int_from_float(u32, v));
+    }
+    return @int_from_float(u64, v);
+}

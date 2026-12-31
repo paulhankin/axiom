@@ -1,0 +1,1453 @@
+// =============================================================================
+// ptx.ax - a kernel's IR as PTX, the text NVIDIA's driver compiles (spec §12.11).
+//
+// One module per kernel: the entry `axiom_kernel`, the functions it calls that
+// were not inlined, and the constants they read. PTX has as many registers as a
+// program likes and any branches, so every IR value gets a register of its own
+// and the driver's compiler allocates the real ones.
+//
+// Registers: %p is a truth value (i1), %r 32 bits, %rd 64 bits (pointers too), %f
+// and %fd floating point. An integer narrower than 32 bits is in a %r, extended
+// with zeros; operations that could set the bits above it clear them again.
+//
+// Floating-point operations say how they round (.rn): PTX joins a multiplication
+// and an addition that do not into one operation, whose results would differ from
+// the processor's.
+//
+// A trap (IR calls of TRAP_FN) writes the thread's index to `axiom_trap`, if no
+// lower one is there, and ends the thread. The library then runs that element on
+// the processor, where it traps with its message (std/par.ax).
+// =============================================================================
+import "bin.ax" as bn;
+import "ir.ax" as ir;
+import "isel.ax" as isel;
+import "util.ax" as u;
+
+/// The kernel's entry, and the variable with the lowest thread that trapped.
+pub let ENTRY: []u8 = "axiom_kernel";
+let TRAPPED: []u8 = "axiom_trap";
+
+/// What codegen.ax calls for the thread's index, and to trap.
+pub let INDEX_FN: []u8 = "axiom.kernel_index";
+pub let TRAP_FN: []u8 = "axiom.kernel_trap";
+
+threadlocal let mut O: u.Buf = u.Buf.{ b: u.List.[u8].{ data: unsafe(@ptr_from_int(*mut u8, 0)), len: 0, cap: 0 } };
+// The registers used of each class in this function, and its other names.
+threadlocal let mut g_regs: [5]i32 = [0; 5];
+threadlocal let mut g_labels: i32 = 0;
+threadlocal let mut g_calls: i32 = 0;
+threadlocal let mut g_failed: bool = false;
+
+const PRED: usize = 0;
+const R32: usize = 1;
+const R64: usize = 2;
+const F32: usize = 3;
+const F64: usize = 4;
+
+fn fail(what: []u8) void {
+    if not g_failed {
+        u.eprint(u.f1("axiom: internal error: a kernel cannot have %s\n", what));
+    }
+    g_failed = true;
+}
+
+fn pick_class(c: bool, a: usize, b: usize) usize {
+    if c {
+        return a;
+    }
+    return b;
+}
+
+fn class_of(t: *ir.Ty) usize {
+    match t.kind {
+        .PTR   => { return R64; }
+        .FLOAT => { return pick_class(t.bits == 32, F32, F64); }
+        .INT => {
+            if t.bits == 1 {
+                return PRED;
+            }
+            if t.bits <= 32 {
+                return R32;
+            }
+            if t.bits == 64 {
+                return R64;
+            }
+        }
+        else => {}
+    }
+    fail(u.f1("a value of type %s", ir.ty_str(t)));
+    return R64;
+}
+
+let PREFIX: [5][]u8 = ["%p", "%r", "%rd", "%f", "%fd"];
+let DECL: [5][]u8 = [".pred", ".b32", ".b64", ".f32", ".f64"];
+let BTYPE: [5][]u8 = ["pred", "b32", "b64", "f32", "f64"];
+
+fn reg(c: usize, k: i32) []u8 {
+    return u.cat2(PREFIX[c], u.idec(k));
+}
+
+fn new_reg(c: usize) []u8 {
+    g_regs[c] += 1;
+    return reg(c, g_regs[c] - 1);
+}
+
+fn new_label() []u8 {
+    g_labels += 1;
+    return u.f1("$T%s", u.idec(g_labels - 1));
+}
+
+fn i0(s: []u8) void {
+    O.s("    ");
+    O.s(s);
+    O.s(";\n");
+}
+
+fn i1(op: []u8, a: []u8) void {
+    i0(u.f2("%s %s", op, a));
+}
+
+fn i2(op: []u8, a: []u8, b: []u8) void {
+    i0(u.f3("%s %s, %s", op, a, b));
+}
+
+fn i3(op: []u8, a: []u8, b: []u8, c: []u8) void {
+    i0(u.f4("%s %s, %s, %s", op, a, b, c));
+}
+
+fn i4(op: []u8, a: []u8, b: []u8, c: []u8, d: []u8) void {
+    i0(u.f5("%s %s, %s, %s, %s", op, a, b, c, d));
+}
+
+fn label(l: []u8) void {
+    O.s(l);
+    O.s(":\n");
+}
+
+fn mov(c: usize, d: []u8, s: []u8) void {
+    i2(u.cat2("mov.", BTYPE[c]), d, s);
+}
+
+fn hex(x: u64, digits: u32) []u8 {
+    let mut b = u.Buf.init();
+    for i in 0..digits {
+        b.c("0123456789ABCDEF"[@int_cast(usize, (x >> ((digits - 1 - i) * 4)) & 15)]);
+    }
+    return b.done();
+}
+
+fn global_name(g: *ir.Global) []u8 {
+    return u.f1("axg%s", u.idec(g.id));
+}
+
+fn func_name(f: *ir.Func) []u8 {
+    return u.f1("axf%s", u.idec(f.id));
+}
+
+fn dst(v: *mut ir.Value) []u8 {
+    return reg(class_of(v.ty), v.loc);
+}
+
+// The operand v: its register, or a constant.
+fn val(v: *mut ir.Value) []u8 {
+    let c = class_of(v.ty);
+    match v.kind {
+        .INST, .PARAM => { return reg(c, v.loc); }
+        .CINT         => { return int_text(v.cv, v.ty.bits); }
+        .CFP          => { return float_text(ir.fv_of(v), v.ty.bits); }
+        .ZERO, .UNDEF => {
+            if c >= F32 {
+                return float_text(0.0, v.ty.bits);
+            }
+            return int_text(0, v.ty.bits);
+        }
+        .GLOBAL => {
+            let r = new_reg(R64);
+            i2("mov.b64", r, global_name(ir.gv_of(v)));
+            i2("cvta.global.u64", r, r);
+            return r;
+        }
+        // (kernels call no function values: one is only passed on)
+        .FUNC => { return "0"; }
+        else => {}
+    }
+    fail("an aggregate constant");
+    return "0";
+}
+
+fn int_text(x: u64, bits: i32) []u8 {
+    if bits == 1 {
+        // (truth values are only in registers)
+        let r = new_reg(PRED);
+        i2("mov.pred", r, u.pick((x & 1) != 0, "1", "0"));
+        return r;
+    }
+    if bits == 64 {
+        return u.dec(@bit_cast(i64, x));
+    }
+    if bits == 32 {
+        return u.dec(@as(i64, @bit_cast(i32, @truncate(u32, x))));
+    }
+    return u.udec(x & ir.mask_bits(bits));
+}
+
+fn float_text(x: f64, bits: i32) []u8 {
+    if bits == 32 {
+        return u.cat2("0f", hex(@as(u64, ir.f32_bits(x)), 8));
+    }
+    return u.cat2("0d", hex(@bit_cast(u64, x), 16));
+}
+
+// v in a register: an instruction may take a constant only as its last operand.
+fn in_reg(v: *mut ir.Value) []u8 {
+    let s = val(v);
+    if (v.kind == ir.V_INST) or (v.kind == ir.V_PARAM) or (v.kind == ir.V_GLOBAL) or (class_of(v.ty) == PRED) {
+        return s;
+    }
+    let c = class_of(v.ty);
+    let r = new_reg(c);
+    mov(c, r, s);
+    return r;
+}
+
+// v, an integer, in a register of 32 bits or more: extended with its sign if sg.
+fn wide(v: *mut ir.Value, sg: bool) []u8 {
+    if v.ty.kind == ir.T_INT and v.ty.bits == 1 {
+        let r = new_reg(R32);
+        i4("selp.b32", r, u.pick(sg, "-1", "1"), "0", val(v));
+        return r;
+    }
+    if sg and (v.ty.kind == ir.T_INT) and (v.ty.bits < 32) {
+        if v.kind == ir.V_CINT {
+            let sh = @int_cast(u32, 64 - v.ty.bits);
+            return u.dec(@bit_cast(i64, v.cv << sh) >> sh);
+        }
+        let r = new_reg(R32);
+        i4("bfe.s32", r, in_reg(v), "0", u.idec(v.ty.bits));
+        return r;
+    }
+    return val(v);
+}
+
+fn wide_reg(v: *mut ir.Value, sg: bool) []u8 {
+    let s = wide(v, sg);
+    if s[0] == '%' {
+        return s;
+    }
+    let c = class_of(v.ty);
+    let r = new_reg(c);
+    mov(c, r, s);
+    return r;
+}
+
+fn width_of(t: *ir.Ty) []u8 {
+    return u.pick((t.kind == ir.T_PTR) or (t.bits == 64), "64", "32");
+}
+
+// Clears the bits of d above those of its type.
+fn trim(t: *ir.Ty, d: []u8) void {
+    if (t.kind == ir.T_INT) and (t.bits < 32) {
+        i3("and.b32", d, d, u.udec(ir.mask_bits(t.bits)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+// ---------------------------------------------------------------------------
+// An address as an operand: a register and a constant.
+struct Addr {
+    base: []u8,
+    off: i64,
+}
+
+fn addr(p: *mut ir.Value) Addr {
+    if ir.is_op(p, ir.OP_PTRADD) and (p.b.kind == ir.V_CINT) {
+        let k = @bit_cast(i64, p.b.cv);
+        if (k > -0x4000_0000) and (k < 0x4000_0000) {
+            let a = addr(p.a);
+            if (a.off > -0x3000_0000) and (a.off < 0x3000_0000) {
+                return Addr.{ base: a.base, off: a.off + k };
+            }
+        }
+    }
+    return Addr.{ base: in_reg(p), off: 0 };
+}
+
+fn at(a: Addr, k: u64) []u8 {
+    return u.f2("[%s+%s]", a.base, u.dec(a.off + @int_cast(i64, k)));
+}
+
+// The bytes a value of type t takes, and how many of them one access may have.
+fn unit(t: *ir.Ty, al: u32) u64 {
+    if (al == 0) or (@as(u64, al) >= t.size) {
+        return t.size;
+    }
+    return @as(u64, al);
+}
+
+fn load(v: *mut ir.Value) void {
+    let a = addr(v.a);
+    let t = v.ty;
+    let d = dst(v);
+    let c = class_of(t);
+    if (v.flags & ir.F_ATOMIC) != 0 {
+        fail("an atomic operation");
+    }
+    if c == PRED {
+        let r = new_reg(R32);
+        i2("ld.u8", r, at(a, 0));
+        i3("setp.ne.b32", d, r, "0");
+        return;
+    }
+    let n = unit(t, v.align);
+    if n == t.size {
+        if c >= F32 {
+            i2(u.cat2("ld.", BTYPE[c]), d, at(a, 0));
+        } else {
+            i2(u.cat2("ld.u", u.udec(n * 8)), d, at(a, 0));
+        }
+        return;
+    }
+    // (an address less aligned than PTX accepts: in parts)
+    let w = u.pick(t.size == 8, "64", "32");
+    let ic = pick_class(t.size == 8, R64, R32);
+    let mut acc: []u8 = "";
+    let mut k: u64 = 0;
+    while k < t.size {
+        let mut r = new_reg(ic);
+        i2(u.cat2("ld.u", u.udec(n * 8)), r, at(a, k));
+        if k > 0 {
+            i3(u.cat2("shl.b", w), r, r, u.udec(k * 8));
+            i3(u.cat2("or.b", w), r, r, acc);
+        }
+        acc = r;
+        k += n;
+    }
+    mov(ic, d, acc);
+}
+
+fn store(v: *mut ir.Value) void {
+    let a = addr(v.b);
+    let t = v.a.ty;
+    let c = class_of(t);
+    if (v.flags & ir.F_ATOMIC) != 0 {
+        fail("an atomic operation");
+    }
+    if c == PRED {
+        i2("st.u8", at(a, 0), wide(v.a, false));
+        return;
+    }
+    let n = unit(t, v.align);
+    let s = in_reg(v.a);
+    if n == t.size {
+        if c >= F32 {
+            i2(u.cat2("st.", BTYPE[c]), at(a, 0), s);
+        } else {
+            i2(u.cat2("st.u", u.udec(n * 8)), at(a, 0), s);
+        }
+        return;
+    }
+    let w = u.pick(t.size == 8, "64", "32");
+    let ic = pick_class(t.size == 8, R64, R32);
+    let mut x = s;
+    if c >= F32 {
+        x = new_reg(ic);
+        mov(ic, x, s);
+    }
+    let mut k: u64 = 0;
+    while k < t.size {
+        let r = new_reg(ic);
+        i3(u.cat2("shr.u", w), r, x, u.udec(k * 8));
+        i2(u.cat2("st.u", u.udec(n * 8)), at(a, k), r);
+        k += n;
+    }
+}
+
+// The largest power of two, up to 8, that is known to divide the address p.
+fn known_align(p: *mut ir.Value) u64 {
+    if ir.is_op(p, ir.OP_ALLOCA) {
+        return @min(@max(@as(u64, p.align), ir.aty_of(p).align), 8);
+    }
+    if p.kind == ir.V_GLOBAL {
+        return @min(@max(ir.gv_of(p).align, 1), 8);
+    }
+    if ir.is_op(p, ir.OP_PTRADD) and (p.b.kind == ir.V_CINT) {
+        let mut a = known_align(p.a);
+        while (p.b.cv % a) != 0 {
+            a = a / 2;
+        }
+        return a;
+    }
+    return 1;
+}
+
+fn memop(v: *mut ir.Value) void {
+    let set = v.op == ir.OP_MEMSET;
+    let move_ = v.op == ir.OP_MEMMOVE;
+    let mut al = known_align(v.a);
+    if not set {
+        al = @min(al, known_align(v.b));
+    }
+    if (v.c.kind == ir.V_CINT) and (v.c.cv <= 64) {
+        // a few bytes: all loaded, then stored (as a move needs)
+        let n = v.c.cv;
+        let d = addr(v.a);
+        let mut s = d;
+        let mut fill: []u8 = "";
+        if not set {
+            s = addr(v.b);
+        } else {
+            let b = new_reg(R64);
+            i2("cvt.u64.u32", b, wide_reg(v.b, false));
+            fill = new_reg(R64);
+            i3("mul.lo.u64", fill, b, "72340172838076673");  // (0x0101010101010101)
+        }
+        let rs = u.newn.[[]u8](65);
+        for pass in @as(i32, 0)..2 {
+            let mut k: u64 = 0;
+            let mut j: usize = 0;
+            while k < n {
+                let mut w = al;
+                while (k + w) > n {
+                    w = w / 2;
+                }
+                let ty_ = u.udec(w * 8);
+                if pass == 0 {
+                    if set {
+                        rs[j] = fill;
+                    } else {
+                        rs[j] = new_reg(R64);
+                        i2(u.cat2("ld.u", ty_), rs[j], at(s, k));
+                    }
+                } else {
+                    i2(u.cat2("st.u", ty_), at(d, k), rs[j]);
+                }
+                j += 1;
+                k += w;
+            }
+        }
+        return;
+    }
+    // a loop, a byte at a time; from the end where a move's source comes first
+    let d = in_reg(v.a);
+    let n = in_reg(v.c);
+    let i = new_reg(R64);
+    let p = new_reg(PRED);
+    let q = new_reg(R64);
+    let done = new_label();
+    let mut s: []u8 = "";
+    let mut b: []u8 = "";
+    if set {
+        b = wide_reg(v.b, false);
+    } else {
+        s = in_reg(v.b);
+        b = new_reg(R32);
+    }
+    let up = new_label();
+    if move_ {
+        let down = new_label();
+        i3("setp.le.u64", p, d, s);
+        i0(u.f2("@%s bra %s", p, up));
+        i2("mov.b64", i, n);
+        label(down);
+        i3("setp.eq.b64", p, i, "0");
+        i0(u.f2("@%s bra %s", p, done));
+        i3("add.s64", i, i, "-1");
+        i3("add.s64", q, s, i);
+        i2("ld.u8", b, u.f1("[%s+0]", q));
+        i3("add.s64", q, d, i);
+        i2("st.u8", u.f1("[%s+0]", q), b);
+        i1("bra.uni", down);
+    }
+    label(up);
+    i2("mov.b64", i, "0");
+    let head = new_label();
+    label(head);
+    i3("setp.ge.u64", p, i, n);
+    i0(u.f2("@%s bra %s", p, done));
+    if not set {
+        i3("add.s64", q, s, i);
+        i2("ld.u8", b, u.f1("[%s+0]", q));
+    }
+    i3("add.s64", q, d, i);
+    i2("st.u8", u.f1("[%s+0]", q), b);
+    i3("add.s64", i, i, "1");
+    i1("bra.uni", head);
+    label(done);
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic
+// ---------------------------------------------------------------------------
+fn binary(v: *mut ir.Value) void {
+    let t = v.ty;
+    let d = dst(v);
+    if (t.kind == ir.T_INT) and (t.bits == 1) {
+        if (v.op == ir.OP_AND) or (v.op == ir.OP_MUL) {
+            i3("and.pred", d, val(v.a), val(v.b));
+        } else if v.op == ir.OP_OR {
+            i3("or.pred", d, val(v.a), val(v.b));
+        } else if (v.op == ir.OP_XOR) or (v.op == ir.OP_ADD) or (v.op == ir.OP_SUB) {
+            i3("xor.pred", d, val(v.a), val(v.b));
+        } else {
+            fail("this operation on truth values");
+        }
+        return;
+    }
+    let w = width_of(t);
+    if v.op == ir.OP_ADD {
+        i3(u.cat2("add.s", w), d, in_reg(v.a), val(v.b));
+    } else if v.op == ir.OP_SUB {
+        i3(u.cat2("sub.s", w), d, in_reg(v.a), val(v.b));
+    } else if v.op == ir.OP_MUL {
+        i3(u.cat2("mul.lo.s", w), d, in_reg(v.a), val(v.b));
+    } else if v.op == ir.OP_UDIV {
+        i3(u.cat2("div.u", w), d, in_reg(v.a), val(v.b));
+        return;
+    } else if v.op == ir.OP_UREM {
+        i3(u.cat2("rem.u", w), d, in_reg(v.a), val(v.b));
+        return;
+    } else if v.op == ir.OP_SDIV {
+        i3(u.cat2("div.s", w), d, wide_reg(v.a, true), wide(v.b, true));
+    } else if v.op == ir.OP_SREM {
+        i3(u.cat2("rem.s", w), d, wide_reg(v.a, true), wide(v.b, true));
+    } else if v.op == ir.OP_AND {
+        i3(u.cat2("and.b", w), d, in_reg(v.a), val(v.b));
+        return;
+    } else if v.op == ir.OP_OR {
+        i3(u.cat2("or.b", w), d, in_reg(v.a), val(v.b));
+        return;
+    } else if v.op == ir.OP_XOR {
+        i3(u.cat2("xor.b", w), d, in_reg(v.a), val(v.b));
+        return;
+    } else if v.op == ir.OP_SHL {
+        i3(u.cat2("shl.b", w), d, in_reg(v.a), amount(v.b));
+    } else if v.op == ir.OP_LSHR {
+        i3(u.cat2("shr.u", w), d, in_reg(v.a), amount(v.b));
+        return;
+    } else if v.op == ir.OP_ASHR {
+        i3(u.cat2("shr.s", w), d, wide_reg(v.a, true), amount(v.b));
+    } else {
+        fail("this operation");
+    }
+    trim(t, d);
+}
+
+// A shift's count, which PTX takes in 32 bits.
+fn amount(v: *mut ir.Value) []u8 {
+    if v.ty.bits != 64 {
+        return val(v);
+    }
+    if v.kind == ir.V_CINT {
+        return u.udec(v.cv);
+    }
+    let r = new_reg(R32);
+    i2("cvt.u32.u64", r, in_reg(v));
+    return r;
+}
+
+fn float_binary(v: *mut ir.Value) void {
+    let mut op: []u8 = "";
+    if v.op == ir.OP_FADD {
+        op = "add.rn.f";
+    } else if v.op == ir.OP_FSUB {
+        op = "sub.rn.f";
+    } else if v.op == ir.OP_FMUL {
+        op = "mul.rn.f";
+    } else if v.op == ir.OP_FDIV {
+        op = "div.rn.f";
+    } else {
+        fail("this operation on floating-point numbers");
+    }
+    i3(u.cat2(op, u.idec(v.ty.bits)), dst(v), in_reg(v.a), val(v.b));
+}
+
+fn icmp(v: *mut ir.Value) void {
+    let p = ir.pred_of(v);
+    let mut op: []u8 = "";
+    let mut sg = false;
+    match p {
+        .EQ  => { op = "eq"; }
+        .NE  => { op = "ne"; }
+        .UGT => { op = "gt"; }
+        .UGE => { op = "ge"; }
+        .ULT => { op = "lt"; }
+        .ULE => { op = "le"; }
+        .SGT => {
+            op = "gt";
+            sg = true;
+        }
+        .SGE => {
+            op = "ge";
+            sg = true;
+        }
+        .SLT => {
+            op = "lt";
+            sg = true;
+        }
+        .SLE => {
+            op = "le";
+            sg = true;
+        }
+        else => { fail("this comparison"); }
+    }
+    i3(u.f3("setp.%s.%s%s", op, u.pick(sg, "s", "u"), width_of(v.a.ty)), dst(v), wide_reg(v.a, sg), wide(v.b, sg));
+}
+
+fn fcmp(v: *mut ir.Value) void {
+    let mut op: []u8 = "";
+    match ir.pred_of(v) {
+        .OEQ => { op = "eq"; }
+        .OGT => { op = "gt"; }
+        .OGE => { op = "ge"; }
+        .OLT => { op = "lt"; }
+        .OLE => { op = "le"; }
+        .UNE => { op = "neu"; }
+        else => { fail("this comparison"); }
+    }
+    i3(u.f2("setp.%s.f%s", op, u.idec(v.a.ty.bits)), dst(v), in_reg(v.a), val(v.b));
+}
+
+fn select(c: usize, d: []u8, p: []u8, a: []u8, b: []u8) void {
+    if c != PRED {
+        i4(u.cat2("selp.", BTYPE[c]), d, a, b, p);
+        return;
+    }
+    let x = new_reg(PRED);
+    let y = new_reg(PRED);
+    let n = new_reg(PRED);
+    i3("and.pred", x, p, a);
+    i2("not.pred", n, p);
+    i3("and.pred", y, n, b);
+    i3("or.pred", d, x, y);
+}
+
+// An integer in a register of class from (its value extended to 32 bits) as one of type t.
+fn narrow(t: *ir.Ty, d: []u8, s: []u8, from: usize) void {
+    let mut x = s;
+    if from == R64 {
+        x = new_reg(R32);
+        i2("cvt.u32.u64", x, s);
+    }
+    if t.bits == 1 {
+        let r = new_reg(R32);
+        i3("and.b32", r, x, "1");
+        i3("setp.ne.b32", d, r, "0");
+    } else if t.bits < 32 {
+        i3("and.b32", d, x, u.udec(ir.mask_bits(t.bits)));
+    } else {
+        i2("mov.b32", d, x);
+    }
+}
+
+fn convert(v: *mut ir.Value) void {
+    let d = dst(v);
+    let t = v.ty;
+    let c = class_of(t);
+    let s = v.a;
+    let sc = class_of(s.ty);
+    if (v.op == ir.OP_ZEXT) or (v.op == ir.OP_SEXT) {
+        let sg = v.op == ir.OP_SEXT;
+        let x = wide_reg(s, sg);
+        if c == R64 {
+            i2(u.pick(sg, "cvt.s64.s32", "cvt.u64.u32"), d, x);
+        } else {
+            i2("mov.b32", d, x);
+            if sg {
+                trim(t, d);
+            }
+        }
+    } else if v.op == ir.OP_TRUNC {
+        narrow(t, d, in_reg(s), sc);
+    } else if (v.op == ir.OP_BITCAST) or (v.op == ir.OP_PTRTOINT) or (v.op == ir.OP_INTTOPTR) {
+        if c == sc {
+            mov(c, d, in_reg(s));
+        } else if (c == R64) and (sc == R32) {
+            i2("cvt.u64.u32", d, in_reg(s));
+        } else if (c <= R32) and (sc == R64) {
+            narrow(t, d, in_reg(s), sc);
+        } else {
+            mov(pick_class(t.size == 8, R64, R32), d, in_reg(s));
+        }
+    } else if v.op == ir.OP_FPEXT {
+        i2("cvt.f64.f32", d, in_reg(s));
+    } else if v.op == ir.OP_FPTRUNC {
+        i2("cvt.rn.f32.f64", d, in_reg(s));
+    } else if (v.op == ir.OP_SITOFP) or (v.op == ir.OP_UITOFP) {
+        let sg = v.op == ir.OP_SITOFP;
+        i2(u.f3("cvt.rn.f%s.%s%s", u.idec(t.bits), u.pick(sg, "s", "u"), width_of(s.ty)), d, wide_reg(s, sg));
+    } else {
+        float_to_int(v);
+    }
+}
+
+// Towards zero, to the nearest value the type has; 0 for a NaN (PTX gives some
+// NaNs another value).
+fn float_to_int(v: *mut ir.Value) void {
+    let sg = v.op == ir.OP_FPTOSI_SAT;
+    let t = v.ty;
+    let c = class_of(t);
+    let d = dst(v);
+    let fb = u.idec(v.a.ty.bits);
+    if c == PRED {
+        fail("this conversion");
+        return;
+    }
+    let x = in_reg(v.a);
+    let r = new_reg(c);
+    let w = width_of(t);
+    let su = u.pick(sg, "s", "u");
+    i2(u.f3("cvt.rzi.%s%s.f%s", su, w, fb), r, x);
+    if t.bits < 32 {
+        if sg {
+            let top = (@as(i64, 1) << @int_cast(u32, t.bits - 1)) - 1;
+            i3("min.s32", r, r, u.dec(top));
+            i3("max.s32", r, r, u.dec(-top - 1));
+        } else {
+            i3("min.u32", r, r, u.udec(ir.mask_bits(t.bits)));
+        }
+    }
+    let p = new_reg(PRED);
+    i3(u.cat2("setp.nan.f", fb), p, x, x);
+    i4(u.cat2("selp.b", w), d, "0", r, p);
+    trim(t, d);
+}
+
+// ---------------------------------------------------------------------------
+// Intrinsics
+// ---------------------------------------------------------------------------
+// IEEE's minimum and maximum: a NaN if either is one, and -0 less than +0.
+fn float_minmax(v: *mut ir.Value, is_min: bool) void {
+    let c = class_of(v.ty);
+    let fb = u.idec(v.ty.bits);
+    let ic = pick_class(c == F64, R64, R32);
+    let x = in_reg(v.xs.get(0));
+    let y = in_reg(v.xs.get(1));
+    // equal: the same number, or two zeros, whose signs `or` and `and` pick from
+    let xi = new_reg(ic);
+    let yi = new_reg(ic);
+    mov(ic, xi, x);
+    mov(ic, yi, y);
+    i3(u.f2("%s.b%s", u.pick(is_min, "or", "and"), fb), xi, xi, yi);
+    let e = new_reg(c);
+    mov(ic, e, xi);
+    let p = new_reg(PRED);
+    let m = new_reg(c);
+    i3(u.f2("setp.%s.f%s", u.pick(is_min, "lt", "gt"), fb), p, x, y);
+    i4(u.cat2("selp.f", fb), m, x, y, p);
+    i3(u.cat2("setp.eq.f", fb), p, x, y);
+    i4(u.cat2("selp.f", fb), m, e, m, p);
+    let s = new_reg(c);
+    i3(u.cat2("add.rn.f", fb), s, x, y);
+    i3(u.cat2("setp.nan.f", fb), p, x, y);
+    i4(u.cat2("selp.f", fb), dst(v), s, m, p);
+}
+
+// x + y or x - y held to the type's range.
+fn saturate(v: *mut ir.Value, sub: bool, sg: bool) void {
+    let t = v.ty;
+    let d = dst(v);
+    let op = u.pick(sub, "sub.s", "add.s");
+    if t.bits <= 32 {
+        // (in 64 bits, where nothing overflows)
+        let cv = u.pick(sg, "cvt.s64.s32", "cvt.u64.u32");
+        let x = new_reg(R64);
+        let y = new_reg(R64);
+        i2(cv, x, wide_reg(v.xs.get(0), sg));
+        i2(cv, y, wide_reg(v.xs.get(1), sg));
+        i3(u.cat2(op, "64"), x, x, y);
+        let mut lo: i64 = 0;
+        let mut hi: i64 = @bit_cast(i64, ir.mask_bits(t.bits));
+        if sg {
+            hi = hi >> 1;
+            lo = -hi - 1;
+        }
+        i3("min.s64", x, x, u.dec(hi));
+        i3("max.s64", x, x, u.dec(lo));
+        i2("cvt.u32.u64", d, x);
+        trim(t, d);
+        return;
+    }
+    let x = in_reg(v.xs.get(0));
+    let y = in_reg(v.xs.get(1));
+    let r = new_reg(R64);
+    let p = new_reg(PRED);
+    i3(u.cat2(op, "64"), r, x, y);
+    if not sg {
+        if sub {
+            i3("setp.lt.u64", p, x, y);
+        } else {
+            i3("setp.lt.u64", p, r, x);
+        }
+        i4("selp.b64", d, u.pick(sub, "0", "-1"), r, p);
+        return;
+    }
+    // overflow: the sign of (x ^ r) & (y ^ r), or of (x ^ y) & (x ^ r)
+    let a = new_reg(R64);
+    let b = new_reg(R64);
+    i3("xor.b64", a, x, r);
+    i3("xor.b64", b, y, u.pick(sub, x, r));
+    i3("and.b64", a, a, b);
+    i3("setp.lt.s64", p, a, "0");
+    let lim = new_reg(R64);
+    i3("shr.s64", lim, x, "63");
+    i3("xor.b64", lim, lim, "9223372036854775807");
+    i4("selp.b64", d, lim, r, p);
+}
+
+// Whether the product of two integers overflows.
+fn mul_overflows(v: *mut ir.Value, sg: bool) void {
+    let t = v.xs.get(0).ty;
+    let d = dst(v);
+    let x = wide_reg(v.xs.get(0), sg);
+    let y = wide_reg(v.xs.get(1), sg);
+    let su = u.pick(sg, "s", "u");
+    if t.bits == 64 {
+        let hi = new_reg(R64);
+        i3(u.f1("mul.hi.%s64", su), hi, x, y);
+        if not sg {
+            i3("setp.ne.b64", d, hi, "0");
+            return;
+        }
+        let lo = new_reg(R64);
+        i3("mul.lo.s64", lo, x, y);
+        i3("shr.s64", lo, lo, "63");
+        i3("setp.ne.b64", d, hi, lo);
+        return;
+    }
+    let r = new_reg(R64);
+    i3(u.f1("mul.wide.%s32", su), r, x, y);
+    if not sg {
+        i3("setp.gt.u64", d, r, u.udec(ir.mask_bits(t.bits)));
+        return;
+    }
+    let half = @as(i64, 1) << @int_cast(u32, t.bits - 1);
+    i3("add.s64", r, r, u.dec(half));
+    i3("setp.ge.u64", d, r, u.dec(half * 2));
+}
+
+fn rotate(v: *mut ir.Value, left: bool) void {
+    let t = v.ty;
+    let d = dst(v);
+    let w = width_of(t);
+    let bits = u32_of(t.bits);
+    let x = in_reg(v.xs.get(0));
+    let c = class_of(t);
+    let k = new_reg(R32);
+    let n = v.xs.get(1);
+    let mut a = amount(n);
+    if a[0] != '%' {
+        i2("mov.b32", k, a);
+        a = k;
+    }
+    i3("and.b32", k, a, u.udec(bits - 1));
+    let m = new_reg(R32);
+    i3("sub.s32", m, u.udec(bits), k);
+    i3("and.b32", m, m, u.udec(bits - 1));
+    let p = new_reg(c);
+    let q = new_reg(c);
+    i3(u.cat2("shl.b", w), p, x, u.pick(left, k, m));
+    i3(u.cat2("shr.u", w), q, x, u.pick(left, m, k));
+    i3(u.cat2("or.b", w), d, p, q);
+    trim(t, d);
+}
+
+fn u32_of(x: i32) u64 {
+    return @int_cast(u64, x);
+}
+
+// Bits counted: clz, or popc; the result as one of type t.
+fn count_bits(v: *mut ir.Value, id: ir.Intrinsic) void {
+    let t = v.ty;
+    let w = width_of(t);
+    let mut x = in_reg(v.xs.get(0));
+    let c = class_of(t);
+    let r = new_reg(R32);
+    if id == ir.IN_CTPOP {
+        i2(u.cat2("popc.b", w), r, x);
+    } else if id == ir.IN_CTLZ {
+        i2(u.cat2("clz.b", w), r, x);
+        if t.bits < 32 {
+            i3("sub.s32", r, r, u.idec(32 - t.bits));
+        }
+    } else {
+        let y = new_reg(c);
+        if t.bits < 32 {
+            // (a bit above it, for 0)
+            i3("or.b32", y, x, u.udec(@as(u64, 1) << @int_cast(u32, t.bits)));
+            x = y;
+        }
+        i2(u.cat2("brev.b", w), y, x);
+        i2(u.cat2("clz.b", w), r, y);
+    }
+    if c == R64 {
+        i2("cvt.u64.u32", dst(v), r);
+    } else {
+        i2("mov.b32", dst(v), r);
+    }
+}
+
+fn swap32(d: []u8, s: []u8) void {
+    let a = new_reg(R32);
+    let b = new_reg(R32);
+    i3("shl.b32", a, s, "24");
+    i3("shr.u32", b, s, "24");
+    i3("or.b32", a, a, b);
+    i3("shl.b32", b, s, "8");
+    i3("and.b32", b, b, "16711680");
+    i3("or.b32", a, a, b);
+    i3("shr.u32", b, s, "8");
+    i3("and.b32", b, b, "65280");
+    i3("or.b32", d, a, b);
+}
+
+fn intrinsic(v: *mut ir.Value) void {
+    let id = ir.intr_id(v);
+    let t = v.ty;
+    match id {
+        .CTLZ, .CTTZ, .CTPOP => { count_bits(v, id); }
+        .ROTL                => { rotate(v, true); }
+        .ROTR                => { rotate(v, false); }
+        .SADD_SAT            => { saturate(v, false, true); }
+        .UADD_SAT            => { saturate(v, false, false); }
+        .SSUB_SAT            => { saturate(v, true, true); }
+        .USUB_SAT            => { saturate(v, true, false); }
+        .SMIN, .SMAX, .UMIN, .UMAX => {
+            let sg = (id == ir.IN_SMIN) or (id == ir.IN_SMAX);
+            let op = u.pick((id == ir.IN_SMIN) or (id == ir.IN_UMIN), "min", "max");
+            i3(u.f3("%s.%s%s", op, u.pick(sg, "s", "u"), width_of(t)), dst(v), wide_reg(v.xs.get(0), sg),
+               wide(v.xs.get(1), sg));
+            trim(t, dst(v));
+        }
+        .FMIN => { float_minmax(v, true); }
+        .FMAX => { float_minmax(v, false); }
+        .FABS => { i2(u.cat2("abs.f", u.idec(t.bits)), dst(v), in_reg(v.xs.get(0))); }
+        .SQRT => { i2(u.cat2("sqrt.rn.f", u.idec(t.bits)), dst(v), in_reg(v.xs.get(0))); }
+        .FLOOR, .CEIL, .FTRUNC, .NEAREST => {
+            let mut how: []u8 = "rmi";
+            if id == ir.IN_CEIL {
+                how = "rpi";
+            } else if id == ir.IN_FTRUNC {
+                how = "rzi";
+            } else if id == ir.IN_NEAREST {
+                how = "rni";
+            }
+            let b = u.idec(t.bits);
+            i2(u.f3("cvt.%s.f%s.f%s", how, b, b), dst(v), in_reg(v.xs.get(0)));
+        }
+        .FMA => {
+            i4(u.cat2("fma.rn.f", u.idec(t.bits)), dst(v), in_reg(v.xs.get(0)), in_reg(v.xs.get(1)), val(v.xs.get(2)));
+        }
+        .COPYSIGN => {
+            let ic = pick_class(t.bits == 64, R64, R32);
+            let b = u.idec(t.bits);
+            let x = new_reg(ic);
+            let y = new_reg(ic);
+            mov(ic, x, in_reg(v.xs.get(0)));
+            mov(ic, y, in_reg(v.xs.get(1)));
+            let top = @as(u64, 1) << @int_cast(u32, t.bits - 1);
+            i3(u.cat2("and.b", b), x, x, int_text(top - 1, t.bits));
+            i3(u.cat2("and.b", b), y, y, int_text(top, t.bits));
+            i3(u.cat2("or.b", b), x, x, y);
+            mov(ic, dst(v), x);
+        }
+        .ABS => {
+            i2(u.cat2("abs.s", width_of(t)), dst(v), wide_reg(v.xs.get(0), true));
+            trim(t, dst(v));
+        }
+        .UMUL_OV => { mul_overflows(v, false); }
+        .SMUL_OV => { mul_overflows(v, true); }
+        .UMULH   => { i3("mul.hi.u64", dst(v), in_reg(v.xs.get(0)), val(v.xs.get(1))); }
+        .SMULH   => { i3("mul.hi.s64", dst(v), in_reg(v.xs.get(0)), val(v.xs.get(1))); }
+        .BSWAP => {
+            let x = in_reg(v.xs.get(0));
+            if t.bits == 32 {
+                swap32(dst(v), x);
+                return;
+            }
+            let hi = new_reg(R32);
+            let lo = new_reg(R32);
+            let s = new_reg(R64);
+            i2("cvt.u32.u64", lo, x);
+            i3("shr.u64", s, x, "32");
+            i2("cvt.u32.u64", hi, s);
+            swap32(lo, lo);
+            swap32(hi, hi);
+            let a = new_reg(R64);
+            i2("cvt.u64.u32", a, lo);
+            i3("shl.b64", a, a, "32");
+            i2("cvt.u64.u32", s, hi);
+            i3("or.b64", dst(v), a, s);
+        }
+        .TRAP => { trap(); }
+        .PREFETCH, .PREFETCHW => {}
+        else => { fail(u.f1("the intrinsic %s", u.idec(@int_from_enum(id)))); }
+    }
+}
+
+// The thread's index: its place in its block, and the block's.
+fn thread_index(d: []u8) void {
+    let b = new_reg(R32);
+    let n = new_reg(R32);
+    let k = new_reg(R32);
+    let w = new_reg(R64);
+    i2("mov.u32", b, "%ctaid.x");
+    i2("mov.u32", n, "%ntid.x");
+    i3("mul.wide.u32", d, b, n);
+    i2("mov.u32", k, "%tid.x");
+    i2("cvt.u64.u32", w, k);
+    i3("add.s64", d, d, w);
+}
+
+fn trap() void {
+    let d = new_reg(R64);
+    thread_index(d);
+    let old = new_reg(R64);
+    i3("atom.global.min.u64", old, u.f1("[%s]", TRAPPED), d);
+    i0("exit");
+}
+
+// ---------------------------------------------------------------------------
+// Calls and control flow
+// ---------------------------------------------------------------------------
+fn param_type(t: *ir.Ty) []u8 {
+    return u.pick(class_of(t) == PRED, "b32", BTYPE[class_of(t)]);
+}
+
+fn call(v: *mut ir.Value) void {
+    if v.a.kind != ir.V_FUNC {
+        fail("a call of a function value");
+        return;
+    }
+    let f = ir.fnp_of(v.a);
+    if u.str_eq(f.name, INDEX_FN) {
+        thread_index(dst(v));
+        return;
+    }
+    if u.str_eq(f.name, TRAP_FN) {
+        trap();
+        return;
+    }
+    if ir.is_decl(f) {
+        fail(u.f1("a call of '%s'", f.name));
+        return;
+    }
+    let k = u.idec(g_calls);
+    g_calls += 1;
+    let mut args = u.Buf.init();
+    O.s("    {\n");
+    for i in 0..v.xs.len {
+        let x = v.xs.get(i);
+        let n = u.f2("a%s_%s", k, u.zdec(i));
+        let t = param_type(x.ty);
+        i0(u.f2(".param .%s %s", t, n));
+        let mut s: []u8 = "";
+        if class_of(x.ty) == PRED {
+            s = wide(x, false);
+        } else {
+            s = in_reg(x);
+        }
+        i2(u.cat2("st.param.", t), u.f1("[%s+0]", n), s);
+        if i > 0 {
+            args.s(", ");
+        }
+        args.s(n);
+    }
+    let a = args.done();
+    if v.ty.kind == ir.T_VOID {
+        i0(u.f2("call.uni %s, (%s)", func_name(f), a));
+    } else {
+        let t = param_type(v.ty);
+        i0(u.f2(".param .%s r%s", t, k));
+        i0(u.f3("call.uni (r%s), %s, (%s)", k, func_name(f), a));
+        if class_of(v.ty) == PRED {
+            let r = new_reg(R32);
+            i2("ld.param.b32", r, u.f1("[r%s+0]", k));
+            i3("setp.ne.b32", dst(v), r, "0");
+        } else {
+            i2(u.cat2("ld.param.", t), dst(v), u.f1("[r%s+0]", k));
+        }
+    }
+    O.s("    }\n");
+}
+
+fn block_label(b: *ir.Block) []u8 {
+    return u.f1("$L%s", u.dec(b.aux));
+}
+
+// What the phis of s get when b goes there, in registers of their own (v.aux):
+// s copies them, so that none reads another's new value.
+fn feed(b: *mut ir.Block, s: *mut ir.Block) void {
+    let mut p = s.first;
+    while u.notnil(p) and (p.op == ir.OP_PHI) {
+        let bs = ir.bs_of(p);
+        for i in 0..bs.len {
+            if bs.get(i) == b {
+                let c = class_of(p.ty);
+                mov(c, reg(c, @int_cast(i32, p.aux)), val(p.xs.get(i)));
+                break;
+            }
+        }
+        p = p.next;
+    }
+}
+
+fn terminator(f: *mut ir.Func, b: *mut ir.Block, v: *mut ir.Value) void {
+    if v.op == ir.OP_BR {
+        feed(b, v.t1);
+        if v.t1 != b.next {
+            i1("bra.uni", block_label(v.t1));
+        }
+    } else if v.op == ir.OP_CONDBR {
+        let p = val(v.a);
+        feed(b, v.t1);
+        if v.t2 != v.t1 {
+            feed(b, v.t2);
+        }
+        if v.t1 == b.next {
+            i0(u.f2("@!%s bra %s", p, block_label(v.t2)));
+            return;
+        }
+        i0(u.f2("@%s bra %s", p, block_label(v.t1)));
+        if v.t2 != b.next {
+            i1("bra.uni", block_label(v.t2));
+        }
+    } else if v.op == ir.OP_SWITCH {
+        let x = in_reg(v.a);
+        let bs = ir.bs_of(v);
+        for i in 0..bs.len {
+            feed(b, bs.get(i));
+        }
+        feed(b, v.t1);
+        for i in 0..bs.len {
+            let p = new_reg(PRED);
+            i3(u.cat2("setp.eq.b", width_of(v.a.ty)), p, x, val(v.xs.get(i)));
+            i0(u.f2("@%s bra %s", p, block_label(bs.get(i))));
+        }
+        i1("bra.uni", block_label(v.t1));
+    } else if v.op == ir.OP_RET {
+        if u.notnil(v.a) {
+            let t = param_type(v.a.ty);
+            let mut s: []u8 = "";
+            if class_of(v.a.ty) == PRED {
+                s = wide(v.a, false);
+            } else {
+                s = in_reg(v.a);
+            }
+            i2(u.cat2("st.param.", t), u.f1("[%s_r+0]", func_name(f)), s);
+        }
+        i0("ret");
+    } else {
+        i0("exit");
+    }
+}
+
+fn inst(f: *mut ir.Func, b: *mut ir.Block, v: *mut ir.Value) void {
+    if (v.op == ir.OP_ADD) or (v.op == ir.OP_SUB) or (v.op == ir.OP_MUL) or (v.op == ir.OP_UDIV) or
+       (v.op == ir.OP_SDIV) or (v.op == ir.OP_UREM) or (v.op == ir.OP_SREM) or (v.op == ir.OP_AND) or
+       (v.op == ir.OP_OR) or (v.op == ir.OP_XOR) or (v.op == ir.OP_SHL) or (v.op == ir.OP_LSHR) or
+       (v.op == ir.OP_ASHR) {
+        binary(v);
+    } else if (v.op == ir.OP_FADD) or (v.op == ir.OP_FSUB) or (v.op == ir.OP_FMUL) or (v.op == ir.OP_FDIV) or
+              (v.op == ir.OP_FREM) {
+        float_binary(v);
+    } else if v.op == ir.OP_FNEG {
+        i2(u.cat2("neg.f", u.idec(v.ty.bits)), dst(v), in_reg(v.a));
+    } else if v.op == ir.OP_ICMP {
+        icmp(v);
+    } else if v.op == ir.OP_FCMP {
+        fcmp(v);
+    } else if v.op == ir.OP_SELECT {
+        select(class_of(v.ty), dst(v), val(v.a), val(v.b), val(v.c));
+    } else if (v.op == ir.OP_ZEXT) or (v.op == ir.OP_SEXT) or (v.op == ir.OP_TRUNC) or (v.op == ir.OP_BITCAST) or
+              (v.op == ir.OP_PTRTOINT) or (v.op == ir.OP_INTTOPTR) or (v.op == ir.OP_FPEXT) or
+              (v.op == ir.OP_FPTRUNC) or (v.op == ir.OP_SITOFP) or (v.op == ir.OP_UITOFP) or
+              (v.op == ir.OP_FPTOSI_SAT) or (v.op == ir.OP_FPTOUI_SAT) {
+        convert(v);
+    } else if v.op == ir.OP_ALLOCA {
+        i3("add.s64", dst(v), "%SP", u.dec(v.aux));
+    } else if v.op == ir.OP_LOAD {
+        load(v);
+    } else if v.op == ir.OP_STORE {
+        store(v);
+    } else if v.op == ir.OP_PTRADD {
+        i3("add.s64", dst(v), in_reg(v.a), val(v.b));
+    } else if (v.op == ir.OP_MEMCPY) or (v.op == ir.OP_MEMMOVE) or (v.op == ir.OP_MEMSET) {
+        memop(v);
+    } else if v.op == ir.OP_CALL {
+        call(v);
+    } else if v.op == ir.OP_INTR {
+        intrinsic(v);
+    } else if v.op == ir.OP_COPY {
+        mov(class_of(v.ty), dst(v), val(v.a));
+    } else if v.op == ir.OP_PHI {} else if (v.op == ir.OP_BR) or (v.op == ir.OP_CONDBR) or (v.op == ir.OP_SWITCH) or
+              (v.op == ir.OP_RET) or (v.op == ir.OP_UNREACHABLE) {
+        terminator(f, b, v);
+    } else {
+        fail(u.f1("the operation %s", u.idec(v.op)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Functions and data
+// ---------------------------------------------------------------------------
+fn signature(f: *mut ir.Func, entry: bool) void {
+    if entry {
+        O.s(u.f1(".visible .entry %s(", ENTRY));
+    } else {
+        O.s(".func ");
+        if f.ty.ret.kind != ir.T_VOID {
+            O.s(u.f2("(.param .%s %s_r) ", param_type(f.ty.ret), func_name(f)));
+        }
+        O.s(func_name(f));
+        O.s("(");
+    }
+    for i in 0..f.params.len {
+        if i > 0 {
+            O.s(", ");
+        }
+        O.s(u.f3(".param .%s %s_%s", param_type(f.params[i].ty), func_name(f), u.zdec(i)));
+    }
+    O.s(")");
+}
+
+fn function(f: *mut ir.Func, entry: bool) void {
+    for c in 0..g_regs.len {
+        g_regs[c] = 0;
+    }
+    // registers for the values, places for the slots
+    let mut frame: u64 = 0;
+    let mut frame_al: u64 = 8;
+    let mut nb: i64 = 0;
+    for p in f.params {
+        let c = class_of(p.ty);
+        p.loc = g_regs[c];
+        g_regs[c] += 1;
+    }
+    let mut b = f.first;
+    while u.notnil(b) {
+        b.aux = nb;
+        nb += 1;
+        let mut v = b.first;
+        while u.notnil(v) {
+            if v.ty.kind != ir.T_VOID {
+                let c = class_of(v.ty);
+                v.loc = g_regs[c];
+                g_regs[c] += 1;
+                if v.op == ir.OP_PHI {
+                    v.aux = @as(i64, g_regs[c]);
+                    g_regs[c] += 1;
+                }
+            }
+            if v.op == ir.OP_ALLOCA {
+                let t = ir.aty_of(v);
+                let al = @max(@max(@as(u64, v.align), t.align), 1);
+                frame = (frame + al - 1) & ~(al - 1);
+                v.aux = @int_cast(i64, frame);
+                frame += t.size;
+                frame_al = @max(frame_al, al);
+            }
+            v = v.next;
+        }
+        b = b.next;
+    }
+    // (the body first: the registers it uses are declared before it)
+    let head = O;
+    O = u.Buf.init();
+    for i in 0..f.params.len {
+        let p = f.params[i];
+        let t = param_type(p.ty);
+        let n = u.f2("[%s_%s]", func_name(f), u.zdec(i));
+        if class_of(p.ty) == PRED {
+            let r = new_reg(R32);
+            i2("ld.param.b32", r, n);
+            i3("setp.ne.b32", dst(p), r, "0");
+        } else {
+            i2(u.cat2("ld.param.", t), dst(p), n);
+        }
+    }
+    if frame > 0 {
+        i2("mov.b64", "%SP", u.f1("%s_frame", func_name(f)));
+        i2("cvta.local.u64", "%SP", "%SP");
+    }
+    b = f.first;
+    while u.notnil(b) {
+        label(block_label(b));
+        let mut v = b.first;
+        while u.notnil(v) and (v.op == ir.OP_PHI) {
+            let c = class_of(v.ty);
+            mov(c, dst(v), reg(c, @int_cast(i32, v.aux)));
+            v = v.next;
+        }
+        while u.notnil(v) {
+            inst(f, b, v);
+            v = v.next;
+        }
+        b = b.next;
+    }
+    let body = O;
+    O = head;
+    signature(f, entry);
+    O.s("\n{\n");
+    if frame > 0 {
+        O.s(u.f3("    .local .align %s .b8 %s_frame[%s];\n", u.udec(frame_al), func_name(f), u.udec(frame)));
+        O.s("    .reg .b64 %SP;\n");
+    }
+    for c in 0..g_regs.len {
+        if g_regs[c] > 0 {
+            O.s(u.f3("    .reg %s %s<%s>;\n", DECL[c], PREFIX[c], u.idec(g_regs[c])));
+        }
+    }
+    O.s(body.view());
+    O.s("}\n\n");
+}
+
+// A constant's words that are addresses of other constants: [word] = the global.
+fn addresses(x: *mut ir.Value, at_: u64, out: []mut *mut ir.Value, off: []mut i64) void {
+    if x.kind == ir.V_GLOBAL {
+        out[@int_cast(usize, at_ / 8)] = x;
+    } else if x.kind == ir.V_CAGG {
+        for i in 0..x.xs.len {
+            addresses(x.xs.get(i), at_ + ir.field_off(x.ty, i), out, off);
+        }
+    }
+}
+
+fn has_address(x: *mut ir.Value) bool {
+    if x.kind == ir.V_GLOBAL {
+        return true;
+    }
+    if x.kind == ir.V_CAGG {
+        for i in 0..x.xs.len {
+            if has_address(x.xs.get(i)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn global(g: *mut ir.Global) void {
+    let init = ir.init_of(g);
+    if u.isnil(init) or not g.is_const {
+        fail(u.f1("the global '%s'", g.name));
+        return;
+    }
+    let size = @int_cast(usize, @max(g.ty.size, 1));
+    let mut bytes = bn.new_bytes();
+    isel.const_le(init, &mut bytes, 0);
+    let al = @max(@max(g.align, g.ty.align), 1);
+    if has_address(init) {
+        let n = (size + 7) / 8;
+        let gs = u.newn.[*mut ir.Value](n + 1);
+        for i in 0..n {
+            gs[i] = ir.vnil();
+        }
+        addresses(init, 0, gs, u.newn.[i64](1));
+        while bytes.len() < (n * 8) {
+            bytes.u8_(0);
+        }
+        O.s(u.f3(".global .align %s .u64 %s[%s] = {", u.udec(@max(al, 8)), global_name(g), u.zdec(n)));
+        for i in 0..n {
+            if i > 0 {
+                O.s(", ");
+            }
+            if u.notnil(gs[i]) {
+                O.s(u.f1("generic(%s)", global_name(ir.gv_of(gs[i]))));
+            } else {
+                O.s(u.udec(isel.le8(bytes.view()[i * 8..])));
+            }
+        }
+    } else {
+        O.s(u.f3(".global .align %s .b8 %s[%s] = {", u.udec(al), global_name(g), u.zdec(size)));
+        while bytes.len() < size {
+            bytes.u8_(0);
+        }
+        for i in 0..size {
+            if i > 0 {
+                O.s(",");
+            }
+            O.s(u.udec(@as(u64, bytes.view()[i])));
+        }
+    }
+    O.s("};\n");
+}
+
+// Marks the functions and globals reached from f, callees and the constants a
+// constant refers to first in `order`.
+struct Reached {
+    funcs: u.List.[*mut ir.Func],
+    globals: u.List.[*mut ir.Global],
+}
+
+fn reach(v: *mut ir.Value, r: *mut Reached) void {
+    if u.isnil(v) {
+        return;
+    }
+    if v.kind == ir.V_GLOBAL {
+        let g = ir.gv_of(v);
+        for o in r.globals.items() {
+            if o == g {
+                return;
+            }
+        }
+        if u.notnil(ir.init_of(g)) {
+            reach(ir.init_of(g), r);
+        }
+        r.globals.push(g);
+    } else if v.kind == ir.V_CAGG {
+        for i in 0..v.xs.len {
+            reach(v.xs.get(i), r);
+        }
+    }
+}
+
+fn reach_func(f: *mut ir.Func, r: *mut Reached) void {
+    for o in r.funcs.items() {
+        if o == f {
+            return;
+        }
+    }
+    let mut b = f.first;
+    while u.notnil(b) {
+        let mut v = b.first;
+        while u.notnil(v) {
+            reach(v.a, r);
+            reach(v.b, r);
+            reach(v.c, r);
+            for i in 0..v.xs.len {
+                reach(v.xs.get(i), r);
+            }
+            if (v.op == ir.OP_CALL) and (v.a.kind == ir.V_FUNC) and not ir.is_decl(ir.fnp_of(v.a)) {
+                reach_func(ir.fnp_of(v.a), r);
+            }
+            v = v.next;
+        }
+        b = b.next;
+    }
+    r.funcs.push(f);
+}
+
+/// The PTX of the kernel whose entry is f: empty, with a message, if it has
+/// something that no kernel should.
+pub fn compile(f: *mut ir.Func) []u8 {
+    O = u.Buf.init();
+    g_failed = false;
+    g_labels = 0;
+    g_calls = 0;
+    let mut r = Reached.{ funcs: u.List.[*mut ir.Func].empty(), globals: u.List.[*mut ir.Global].empty() };
+    reach_func(f, &mut r);
+    O.s(".version 6.0\n.target sm_70\n.address_size 64\n\n");
+    O.s(u.f1(".visible .global .align 8 .u64 %s = 18446744073709551615;\n", TRAPPED));
+    for g in r.globals.items() {
+        global(g);
+    }
+    O.s("\n");
+    for x in r.funcs.items() {
+        function(x, x == f);
+    }
+    if g_failed {
+        return "";
+    }
+    return O.done();
+}

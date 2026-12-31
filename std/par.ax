@@ -31,23 +31,40 @@
 // points into (Overlap). Two runs of a kernel never touch the same memory, so
 // kernels need no locks.
 //
-// For now every device is the processor's threads.
+// The compiler also makes each kernel's code for NVIDIA GPUs (PTX), which the
+// program has in it. No device runs it on one yet: emulator() is a slow stand-in
+// that runs the same code on the processor, to test that a kernel's results do not
+// depend on where it runs.
+//
+// A trap in a kernel (an index out of bounds, an overflow) on a GPU is reported as
+// on the processor: the element that trapped is run again there.
 // =============================================================================
 
 @borrows;
 
+import "internal/par/driver.ax" as drv;
+import "internal/par/emulator.ax" as emu;
 import "mem.ax" as mem;
 import "thread.ax" as thread;
 import "thread/pool.ax" as pool;
 
-/// The errors of this module.
-pub error ParError { OutOfMemory, Overlap }
+/// The errors of this module. Failed: the device could not run the kernel.
+pub error ParError { OutOfMemory, Overlap, Failed }
 
 /// What kernels run on; see best, cpu and serial.
 pub nocopy struct Device {
     workers: ?*mut pool.Pool,
+    gpu: ?*mut drv.Driver,
 
-    /// The number of threads kernels run on.
+    /// Whether kernels run as GPU code.
+    pub fn is_gpu(self: *Device) bool {
+        match self.gpu {
+            .some(_) => { return true; }
+            .none    => { return false; }
+        }
+    }
+
+    /// The number of the processor's threads kernels run on.
     pub fn threads(self: *Device) usize {
         match self.workers {
             .some(p) => { return p.size() + 1; }
@@ -55,8 +72,15 @@ pub nocopy struct Device {
         }
     }
 
-    /// Stops the device's threads.
+    /// Stops the device's threads, and gives back a GPU's memory.
     pub fn deinit(self: *mut Device) void {
+        match self.gpu {
+            .some(g) => {
+                g.close(g);
+                self.gpu = .none;
+            }
+            .none => {}
+        }
         let p = self.workers ?? return;
         p.deinit();
         self.workers = .none;
@@ -76,12 +100,23 @@ pub fn cpu() Device {
         return serial();
     }
     let p = pool.Pool.create(n - 1) catch return serial();
-    return Device.{ workers: p };
+    return Device.{ workers: p, gpu: .none };
 }
 
 /// The calling thread alone, in order.
 pub fn serial() Device {
-    return Device.{ workers: .none };
+    return Device.{ workers: .none, gpu: .none };
+}
+
+/// A pretend GPU, for tests: it runs the code made for GPUs on the calling thread,
+/// many times slower than the processor's own, and checks each access to memory.
+/// Failed on WebAssembly, whose programs have no GPU code.
+pub fn emulator() ParError!Device {
+    if @target_arch("wasm32") or @target_arch("wasm64") {
+        return error.Failed;
+    }
+    let g = emu.create() ?? return error.OutOfMemory;
+    return Device.{ workers: .none, gpu: g };
 }
 
 // -----------------------------------------------------------------------------
@@ -139,8 +174,8 @@ fn drain[C, T, const R: fn(*C, []mut T, usize, usize, usize) void](w: *mut Work.
     }
 }
 
-fn run[C, T, const R: fn(*C, []mut T, usize, usize, usize) void](dev: *mut Device, ctx: *C, out: []mut T,
-                                                                 chunk: usize) ParError!void {
+fn run[C, T, const R: fn(*C, []mut T, usize, usize, usize) void](dev: *mut Device, ctx: *C, out: []mut T, chunk: usize,
+                                                                 code: []u8) ParError!void {
     if overlaps(ctx, out) {
         return error.Overlap;
     }
@@ -148,6 +183,19 @@ fn run[C, T, const R: fn(*C, []mut T, usize, usize, usize) void](dev: *mut Devic
         return;
     }
     let runs = ((out.len - 1) / chunk) + 1;
+    match dev.gpu {
+        .some(g) => {
+            let i = launch(g, ctx, out, chunk, runs, code)!;
+            if i != drv.NO_TRAP {
+                // (it traps here too, and says why)
+                let k = @int_cast(usize, i);
+                R(ctx, out, chunk, k, k + 1);
+                return error.Failed;
+            }
+            return;
+        }
+        .none => {}
+    }
     // (blocks enough that threads finish together, though runs differ in cost)
     let step = @max(runs / (dev.threads() * 8), 1);
     let p = dev.workers ?? {
@@ -165,6 +213,83 @@ fn run[C, T, const R: fn(*C, []mut T, usize, usize, usize) void](dev: *mut Devic
     }
     drain.[C, T, R](&mut w);
     p.wait();
+}
+
+// -----------------------------------------------------------------------------
+// GPUs
+// -----------------------------------------------------------------------------
+// What a GPU's thread does: the run of the kernel that is its own. Threads past the
+// last run, which fill the last block, do nothing.
+fn each_entry[C, T, const F: fn(*C, usize, *mut T) void](c: *C, out: *mut T, _chunk: usize, n: usize) void {
+    let i = @kernel_index();
+    if i < n {
+        unsafe(F(c, i, @ptr_add(out, i)));
+    }
+}
+
+fn chunk_entry[C, T, const F: fn(*C, usize, []mut T) void](c: *C, out: *mut T, chunk: usize, n: usize) void {
+    let i = @kernel_index();
+    if i <= (n - 1) / chunk {
+        let at = i * chunk;
+        unsafe(F(c, i, @slice_from_ptr(@ptr_add(out, at), @min(chunk, n - at))));
+    }
+}
+
+fn text[C, T, const E: fn(*C, *mut T, usize, usize) void]() []u8 {
+    return @kernel(E);
+}
+
+// Copies the context, what its slices have, and the output to the GPU, runs the
+// kernel, and copies the output back. The first run that trapped, whose output (all
+// of it) is then left as it was, or NO_TRAP.
+fn launch[C, T](g: *mut drv.Driver, ctx: *C, out: []mut T, chunk: usize, runs: usize, code: []u8) ParError!u64 {
+    if code.len == 0 {
+        return error.Failed;
+    }
+    let vs = @kernel_views(C);
+    // the device's memory: the context's, the output's, then each slice's
+    let mut held = mem.Buf.[u64].init((vs.len / 2) + 2)!;
+    defer held.deinit();
+    @mem_set(held.items_mut(), 0);
+    defer {
+        for p in held.items() {
+            if p != 0 {
+                g.free(g.state, p);
+            }
+        }
+    }
+    let mut copy = mem.Buf.[u8].init(@size_of(C))!;
+    defer copy.deinit();
+    @mem_copy(copy.items_mut(), unsafe(@slice_from_ptr(@ptr_cast(*u8, ctx), @size_of(C))));
+    for k in 0..vs.len / 2 {
+        let at = @as(usize, vs[2 * k]);
+        // (@kernel_views gives where C has slices)
+        let s = unsafe(@ptr_from_int(*[]u8, @int_from_ptr(ctx) + at)).*;
+        let n = s.len * @as(usize, vs[(2 * k) + 1]);
+        if n == 0 {
+            continue;
+        }
+        let p = g.alloc(g.state, n)!;
+        held.items_mut()[k + 2] = p;
+        g.upload(g.state, p, unsafe(@slice_from_ptr(s.ptr, n)))!;
+        // (a slice is its address, then its length)
+        for b in 0..@as(usize, 8) {
+            copy.items_mut()[at + b] = @truncate(u8, p >> @int_cast(u32, b * 8));
+        }
+    }
+    let bytes = unsafe(@slice_from_ptr(@ptr_cast(*mut u8, out.ptr), out.len * @size_of(T)));
+    let c = g.alloc(g.state, copy.items().len)!;
+    held.items_mut()[0] = c;
+    g.upload(g.state, c, copy.items())!;
+    let o = g.alloc(g.state, bytes.len)!;
+    held.items_mut()[1] = o;
+    g.upload(g.state, o, bytes)!;
+    let args = [c, o, @as(u64, chunk), @as(u64, out.len)];
+    let i = g.launch(g.state, code, args[..], ((runs - 1) / drv.BLOCK) + 1)!;
+    if i == drv.NO_TRAP {
+        g.download(g.state, bytes, o)!;
+    }
+    return i;
 }
 
 // Whether out shares memory with the context, or with a slice in it.
@@ -189,17 +314,15 @@ fn overlaps[C, T](ctx: *C, out: []mut T) bool {
 
 /// Runs F(ctx, i, &mut out[i]) for every element of out.
 pub fn each[C, T, const F: fn(*C, usize, *mut T) void](dev: *mut Device, ctx: *C, out: []mut T) ParError!void {
-    _ = @kernel(F);
-    return run.[C, T, each_range.[C, T, F]](dev, ctx, out, 1);
+    return run.[C, T, each_range.[C, T, F]](dev, ctx, out, 1, text.[C, T, each_entry.[C, T, F]]());
 }
 
 /// Runs F(ctx, i, part) for every `chunk` elements of out, the i-th from
 /// i * chunk on; the last part may be shorter. Traps if chunk is 0.
 pub fn each_chunk[C, T, const F: fn(*C, usize, []mut T) void](dev: *mut Device, ctx: *C, out: []mut T,
                                                               chunk: usize) ParError!void {
-    _ = @kernel(F);
     @expect(chunk > 0);
-    return run.[C, T, chunk_range.[C, T, F]](dev, ctx, out, chunk);
+    return run.[C, T, chunk_range.[C, T, F]](dev, ctx, out, chunk, text.[C, T, chunk_entry.[C, T, F]]());
 }
 
 // -----------------------------------------------------------------------------
@@ -344,6 +467,11 @@ test "every device gives the same results" {
     let mut b = best();
     defer b.deinit();
     check_device(&mut b)!;
+    if not @target_arch("wasm32") and not @target_arch("wasm64") {
+        let mut c = emulator()!;
+        defer c.deinit();
+        check_device(&mut c)!;
+    }
 }
 
 test "chunks, the last one shorter" {

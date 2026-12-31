@@ -20,5 +20,8 @@ par.each.[Saxpy, f32, saxpy](&mut dev, &c, ys)!;
 - No locks or `unsafe` are needed: a kernel only reads its context and only writes its own element, and an
   output that overlaps what the context points into is `error.Overlap`.
 - The functions are checked to be fit for a GPU as well (spec §12.11): they may not allocate, do I/O, use
-  mutable globals, call C or function values, or call themselves (`E0832`). Running them on one is not there
-  yet; `par.best()` is the processor's threads.
+  mutable globals, call C or function values, or call themselves (`E0832`). A native program has each
+  kernel's code for NVIDIA GPUs (PTX) in it, but nothing loads it onto a GPU yet: `par.best()` is the
+  processor's threads.
+- `par.emulator()` is a slow, pretend GPU for tests. It runs the GPU code on the processor, so a test can
+  compare a kernel's results there with the processor's.
